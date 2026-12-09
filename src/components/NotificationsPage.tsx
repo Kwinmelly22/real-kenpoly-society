@@ -1,0 +1,188 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  AtSign,
+  Bell,
+  Heart,
+  Megaphone,
+  MessageCircle,
+  UserPlus,
+  Users,
+} from 'lucide-react';
+import type { NotificationItem, NotificationType, UserSummary } from '../types';
+import { formatRelativeTime } from '../utils/time';
+import { Avatar } from './Avatar';
+
+interface NotificationsPageProps {
+  token: string;
+  onBack: () => void;
+  onNotificationsCleared: () => void;
+  onOpenProfile: (userId: string) => void;
+  onOpenPost: (postId: string) => void;
+  onOpenChat: (partner: UserSummary) => void;
+  onOpenGroupChat: () => void;
+  onOpenSchoolUpdates?: () => void;
+}
+
+function getNotificationIcon(type: NotificationType) {
+  switch (type) {
+    case 'follow':
+      return <UserPlus size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'like':
+      return <Heart size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'comment':
+      return <MessageCircle size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'mention':
+      return <AtSign size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'message':
+      return <MessageCircle size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'dept_join':
+    case 'group_message':
+      return <Users size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'admin_announcement':
+      return <Megaphone size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+  }
+}
+
+export function NotificationsPage({
+  token,
+  onBack,
+  onNotificationsCleared,
+  onOpenProfile,
+  onOpenPost,
+  onOpenChat,
+  onOpenGroupChat,
+  onOpenSchoolUpdates,
+}: NotificationsPageProps) {
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const loadNotifications = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch('/api/notifications', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({ notifications: [] }));
+      setNotifications(
+        Array.isArray(data.notifications) ? (data.notifications as NotificationItem[]) : [],
+      );
+      onNotificationsCleared();
+    } finally {
+      setLoading(false);
+    }
+  }, [token, onNotificationsCleared]);
+
+  useEffect(() => {
+    loadNotifications();
+  }, [loadNotifications]);
+
+  function handleNotificationTap(item: NotificationItem) {
+    if (
+      (item.type === 'like' || item.type === 'comment' || item.type === 'mention') &&
+      item.entityId
+    ) {
+      onOpenPost(item.entityId);
+      return;
+    }
+
+    if (item.type === 'message' && item.actor) {
+      onOpenChat(item.actor);
+      return;
+    }
+
+    if (item.type === 'dept_join' || item.type === 'group_message') {
+      onOpenGroupChat();
+      return;
+    }
+
+    if (item.type === 'admin_announcement' && item.messageText.startsWith('School Updates:') && onOpenSchoolUpdates) {
+      onOpenSchoolUpdates();
+      return;
+    }
+
+    if (item.actor) {
+      onOpenProfile(item.actor.id);
+    }
+  }
+
+  return (
+    <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden">
+      {/* Header */}
+      <div className="flex items-center gap-3 px-4 py-3.5 border-b border-[#EDE9FE] dark:border-[#2C2342]">
+        <button
+          type="button"
+          onClick={onBack}
+          aria-label="Back"
+          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
+        >
+          <ArrowLeft size={20} />
+        </button>
+        <h1 className="font-display text-lg font-bold text-[#111111] dark:text-white">
+          Notifications
+        </h1>
+      </div>
+
+      {/* Real Notifications List Only */}
+      <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
+        {loading ? (
+          <p className="py-10 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
+            Loading notifications...
+          </p>
+        ) : notifications.length === 0 ? (
+          <div className="py-14 px-6 text-center space-y-2">
+            <Bell size={32} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
+            <p className="text-sm font-semibold text-[#111111] dark:text-white">
+              No notifications yet.
+            </p>
+          </div>
+        ) : (
+          notifications.map((item) => (
+            <div
+              key={item.id}
+              className={`px-4 py-3.5 flex items-start gap-3 transition-colors ${
+                !item.isRead
+                  ? 'bg-[#FAF8FF] dark:bg-[#1E1633]'
+                  : 'bg-white dark:bg-[#161221]'
+              }`}
+            >
+              {item.actor ? (
+                <Avatar
+                  src={item.actor.profilePhoto}
+                  alt={item.actor.fullName}
+                  size="md"
+                  onClick={() => onOpenProfile(item.actor!.id)}
+                />
+              ) : (
+                <div className="w-11 h-11 rounded-full bg-[#EDE9FE] dark:bg-[#2A1D47] text-[#5B21B6] dark:text-[#C4B5FD] flex items-center justify-center shrink-0">
+                  {getNotificationIcon(item.type)}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => handleNotificationTap(item)}
+                className="flex-1 min-w-0 text-left cursor-pointer"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-sm text-[#111111] dark:text-white leading-snug break-words">
+                    {item.actor && (
+                      <span className="font-bold mr-1.5">{item.actor.fullName}</span>
+                    )}
+                    <span className="text-[#4B4458] dark:text-[#D0C7E2]">{item.messageText}</span>
+                  </p>
+                  <span className="shrink-0 mt-0.5">{getNotificationIcon(item.type)}</span>
+                </div>
+                <div className="mt-1 flex items-center gap-2 text-xs text-[#5B4B75] dark:text-[#9D92B3]">
+                  {item.actor && <span>@{item.actor.nickname}</span>}
+                  {item.actor && <span aria-hidden="true">·</span>}
+                  <time>{formatRelativeTime(item.createdAt)}</time>
+                </div>
+              </button>
+            </div>
+          ))
+        )}
+      </div>
+    </section>
+  );
+}

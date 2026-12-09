@@ -1,0 +1,6 @@
+{
+  "name": "Real Kenpoly Society",
+  "description": "Campus community platform for Kenule Beeson Saro-Wiwa Polytechnic (Kenpoly) students and graduates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

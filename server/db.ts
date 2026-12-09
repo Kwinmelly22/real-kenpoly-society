@@ -1,0 +1,460 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { KENPOLY_DEPARTMENTS, KENPOLY_LEVELS } from '../src/constants/kenpoly.ts';
+
+const dataDir = path.resolve(process.cwd(), 'data');
+export const uploadsDir = path.join(dataDir, 'uploads');
+
+fs.mkdirSync(uploadsDir, { recursive: true });
+
+const dbPath = path.join(dataDir, 'kenpoly.db');
+export const db = new DatabaseSync(dbPath);
+
+export function makeGroupKey(department: string, level: string): string {
+  return `${department}::${level}`;
+}
+
+export function makeGroupName(department: string, level: string): string {
+  return `${department} - ${level}`;
+}
+
+export function makeDefaultGroupDescription(department: string, level: string): string {
+  return `Official departmental group for ${department} - ${level} students.`;
+}
+
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+
+  DROP TABLE IF EXISTS stories;
+  DROP TABLE IF EXISTS group_admin_votes;
+
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    nickname TEXT NOT NULL,
+    nickname_lower TEXT NOT NULL UNIQUE,
+    department TEXT NOT NULL,
+    level TEXT NOT NULL,
+    bio TEXT NOT NULL DEFAULT '',
+    is_owner INTEGER NOT NULL DEFAULT 0,
+    department_unlocked INTEGER NOT NULL DEFAULT 0,
+    theme TEXT NOT NULL DEFAULT 'light',
+    pin_hash TEXT NOT NULL,
+    profile_photo TEXT,
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS posts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('text', 'photo', 'video')),
+    caption TEXT NOT NULL,
+    media_url TEXT,
+    media_urls TEXT,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS likes (
+    post_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (post_id, user_id),
+    FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS comments (
+    id TEXT PRIMARY KEY,
+    post_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    media_urls TEXT,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS follows (
+    follower_id TEXT NOT NULL,
+    following_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (follower_id, following_id),
+    FOREIGN KEY (follower_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (following_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS blocks (
+    blocker_id TEXT NOT NULL,
+    blocked_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (blocker_id, blocked_id),
+    FOREIGN KEY (blocker_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (blocked_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    sender_id TEXT NOT NULL,
+    receiver_id TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'text' CHECK (type IN ('text', 'voice', 'photo', 'video')),
+    content TEXT NOT NULL DEFAULT '',
+    media_url TEXT,
+    media_urls TEXT,
+    duration_seconds INTEGER,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    deleted_for_sender INTEGER NOT NULL DEFAULT 0,
+    deleted_for_receiver INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (receiver_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS department_groups (
+    department TEXT PRIMARY KEY,
+    member_count INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS department_level_groups (
+    group_key TEXT PRIMARY KEY,
+    department TEXT NOT NULL,
+    level TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    group_photo TEXT,
+    member_count INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS department_group_members (
+    user_id TEXT PRIMARY KEY,
+    department TEXT NOT NULL,
+    level TEXT NOT NULL,
+    notifications_muted INTEGER NOT NULL DEFAULT 0,
+    joined_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (department) REFERENCES department_groups(department) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS group_messages (
+    id TEXT PRIMARY KEY,
+    group_key TEXT NOT NULL,
+    department TEXT NOT NULL,
+    level TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('text', 'voice', 'photo', 'video')),
+    content TEXT NOT NULL DEFAULT '',
+    media_url TEXT,
+    media_urls TEXT,
+    duration_seconds INTEGER,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS school_updates_channel (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    channel_photo TEXT,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS school_updates_followers (
+    user_id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS school_updates_admins (
+    user_id TEXT PRIMARY KEY,
+    added_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (added_by) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS school_updates_posts (
+    id TEXT PRIMARY KEY,
+    author_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('text', 'photo', 'video')),
+    content TEXT NOT NULL DEFAULT '',
+    media_url TEXT,
+    media_urls TEXT,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS school_updates_reactions (
+    post_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    reaction TEXT NOT NULL CHECK (reaction IN ('like', 'love', 'fire', 'wow')),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (post_id, user_id),
+    FOREIGN KEY (post_id) REFERENCES school_updates_posts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    actor_id TEXT,
+    type TEXT NOT NULL CHECK (type IN ('follow', 'like', 'comment', 'mention', 'message', 'dept_join', 'group_message', 'admin_announcement')),
+    entity_id TEXT,
+    message_text TEXT NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_comments_post_id ON comments(post_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+  CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_key, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_school_updates_created ON school_updates_posts(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(user_id, is_read);
+`);
+
+// Ensure existing users table has required columns
+const userColumns = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+const userColSet = new Set(userColumns.map((c) => c.name));
+if (!userColSet.has('bio')) {
+  db.exec("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''");
+}
+if (!userColSet.has('is_owner')) {
+  db.exec('ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0');
+}
+if (!userColSet.has('department_unlocked')) {
+  db.exec('ALTER TABLE users ADD COLUMN department_unlocked INTEGER NOT NULL DEFAULT 0');
+}
+if (!userColSet.has('theme')) {
+  db.exec("ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'light'");
+}
+if (!userColSet.has('last_seen_at')) {
+  db.exec('ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0');
+}
+
+// Ensure posts, comments, messages, and group_messages have media_urls column
+const postColumns = db.prepare('PRAGMA table_info(posts)').all() as Array<{ name: string }>;
+if (!new Set(postColumns.map((c) => c.name)).has('media_urls')) {
+  db.exec('ALTER TABLE posts ADD COLUMN media_urls TEXT');
+}
+
+const commentColumns = db.prepare('PRAGMA table_info(comments)').all() as Array<{ name: string }>;
+if (!new Set(commentColumns.map((c) => c.name)).has('media_urls')) {
+  db.exec('ALTER TABLE comments ADD COLUMN media_urls TEXT');
+}
+
+const msgColumns = db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>;
+const msgColSet = new Set(msgColumns.map((c) => c.name));
+if (!msgColSet.has('type')) {
+  db.exec("ALTER TABLE messages ADD COLUMN type TEXT NOT NULL DEFAULT 'text'");
+}
+if (!msgColSet.has('media_url')) {
+  db.exec('ALTER TABLE messages ADD COLUMN media_url TEXT');
+}
+if (!msgColSet.has('media_urls')) {
+  db.exec('ALTER TABLE messages ADD COLUMN media_urls TEXT');
+}
+if (!msgColSet.has('duration_seconds')) {
+  db.exec('ALTER TABLE messages ADD COLUMN duration_seconds INTEGER');
+}
+if (!msgColSet.has('is_read')) {
+  db.exec('ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0');
+}
+if (!msgColSet.has('deleted_for_sender')) {
+  db.exec('ALTER TABLE messages ADD COLUMN deleted_for_sender INTEGER NOT NULL DEFAULT 0');
+}
+if (!msgColSet.has('deleted_for_receiver')) {
+  db.exec('ALTER TABLE messages ADD COLUMN deleted_for_receiver INTEGER NOT NULL DEFAULT 0');
+}
+
+const gmColumns = db.prepare('PRAGMA table_info(group_messages)').all() as Array<{ name: string }>;
+if (!new Set(gmColumns.map((c) => c.name)).has('media_urls')) {
+  db.exec('ALTER TABLE group_messages ADD COLUMN media_urls TEXT');
+}
+
+// Remove any old system voting announcement messages if present and migrate group_messages without 'system'
+const groupMsgSql = db
+  .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'group_messages'")
+  .get() as { sql: string } | undefined;
+if (groupMsgSql && groupMsgSql.sql.includes("'system'")) {
+  db.exec(`
+    PRAGMA foreign_keys = OFF;
+    BEGIN TRANSACTION;
+    DELETE FROM group_messages WHERE type = 'system';
+    CREATE TABLE group_messages_new (
+      id TEXT PRIMARY KEY,
+      group_key TEXT NOT NULL,
+      department TEXT NOT NULL,
+      level TEXT NOT NULL,
+      sender_id TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('text', 'voice', 'photo', 'video')),
+      content TEXT NOT NULL DEFAULT '',
+      media_url TEXT,
+      media_urls TEXT,
+      duration_seconds INTEGER,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    INSERT INTO group_messages_new (id, group_key, department, level, sender_id, type, content, media_url, media_urls, duration_seconds, created_at)
+    SELECT id, group_key, department, level, sender_id, type, content, media_url, media_urls, duration_seconds, created_at FROM group_messages;
+    DROP TABLE group_messages;
+    ALTER TABLE group_messages_new RENAME TO group_messages;
+    CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_key, created_at ASC);
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `);
+}
+
+// Clean up any leftover voting notifications and remove 'vote' from notifications constraint if needed
+const notifTableSql = db
+  .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'")
+  .get() as { sql: string } | undefined;
+if (notifTableSql && notifTableSql.sql.includes("'vote'")) {
+  db.exec(`
+    PRAGMA foreign_keys = OFF;
+    BEGIN TRANSACTION;
+    DELETE FROM notifications WHERE type = 'vote';
+    CREATE TABLE notifications_new (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      actor_id TEXT,
+      type TEXT NOT NULL CHECK (type IN ('follow', 'like', 'comment', 'mention', 'message', 'dept_join', 'group_message', 'admin_announcement')),
+      entity_id TEXT,
+      message_text TEXT NOT NULL,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    INSERT INTO notifications_new (id, user_id, actor_id, type, entity_id, message_text, is_read, created_at)
+    SELECT id, user_id, actor_id, type, entity_id, message_text, is_read, created_at FROM notifications;
+    DROP TABLE notifications;
+    ALTER TABLE notifications_new RENAME TO notifications;
+    CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(user_id, is_read);
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `);
+}
+
+// Ensure department_level_groups has description & group_photo and drop obsolete voting columns if present
+const dlgColumns = db
+  .prepare('PRAGMA table_info(department_level_groups)')
+  .all() as Array<{ name: string }>;
+const dlgColSet = new Set(dlgColumns.map((c) => c.name));
+if (!dlgColSet.has('description')) {
+  db.exec("ALTER TABLE department_level_groups ADD COLUMN description TEXT NOT NULL DEFAULT ''");
+}
+if (!dlgColSet.has('group_photo')) {
+  db.exec('ALTER TABLE department_level_groups ADD COLUMN group_photo TEXT');
+}
+if (dlgColSet.has('voting_started_at') || dlgColSet.has('admin_user_id')) {
+  db.exec(`
+    BEGIN TRANSACTION;
+    CREATE TABLE department_level_groups_new (
+      group_key TEXT PRIMARY KEY,
+      department TEXT NOT NULL,
+      level TEXT NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      group_photo TEXT,
+      member_count INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO department_level_groups_new (group_key, department, level, name, description, group_photo, member_count)
+    SELECT group_key, department, level, name, COALESCE(description, ''), group_photo, member_count FROM department_level_groups;
+    DROP TABLE department_level_groups;
+    ALTER TABLE department_level_groups_new RENAME TO department_level_groups;
+    COMMIT;
+  `);
+}
+
+// Ensure department_group_members has notifications_muted column
+const dgmColumns = db
+  .prepare('PRAGMA table_info(department_group_members)')
+  .all() as Array<{ name: string }>;
+if (!new Set(dgmColumns.map((c) => c.name)).has('notifications_muted')) {
+  db.exec('ALTER TABLE department_group_members ADD COLUMN notifications_muted INTEGER NOT NULL DEFAULT 0');
+}
+
+// Initialize departmental & department+level group counters at 0 (no fake members)
+const insertDeptStmt = db.prepare(
+  'INSERT OR IGNORE INTO department_groups (department, member_count) VALUES (?, 0)',
+);
+const insertDeptLevelStmt = db.prepare(
+  'INSERT OR IGNORE INTO department_level_groups (group_key, department, level, name, description, member_count) VALUES (?, ?, ?, ?, ?, 0)',
+);
+
+for (const dept of KENPOLY_DEPARTMENTS) {
+  insertDeptStmt.run(dept);
+  for (const level of KENPOLY_LEVELS) {
+    insertDeptLevelStmt.run(
+      makeGroupKey(dept, level),
+      dept,
+      level,
+      makeGroupName(dept, level),
+      makeDefaultGroupDescription(dept, level),
+    );
+  }
+}
+
+db.exec(`
+  UPDATE department_level_groups
+  SET description = 'Official departmental group for ' || department || ' - ' || level || ' students.'
+  WHERE description = '' OR description IS NULL;
+`);
+
+// Initialize single real School Updates channel record
+db.prepare(
+  `INSERT OR IGNORE INTO school_updates_channel (id, name, description, channel_photo, updated_at)
+   VALUES ('main', 'School Updates', 'Stay informed about what is happening at Kenpoly. Important school announcements and campus updates.', NULL, ?)`,
+).run(Date.now());
+
+// Backfill earliest real user as owner if users exist and none is owner yet
+const existingOwner = db.prepare('SELECT id FROM users WHERE is_owner = 1 LIMIT 1').get();
+if (!existingOwner) {
+  const firstUser = db
+    .prepare('SELECT id FROM users ORDER BY created_at ASC LIMIT 1')
+    .get() as { id: string } | undefined;
+  if (firstUser) {
+    db.prepare("UPDATE users SET is_owner = 1, bio = 'Owner of Kenpoly Society' WHERE id = ?").run(
+      firstUser.id,
+    );
+  }
+}
+
+// Backfill any existing real users into their real departmental+level group if not yet recorded
+db.exec(`
+  INSERT OR IGNORE INTO department_group_members (user_id, department, level, joined_at)
+  SELECT id, department, level, created_at
+  FROM users
+  WHERE department_unlocked = 0;
+
+  UPDATE department_groups
+  SET member_count = (
+    SELECT COUNT(*)
+    FROM department_group_members m
+    WHERE m.department = department_groups.department
+  );
+
+  UPDATE department_level_groups
+  SET member_count = (
+    SELECT COUNT(*)
+    FROM department_group_members m
+    WHERE m.department = department_level_groups.department
+      AND m.level = department_level_groups.level
+  );
+`);

@@ -1,0 +1,125 @@
+import { useCallback, useEffect, useState } from 'react';
+import { ArrowLeft } from 'lucide-react';
+import type { Post, PostComment } from '../types';
+import { PostCard } from './PostCard';
+
+interface PostDetailPageProps {
+  postId: string;
+  token: string;
+  currentUserId: string;
+  currentUserIsOwner: boolean;
+  onBack: () => void;
+  onOpenProfile: (userId: string) => void;
+  onPostUpdated?: (postId: string, caption: string) => void;
+  onPostDeleted?: (postId: string) => void;
+  onShareToast: (msg: string) => void;
+}
+
+export function PostDetailPage({
+  postId,
+  token,
+  currentUserId,
+  currentUserIsOwner,
+  onBack,
+  onOpenProfile,
+  onPostUpdated,
+  onPostDeleted,
+  onShareToast,
+}: PostDetailPageProps) {
+  const [post, setPost] = useState<Post | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const loadPost = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await fetch(`/api/posts/${encodeURIComponent(postId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.post) {
+        setPost(null);
+        setError(typeof data.error === 'string' ? data.error : 'Post unavailable.');
+        return;
+      }
+      setPost(data.post as Post);
+    } catch {
+      setError('Network error. Could not load post.');
+    } finally {
+      setLoading(false);
+    }
+  }, [postId, token]);
+
+  useEffect(() => {
+    loadPost();
+  }, [loadPost]);
+
+  function handleLikeUpdated(_pid: string, liked: boolean, likesCount: number) {
+    setPost((prev) => (prev ? { ...prev, likedByMe: liked, likesCount } : null));
+  }
+
+  function handleCommentAdded(_pid: string, comment: PostComment, commentsCount: number) {
+    setPost((prev) =>
+      prev ? { ...prev, commentsCount, comments: [...prev.comments, comment] } : null,
+    );
+  }
+
+  function handlePostUpdated(pid: string, caption: string) {
+    setPost((prev) => (prev ? { ...prev, caption } : null));
+    onPostUpdated?.(pid, caption);
+  }
+
+  function handlePostDeleted(pid: string) {
+    onPostDeleted?.(pid);
+    onBack();
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] flex items-center gap-3 px-4 py-3">
+        <button
+          type="button"
+          onClick={onBack}
+          aria-label="Back"
+          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
+        >
+          <ArrowLeft size={20} />
+        </button>
+        <h1 className="font-display text-lg font-bold text-[#111111] dark:text-white">Post</h1>
+      </div>
+
+      {loading ? (
+        <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
+          <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">Loading post...</p>
+        </div>
+      ) : error || !post ? (
+        <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center space-y-4">
+          <p className="text-sm font-semibold text-[#111111] dark:text-white">
+            {error || 'Post unavailable.'}
+          </p>
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold cursor-pointer"
+          >
+            Go Back
+          </button>
+        </div>
+      ) : (
+        <PostCard
+          post={post}
+          token={token}
+          currentUserId={currentUserId}
+          currentUserIsOwner={currentUserIsOwner}
+          onLikeUpdated={handleLikeUpdated}
+          onCommentAdded={handleCommentAdded}
+          onPostUpdated={handlePostUpdated}
+          onPostDeleted={handlePostDeleted}
+          onShareToast={onShareToast}
+          onOpenProfile={onOpenProfile}
+        />
+      )}
+    </div>
+  );
+}
