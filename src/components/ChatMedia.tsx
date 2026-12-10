@@ -6,15 +6,20 @@ import {
   Play,
   Plus,
   Send,
-  Square,
+  Settings,
   Trash2,
   Video,
   X,
 } from 'lucide-react';
+import { compressImageFiles } from '../utils/imageCompress';
 import { formatDuration } from '../utils/time';
-import { FullscreenMediaModal } from './MediaViewer';
+import { formatVideoDuration, inspectVideoFile } from '../utils/videoUpload';
+import { FullscreenMediaModal, PostVideoPlayer } from './MediaViewer';
 
 const MAX_PHOTOS = 5;
+const WAVEFORM_BARS = [
+  32, 56, 44, 82, 68, 92, 52, 38, 74, 88, 60, 42, 78, 96, 64, 48, 84, 58, 40, 72, 90, 50, 62, 36,
+];
 
 interface VoiceNotePlayerProps {
   src: string;
@@ -78,40 +83,69 @@ export function VoiceNotePlayer({ src, durationSeconds, isMine }: VoiceNotePlaye
     }
   }
 
+  function seekToBar(index: number) {
+    const audio = audioRef.current;
+    if (!audio || effectiveDuration <= 0) return;
+    const ratio = (index + 0.5) / WAVEFORM_BARS.length;
+    audio.currentTime = Math.max(0, Math.min(effectiveDuration, ratio * effectiveDuration));
+    setCurrentTime(audio.currentTime);
+  }
+
   const effectiveDuration =
     duration > 0 ? duration : typeof durationSeconds === 'number' ? durationSeconds : 0;
   const progress =
-    effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
+    effectiveDuration > 0 ? Math.min(1, Math.max(0, currentTime / effectiveDuration)) : 0;
+  const activeBarsCount = Math.round(progress * WAVEFORM_BARS.length);
 
   return (
-    <div className="flex items-center gap-2.5 min-w-[190px] sm:min-w-[220px] py-0.5">
+    <div className="flex items-center gap-2.5 min-w-[205px] sm:min-w-[240px] py-0.5">
       <audio ref={audioRef} src={src} preload="metadata" className="hidden" />
       <button
         type="button"
         onClick={togglePlay}
         aria-label={playing ? 'Pause voice note' : 'Play voice note'}
-        className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+        className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
           isMine
             ? 'bg-white text-[#6D28D9] hover:bg-[#F5F3FF]'
             : 'bg-[#6D28D9] text-white hover:bg-[#5B21B6]'
         }`}
       >
-        {playing ? <Pause size={17} /> : <Play size={17} className="ml-0.5" />}
+        {playing ? <Pause size={18} /> : <Play size={18} className="ml-0.5" />}
       </button>
 
-      <div className="flex-1 min-w-0 space-y-1">
+      <div className="flex-1 min-w-0 space-y-1.5">
         <div
-          className={`h-1.5 rounded-full overflow-hidden ${
-            isMine ? 'bg-white/30' : 'bg-[#EDE9FE] dark:bg-[#3F3F46]'
-          }`}
+          className="flex items-center gap-[3px] h-7 cursor-pointer"
+          role="slider"
+          aria-label="Voice note waveform progress"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(effectiveDuration)}
+          aria-valuenow={Math.round(currentTime)}
+          tabIndex={0}
         >
-          <div
-            className={`h-full rounded-full transition-all ${
-              isMine ? 'bg-white' : 'bg-[#6D28D9] dark:bg-[#A78BFA]'
-            }`}
-            style={{ width: `${progress}%` }}
-          />
+          {WAVEFORM_BARS.map((heightPct, idx) => {
+            const isFilled = idx < activeBarsCount;
+            return (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => seekToBar(idx)}
+                aria-label={`Seek to ${Math.round(((idx + 1) / WAVEFORM_BARS.length) * 100)}%`}
+                className={`flex-1 rounded-full transition-colors cursor-pointer ${
+                  isMine
+                    ? isFilled
+                      ? 'bg-white'
+                      : 'bg-white/35 hover:bg-white/55'
+                    : isFilled
+                      ? 'bg-[#6D28D9] dark:bg-[#A78BFA]'
+                      : 'bg-[#DDD6FE] dark:bg-[#3F335E] hover:bg-[#C4B5FD]'
+                }`}
+                style={{ height: `${Math.max(24, heightPct)}%` }}
+              />
+            );
+          })}
         </div>
+
         <div
           className={`flex items-center justify-between text-[11px] font-medium tabular-nums ${
             isMine ? 'text-[#EDE9FE]' : 'text-[#4B4458] dark:text-zinc-300'
@@ -146,6 +180,7 @@ interface PendingAttachment {
   type: 'photo' | 'video';
   files: File[];
   previewUrls: string[];
+  durationSeconds?: number;
 }
 
 interface ChatComposerProps {
@@ -158,8 +193,11 @@ interface ChatComposerProps {
     filenames: string[];
     caption?: string;
     durationSeconds?: number;
+    onProgress?: (percent: number) => void;
   }) => Promise<void> | void;
 }
+
+const DEFAULT_RECORDING_BARS = [25, 45, 32, 60, 48, 72, 38, 56, 42, 64, 34, 52, 46, 30];
 
 export function ChatComposer({
   placeholder,
@@ -172,8 +210,12 @@ export function ChatComposer({
   const [pendingMedia, setPendingMedia] = useState<PendingAttachment | null>(null);
   const [recording, setRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [waveformLevels, setWaveformLevels] = useState<number[]>(DEFAULT_RECORDING_BARS);
   const [busyMedia, setBusyMedia] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [mediaError, setMediaError] = useState('');
+  const [permissionDenied, setPermissionDenied] = useState(false);
+  const [settingsGuideOpen, setSettingsGuideOpen] = useState(false);
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
@@ -181,18 +223,39 @@ export function ChatComposer({
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
+  const animFrameRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
   const recordStartRef = useRef<number>(0);
   const cancelRecordingRef = useRef(false);
   const pendingUrlsRef = useRef<string[]>([]);
+  const sendingTextRef = useRef(false);
 
   useEffect(() => {
     pendingUrlsRef.current = pendingMedia?.previewUrls ?? [];
   }, [pendingMedia]);
 
+  function stopWaveformMonitor() {
+    if (animFrameRef.current !== null) {
+      window.cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setWaveformLevels(DEFAULT_RECORDING_BARS);
+  }
+
   useEffect(() => {
     return () => {
       if (timerRef.current !== null) {
         window.clearInterval(timerRef.current);
+      }
+      if (animFrameRef.current !== null) {
+        window.cancelAnimationFrame(animFrameRef.current);
+      }
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
       }
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         cancelRecordingRef.current = true;
@@ -220,6 +283,7 @@ export function ChatComposer({
     e.target.value = '';
     if (picked.length === 0) return;
     setMediaError('');
+    setPermissionDenied(false);
 
     if (pendingMedia?.type === 'video') {
       setMediaError('You cannot post photo and video together.');
@@ -267,11 +331,12 @@ export function ChatComposer({
     setMediaError('');
   }
 
-  function handleSelectVideo(e: ChangeEvent<HTMLInputElement>) {
+  async function handleSelectVideo(e: ChangeEvent<HTMLInputElement>) {
     const picked = Array.from(e.target.files ?? []);
     e.target.value = '';
     if (picked.length === 0) return;
     setMediaError('');
+    setPermissionDenied(false);
 
     if (pendingMedia?.type === 'photo') {
       setMediaError('You cannot post photo and video together.');
@@ -284,52 +349,89 @@ export function ChatComposer({
     }
 
     const file = picked[0];
-    if (!file.type.startsWith('video/')) {
-      setMediaError('Please select a valid video file.');
-      return;
-    }
-    if (file.size > 25 * 1024 * 1024) {
-      setMediaError('Video must be under 25 MB.');
+    const check = await inspectVideoFile(file);
+    if (check.ok === false) {
+      setMediaError(check.error);
       return;
     }
 
-    const previewUrl = URL.createObjectURL(file);
     setPendingMedia({
       type: 'video',
       files: [file],
-      previewUrls: [previewUrl],
+      previewUrls: [check.objectUrl],
+      durationSeconds: check.durationSeconds,
     });
   }
 
   async function handleSendPendingMedia() {
     if (!pendingMedia || busyMedia || disabled) return;
     setBusyMedia(true);
+    setUploadProgress(0);
     setMediaError('');
     const current = pendingMedia;
     const currentCaption = caption.trim();
-    // Detach state without revoking immediately so optimistic message can use previewUrls until uploaded
     setPendingMedia(null);
     setCaption('');
     if (photoInputRef.current) photoInputRef.current.value = '';
     if (videoInputRef.current) videoInputRef.current.value = '';
 
     try {
+      const filesToSend =
+        current.type === 'photo'
+          ? await compressImageFiles(current.files, { maxDimension: 1440 })
+          : current.files;
+
       await onSendMedia({
         type: current.type,
-        files: current.files,
-        filenames: current.files.map((f) => f.name),
+        files: filesToSend,
+        filenames: filesToSend.map((f) => f.name),
         caption: currentCaption,
+        durationSeconds: current.durationSeconds,
+        onProgress: (pct) => setUploadProgress(pct),
       });
     } catch {
       setMediaError('Could not send media.');
     } finally {
       current.previewUrls.forEach((url) => URL.revokeObjectURL(url));
       setBusyMedia(false);
+      setUploadProgress(null);
+    }
+  }
+
+  function startWaveformMonitor(stream: MediaStream) {
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      analyser.smoothingTimeConstant = 0.7;
+      source.connect(analyser);
+      const buffer = new Uint8Array(analyser.frequencyBinCount);
+
+      const tick = () => {
+        analyser.getByteFrequencyData(buffer);
+        const bars: number[] = [];
+        const step = Math.max(1, Math.floor(buffer.length / DEFAULT_RECORDING_BARS.length));
+        for (let i = 0; i < DEFAULT_RECORDING_BARS.length; i++) {
+          const val = buffer[(i * step) % buffer.length] || 0;
+          bars.push(Math.max(20, Math.min(100, Math.round((val / 255) * 95) + 18)));
+        }
+        setWaveformLevels(bars);
+        animFrameRef.current = window.requestAnimationFrame(tick);
+      };
+      animFrameRef.current = window.requestAnimationFrame(tick);
+    } catch {
+      // Fallback animated pulse bars remain visible during recording
     }
   }
 
   async function startRecording() {
     setMediaError('');
+    setPermissionDenied(false);
+
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices?.getUserMedia ||
@@ -341,14 +443,17 @@ export function ChatComposer({
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      setSettingsGuideOpen(false);
       streamRef.current = stream;
 
       const candidates = [
         'audio/webm;codecs=opus',
         'audio/webm',
+        'audio/mp4;codecs=mp4a.40.2',
         'audio/mp4',
         'audio/ogg;codecs=opus',
         'audio/ogg',
+        'audio/wav',
       ];
       const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported(m));
       const recorder = chosenMime
@@ -371,6 +476,7 @@ export function ChatComposer({
           window.clearInterval(timerRef.current);
           timerRef.current = null;
         }
+        stopWaveformMonitor();
         stream.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
         setRecording(false);
@@ -394,7 +500,9 @@ export function ChatComposer({
           ? '.ogg'
           : mime.includes('mp4')
             ? '.m4a'
-            : '.webm';
+            : mime.includes('wav')
+              ? '.wav'
+              : '.webm';
 
         setBusyMedia(true);
         try {
@@ -414,11 +522,24 @@ export function ChatComposer({
       recorderRef.current = recorder;
       recorder.start(250);
       setRecording(true);
+      startWaveformMonitor(stream);
       timerRef.current = window.setInterval(() => {
         setRecordingSeconds(Math.round((Date.now() - recordStartRef.current) / 1000));
       }, 500);
-    } catch {
-      setMediaError('Microphone permission denied or unavailable.');
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : '';
+      if (
+        errName === 'NotAllowedError' ||
+        errName === 'PermissionDeniedError' ||
+        errName === 'SecurityError'
+      ) {
+        setPermissionDenied(true);
+        setMediaError(
+          'Microphone permission denied. Tap here to allow microphone in browser settings.',
+        );
+      } else {
+        setMediaError('Microphone unavailable. Connect a microphone and try again.');
+      }
     }
   }
 
@@ -441,10 +562,16 @@ export function ChatComposer({
       return;
     }
     const trimmed = draft.trim();
-    if (!trimmed || disabled) return;
+    if (!trimmed || disabled || sendingTextRef.current) return;
+    sendingTextRef.current = true;
     setMediaError('');
+    setPermissionDenied(false);
     setDraft('');
-    await onSendText(trimmed);
+    try {
+      await onSendText(trimmed);
+    } finally {
+      sendingTextRef.current = false;
+    }
   }
 
   const hasPhotos = pendingMedia?.type === 'photo';
@@ -454,15 +581,29 @@ export function ChatComposer({
   return (
     <div className="border-t border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221]">
       {mediaError && (
-        <div className="px-3 pt-2 flex items-center justify-between gap-2">
-          <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
-            {mediaError}
-          </p>
+        <div className="px-3 pt-2.5 flex items-start justify-between gap-2">
+          {permissionDenied ? (
+            <button
+              type="button"
+              onClick={() => setSettingsGuideOpen(true)}
+              role="alert"
+              className="text-left text-xs font-semibold text-[#6D28D9] dark:text-[#C4B5FD] underline decoration-[#6D28D9]/60 cursor-pointer"
+            >
+              {mediaError}
+            </button>
+          ) : (
+            <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+              {mediaError}
+            </p>
+          )}
           <button
             type="button"
-            onClick={() => setMediaError('')}
+            onClick={() => {
+              setMediaError('');
+              setPermissionDenied(false);
+            }}
             aria-label="Dismiss error"
-            className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
+            className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] shrink-0 cursor-pointer"
           >
             Close
           </button>
@@ -473,10 +614,10 @@ export function ChatComposer({
       {pendingMedia && (
         <div className="p-3 border-b border-[#F3EEFF] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] space-y-2.5">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] tabular-nums">
+            <p className="text-xs font-bold text-[#4C1D95] dark:text-[#C4B5FD] tabular-nums">
               {hasPhotos
                 ? `Selected photos (${photoCount}/${MAX_PHOTOS})`
-                : 'Video ready to send (1/1)'}
+                : `Video (${formatVideoDuration(pendingMedia.durationSeconds)} · Max 0:30)`}
             </p>
             <button
               type="button"
@@ -520,11 +661,13 @@ export function ChatComposer({
               )}
             </div>
           ) : (
-            <video
-              src={pendingMedia.previewUrls[0]}
-              controls
-              className="w-40 h-24 rounded-xl bg-black object-cover"
-            />
+            <div className="max-w-[240px]">
+              <PostVideoPlayer
+                src={pendingMedia.previewUrls[0]}
+                compact
+                roundedClass="rounded-xl"
+              />
+            </div>
           )}
 
           <div className="flex items-center gap-2">
@@ -549,7 +692,22 @@ export function ChatComposer({
         </div>
       )}
 
-      {/* Hidden Gallery Inputs (Photos allow multiple 1-5; Video allows picking so >1 shows clear error) */}
+      {busyMedia && uploadProgress !== null && (
+        <div className="px-3 py-2 border-b border-zinc-100 dark:border-[#2C2342] bg-[#F5F2FB] dark:bg-[#1B1529] space-y-1">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-[#4C1D95] dark:text-[#C4B5FD] tabular-nums">
+            <span>Uploading media...</span>
+            <span>{uploadProgress}%</span>
+          </div>
+          <div className="h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+            <div
+              className="h-full bg-[#4C1D95] transition-all duration-150"
+              style={{ width: `${uploadProgress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Hidden Gallery Inputs */}
       <input
         ref={photoInputRef}
         type="file"
@@ -571,36 +729,49 @@ export function ChatComposer({
 
       {/* Voice Note Recording Bar OR Normal Composer */}
       {recording ? (
-        <div className="p-3 flex items-center justify-between gap-2 bg-[#FAF8FF] dark:bg-[#1E1633]">
+        <div className="p-3 flex items-center justify-between gap-2.5 bg-[#FAF8FF] dark:bg-[#1E1633]">
           <button
             type="button"
             onClick={cancelRecording}
             aria-label="Cancel voice recording"
-            className="min-w-[44px] min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-red-600 flex items-center justify-center cursor-pointer"
+            className="min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-red-600 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
           >
-            <Trash2 size={18} />
+            <Trash2 size={16} />
+            <span>Cancel</span>
           </button>
 
-          <div className="flex-1 flex items-center justify-center gap-2.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#6D28D9] animate-pulse" />
-            <span className="text-sm font-semibold text-[#111111] dark:text-white tabular-nums">
-              Recording {formatDuration(recordingSeconds)}
+          <div className="flex-1 min-w-0 flex items-center gap-2.5 justify-center">
+            <span
+              className="w-3 h-3 rounded-full bg-red-600 animate-pulse shrink-0"
+              aria-hidden="true"
+            />
+            <span className="text-sm font-bold text-[#111111] dark:text-white tabular-nums shrink-0">
+              {formatDuration(recordingSeconds)}
             </span>
+            <div className="flex items-center gap-[3px] h-7 flex-1 max-w-[140px]" aria-hidden="true">
+              {waveformLevels.map((lvl, idx) => (
+                <span
+                  key={idx}
+                  className="flex-1 rounded-full bg-[#6D28D9] dark:bg-[#A78BFA] transition-all duration-100"
+                  style={{ height: `${lvl}%` }}
+                />
+              ))}
+            </div>
           </div>
 
           <button
             type="button"
             onClick={stopAndSendRecording}
-            aria-label="Stop and send voice note"
-            className="min-h-[44px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            aria-label="Send voice note"
+            className="min-h-[44px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
           >
-            <Square size={14} fill="currentColor" />
+            <Send size={15} />
             <span>Send</span>
           </button>
         </div>
       ) : (
         <form onSubmit={handleSubmitText} className="p-2.5 sm:p-3 flex items-center gap-1.5 sm:gap-2">
-          {/* Hide Photo button if a Video is selected */}
+          {/* Photo button */}
           {!hasVideo && (
             <button
               type="button"
@@ -608,13 +779,13 @@ export function ChatComposer({
               disabled={disabled || busyMedia || photoCount >= MAX_PHOTOS}
               aria-label="Send photo"
               title="Send 1 to 5 photos"
-              className="min-w-[42px] min-h-[44px] rounded-xl text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+              className="min-w-[40px] min-h-[44px] rounded-xl text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
             >
               <Camera size={20} />
             </button>
           )}
 
-          {/* Hide Video button if Photos are selected */}
+          {/* Video button */}
           {!hasPhotos && (
             <button
               type="button"
@@ -622,11 +793,23 @@ export function ChatComposer({
               disabled={disabled || busyMedia || hasVideo}
               aria-label="Send video"
               title="Send 1 video"
-              className="min-w-[42px] min-h-[44px] rounded-xl text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+              className="min-w-[40px] min-h-[44px] rounded-xl text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
             >
               <Video size={20} />
             </button>
           )}
+
+          {/* Big, Visible, Purple Microphone Button beside Photo and Video icons (Always Visible) */}
+          <button
+            type="button"
+            onClick={startRecording}
+            disabled={disabled || busyMedia}
+            aria-label="Record voice note"
+            title="Record voice note"
+            className="min-w-[44px] min-h-[44px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white shadow-xs flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <Mic size={22} />
+          </button>
 
           <input
             type="text"
@@ -638,28 +821,84 @@ export function ChatComposer({
             className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 py-2 text-sm text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
           />
 
-          {draft.trim() || pendingMedia ? (
-            <button
-              type="submit"
-              disabled={disabled || busyMedia}
-              aria-label="Send message"
-              className="min-w-[44px] min-h-[44px] px-3.5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <Send size={18} />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={startRecording}
-              disabled={disabled || busyMedia}
-              aria-label="Record voice note"
-              title="Record voice note"
-              className="min-w-[44px] min-h-[44px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <Mic size={19} />
-            </button>
-          )}
+          <button
+            type="submit"
+            disabled={disabled || busyMedia || (!draft.trim() && !pendingMedia)}
+            aria-label="Send message"
+            className="min-w-[44px] min-h-[44px] px-3.5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-40 text-white flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <Send size={18} />
+          </button>
         </form>
+      )}
+
+      {/* Microphone Browser Settings Guidance Sheet */}
+      {settingsGuideOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setSettingsGuideOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md bg-white dark:bg-[#161221] rounded-t-3xl sm:rounded-3xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-[#F5F3FF] dark:bg-[#231B36] text-[#6D28D9] dark:text-[#C4B5FD] flex items-center justify-center shrink-0">
+                  <Settings size={20} />
+                </div>
+                <h3 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                  Allow Microphone Access
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettingsGuideOpen(false)}
+                aria-label="Close"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#4B4458] dark:text-[#B8AECB] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-xs text-[#4B4458] dark:text-[#D0C7E2] leading-relaxed">
+              <p>
+                Your browser blocked microphone access for this site. Follow these steps to turn it on:
+              </p>
+              <ol className="list-decimal pl-4 space-y-1.5">
+                <li>
+                  Tap the <span className="font-semibold text-[#111111] dark:text-white">lock or tune icon</span> next to the website address bar.
+                </li>
+                <li>
+                  Open <span className="font-semibold text-[#111111] dark:text-white">Permissions</span> or <span className="font-semibold text-[#111111] dark:text-white">Site settings</span>.
+                </li>
+                <li>
+                  Set <span className="font-semibold text-[#111111] dark:text-white">Microphone</span> to <span className="font-semibold text-[#6D28D9] dark:text-[#C4B5FD]">Allow</span>, then tap Try Microphone Again below.
+                </li>
+              </ol>
+            </div>
+
+            <div className="flex items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setSettingsGuideOpen(false)}
+                className="flex-1 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-xs font-semibold text-[#4B4458] dark:text-[#D0C7E2] cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={startRecording}
+                className="flex-1 min-h-[44px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Mic size={16} />
+                <span>Try Microphone Again</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

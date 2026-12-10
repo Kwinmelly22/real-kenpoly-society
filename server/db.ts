@@ -25,9 +25,12 @@ export function makeDefaultGroupDescription(department: string, level: string): 
 
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 10000;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -64000;
   PRAGMA foreign_keys = ON;
 
-  DROP TABLE IF EXISTS stories;
   DROP TABLE IF EXISTS group_admin_votes;
 
   CREATE TABLE IF NOT EXISTS users (
@@ -208,7 +211,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     actor_id TEXT,
-    type TEXT NOT NULL CHECK (type IN ('follow', 'like', 'comment', 'mention', 'message', 'dept_join', 'group_message', 'admin_announcement')),
+    type TEXT NOT NULL CHECK (type IN ('follow', 'like', 'comment', 'mention', 'message', 'dept_join', 'group_message', 'admin_announcement', 'event_reminder', 'event_comment', 'gist_like', 'gist_comment', 'crush_like', 'crush_comment', 'market_order', 'market_offer', 'boost_update', 'artist_follow', 'artist_booking')),
     entity_id TEXT,
     message_text TEXT NOT NULL,
     is_read INTEGER NOT NULL DEFAULT 0,
@@ -217,14 +220,303 @@ db.exec(`
     FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY,
+    organizer_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    location TEXT NOT NULL,
+    dress_code TEXT NOT NULL DEFAULT '',
+    event_date TEXT NOT NULL,
+    event_time TEXT NOT NULL,
+    event_at INTEGER NOT NULL,
+    photo_url TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (organizer_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS event_rsvps (
+    event_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('going', 'interested', 'not_going')),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (event_id, user_id),
+    FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS event_comments (
+    id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS event_reminders_sent (
+    event_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    PRIMARY KEY (event_id, user_id),
+    FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS real_gist_posts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS real_gist_likes (
+    post_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (post_id, user_id),
+    FOREIGN KEY (post_id) REFERENCES real_gist_posts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS real_gist_comments (
+    id TEXT PRIMARY KEY,
+    post_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (post_id) REFERENCES real_gist_posts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS marketplace_items (
+    id TEXT PRIMARY KEY,
+    seller_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    price_ngn INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    description TEXT NOT NULL,
+    location TEXT NOT NULL,
+    media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video')),
+    media_urls TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'reserved', 'sold')),
+    reserved_for_user_id TEXT,
+    boost_plan TEXT CHECK (boost_plan IN ('3_days', '7_days')),
+    boost_expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (seller_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (reserved_for_user_id) REFERENCES users(id) ON DELETE SET NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS marketplace_orders (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    buyer_id TEXT NOT NULL,
+    seller_id TEXT NOT NULL,
+    order_type TEXT NOT NULL CHECK (order_type IN ('buy', 'offer')),
+    offer_price INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'rejected')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (item_id) REFERENCES marketplace_items(id) ON DELETE CASCADE,
+    FOREIGN KEY (buyer_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (seller_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS marketplace_boost_requests (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    seller_id TEXT NOT NULL,
+    plan TEXT NOT NULL CHECK (plan IN ('3_days', '7_days')),
+    amount_ngn INTEGER NOT NULL,
+    receipt_url TEXT,
+    receipt_note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    created_at INTEGER NOT NULL,
+    reviewed_at INTEGER,
+    FOREIGN KEY (item_id) REFERENCES marketplace_items(id) ON DELETE CASCADE,
+    FOREIGN KEY (seller_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS bori_places (
+    id TEXT PRIMARY KEY,
+    creator_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'Bori Place',
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    photo_urls TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (creator_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS app_visits (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    department TEXT NOT NULL,
+    level TEXT NOT NULL,
+    visit_date TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS crush_posts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    media_urls TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS crush_likes (
+    post_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (post_id, user_id),
+    FOREIGN KEY (post_id) REFERENCES crush_posts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS crush_comments (
+    id TEXT PRIMARY KEY,
+    post_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (post_id) REFERENCES crush_posts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS anonymous_posts (
+    id TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    reports_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS anonymous_post_reactions (
+    post_id TEXT NOT NULL,
+    voter_hash TEXT NOT NULL,
+    emoji TEXT NOT NULL CHECK (emoji IN ('❤️', '😂', '😮', '😢', '🔥', '👀')),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (post_id, voter_hash),
+    FOREIGN KEY (post_id) REFERENCES anonymous_posts(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS anonymous_post_reports (
+    post_id TEXT NOT NULL,
+    voter_hash TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (post_id, voter_hash),
+    FOREIGN KEY (post_id) REFERENCES anonymous_posts(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS user_statuses (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    media_type TEXT NOT NULL CHECK (media_type IN ('photo', 'video')),
+    media_url TEXT NOT NULL,
+    caption TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS user_status_views (
+    status_id TEXT NOT NULL,
+    viewer_id TEXT NOT NULL,
+    viewed_at INTEGER NOT NULL,
+    PRIMARY KEY (status_id, viewer_id),
+    FOREIGN KEY (status_id) REFERENCES user_statuses(id) ON DELETE CASCADE,
+    FOREIGN KEY (viewer_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS artist_profiles (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL UNIQUE,
+    stage_name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    bio TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    cover_photo_url TEXT,
+    portfolio_urls TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS artist_follows (
+    artist_id TEXT NOT NULL,
+    follower_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (artist_id, follower_id),
+    FOREIGN KEY (artist_id) REFERENCES artist_profiles(id) ON DELETE CASCADE,
+    FOREIGN KEY (follower_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS artist_bookings (
+    id TEXT PRIMARY KEY,
+    artist_id TEXT NOT NULL,
+    artist_user_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    booking_type TEXT NOT NULL DEFAULT 'book' CHECK (booking_type IN ('book', 'collab')),
+    event_date TEXT NOT NULL DEFAULT '',
+    budget_note TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'declined')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (artist_id) REFERENCES artist_profiles(id) ON DELETE CASCADE,
+    FOREIGN KEY (artist_user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (requester_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS server_keys (
+    name TEXT PRIMARY KEY,
+    secret TEXT NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_posts_user_created ON posts(user_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_likes_user_post ON likes(user_id, post_id);
   CREATE INDEX IF NOT EXISTS idx_comments_post_id ON comments(post_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_follows_following ON follows(following_id, follower_id);
+  CREATE INDEX IF NOT EXISTS idx_blocks_blocker ON blocks(blocker_id, blocked_id);
+  CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked_id, blocker_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
   CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_messages_receiver_unread ON messages(receiver_id, is_read);
   CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_key, created_at ASC);
   CREATE INDEX IF NOT EXISTS idx_school_updates_created ON school_updates_posts(created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(user_id, is_read);
+  CREATE INDEX IF NOT EXISTS idx_events_event_at ON events(event_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_event_comments_event ON event_comments(event_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_real_gist_created ON real_gist_posts(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_real_gist_comments_post ON real_gist_comments(post_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_crush_posts_created ON crush_posts(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_crush_comments_post ON crush_comments(post_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_anonymous_posts_created ON anonymous_posts(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_marketplace_created ON marketplace_items(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_marketplace_status_created ON marketplace_items(status, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_marketplace_boost ON marketplace_items(boost_expires_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_marketplace_orders_item ON marketplace_orders(item_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_boost_requests_status ON marketplace_boost_requests(status, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_app_visits_date ON app_visits(visit_date, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_user_statuses_expires ON user_statuses(expires_at DESC, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_user_statuses_user ON user_statuses(user_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_artist_profiles_cat_created ON artist_profiles(category, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_artist_follows_artist ON artist_follows(artist_id, follower_id);
+  CREATE INDEX IF NOT EXISTS idx_artist_follows_follower ON artist_follows(follower_id, artist_id);
+  CREATE INDEX IF NOT EXISTS idx_artist_bookings_artist ON artist_bookings(artist_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_artist_bookings_requester ON artist_bookings(requester_id, created_at DESC);
 `);
 
 // Ensure existing users table has required columns
@@ -280,6 +572,9 @@ if (!msgColSet.has('deleted_for_sender')) {
 if (!msgColSet.has('deleted_for_receiver')) {
   db.exec('ALTER TABLE messages ADD COLUMN deleted_for_receiver INTEGER NOT NULL DEFAULT 0');
 }
+if (!msgColSet.has('market_item_id')) {
+  db.exec('ALTER TABLE messages ADD COLUMN market_item_id TEXT');
+}
 
 const gmColumns = db.prepare('PRAGMA table_info(group_messages)').all() as Array<{ name: string }>;
 if (!new Set(gmColumns.map((c) => c.name)).has('media_urls')) {
@@ -319,11 +614,19 @@ if (groupMsgSql && groupMsgSql.sql.includes("'system'")) {
   `);
 }
 
-// Clean up any leftover voting notifications and remove 'vote' from notifications constraint if needed
+// Migrate notifications table CHECK constraint to remove 'vote' and include Events & Real Gist types
 const notifTableSql = db
   .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'")
   .get() as { sql: string } | undefined;
-if (notifTableSql && notifTableSql.sql.includes("'vote'")) {
+if (
+  notifTableSql &&
+  (notifTableSql.sql.includes("'vote'") ||
+    !notifTableSql.sql.includes("'event_reminder'") ||
+    !notifTableSql.sql.includes("'market_order'") ||
+    !notifTableSql.sql.includes("'crush_like'") ||
+    !notifTableSql.sql.includes("'artist_follow'") ||
+    !notifTableSql.sql.includes("'artist_booking'"))
+) {
   db.exec(`
     PRAGMA foreign_keys = OFF;
     BEGIN TRANSACTION;
@@ -332,7 +635,7 @@ if (notifTableSql && notifTableSql.sql.includes("'vote'")) {
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
       actor_id TEXT,
-      type TEXT NOT NULL CHECK (type IN ('follow', 'like', 'comment', 'mention', 'message', 'dept_join', 'group_message', 'admin_announcement')),
+      type TEXT NOT NULL CHECK (type IN ('follow', 'like', 'comment', 'mention', 'message', 'dept_join', 'group_message', 'admin_announcement', 'event_reminder', 'event_comment', 'gist_like', 'gist_comment', 'crush_like', 'crush_comment', 'market_order', 'market_offer', 'boost_update', 'artist_follow', 'artist_booking')),
       entity_id TEXT,
       message_text TEXT NOT NULL,
       is_read INTEGER NOT NULL DEFAULT 0,

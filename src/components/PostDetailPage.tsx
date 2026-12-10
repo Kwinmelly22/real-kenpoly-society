@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import type { Post, PostComment } from '../types';
+import { fetchWithTimeout } from '../utils/network';
 import { PostCard } from './PostCard';
 
 interface PostDetailPageProps {
@@ -34,9 +35,13 @@ export function PostDetailPage({
     setLoading(true);
     setError('');
     try {
-      const res = await fetch(`/api/posts/${encodeURIComponent(postId)}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        `/api/posts/${encodeURIComponent(postId)}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.post) {
         setPost(null);

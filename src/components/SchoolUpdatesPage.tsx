@@ -23,7 +23,14 @@ import type {
   SchoolUpdatesReactionType,
   UserSummary,
 } from '../types';
+import { compressImageFiles } from '../utils/imageCompress';
+import { fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
+import {
+  formatVideoDuration,
+  inspectVideoFile,
+  uploadFormDataWithProgress,
+} from '../utils/videoUpload';
 import { Avatar } from './Avatar';
 import { FullscreenMediaModal, PostVideoPlayer, SwipeablePhotoGallery } from './MediaViewer';
 
@@ -77,6 +84,8 @@ export function SchoolUpdatesPage({
   const [photoPreviewUrls, setPhotoPreviewUrls] = useState<string[]>([]);
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
+  const [videoDurationSeconds, setVideoDurationSeconds] = useState<number | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [composerError, setComposerError] = useState('');
   const [posting, setPosting] = useState(false);
 
@@ -117,9 +126,11 @@ export function SchoolUpdatesPage({
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const res = await fetch('/api/school-updates', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const res = await fetchWithTimeout(
+          '/api/school-updates',
+          { headers: { Authorization: `Bearer ${token}` } },
+          5000,
+        );
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.channel) {
           if (!silent) {
@@ -135,8 +146,10 @@ export function SchoolUpdatesPage({
         }
         setAdmins(Array.isArray(data.admins) ? (data.admins as SchoolUpdatesAdmin[]) : []);
         setPosts(Array.isArray(data.posts) ? (data.posts as SchoolUpdatesPost[]) : []);
-      } catch {
-        if (!silent) setError('Network error. Could not load School Updates.');
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Network error. Could not load School Updates.');
+        }
       } finally {
         if (!silent) setLoading(false);
       }
@@ -277,6 +290,8 @@ export function SchoolUpdatesPage({
     setPhotoPreviewUrls([]);
     setVideoFile(null);
     setVideoPreviewUrl(null);
+    setVideoDurationSeconds(null);
+    setUploadProgress(null);
     if (photoInputRef.current) photoInputRef.current.value = '';
     if (videoInputRef.current) videoInputRef.current.value = '';
   }
@@ -321,7 +336,7 @@ export function SchoolUpdatesPage({
     setComposerError('');
   }
 
-  function handleSelectVideo(e: ChangeEvent<HTMLInputElement>) {
+  async function handleSelectVideo(e: ChangeEvent<HTMLInputElement>) {
     const picked = Array.from(e.target.files ?? []);
     e.target.value = '';
     if (picked.length === 0) return;
@@ -338,17 +353,16 @@ export function SchoolUpdatesPage({
     }
 
     const file = picked[0];
-    if (!file.type.startsWith('video/')) {
-      setComposerError('Please select a valid video file.');
-      return;
-    }
-    if (file.size > 25 * 1024 * 1024) {
-      setComposerError('Video must be under 25MB.');
+    const check = await inspectVideoFile(file);
+    if (check.ok === false) {
+      setComposerError(check.error);
       return;
     }
 
+    if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
     setVideoFile(file);
-    setVideoPreviewUrl(URL.createObjectURL(file));
+    setVideoPreviewUrl(check.objectUrl);
+    setVideoDurationSeconds(check.durationSeconds);
   }
 
   async function handlePublishPost(e: FormEvent) {
@@ -371,24 +385,33 @@ export function SchoolUpdatesPage({
     }
 
     setPosting(true);
+    setUploadProgress(0);
     try {
       const formData = new FormData();
       formData.append('type', postType);
       formData.append('content', trimmed);
 
       if (postType === 'photo') {
-        photoFiles.forEach((f) => formData.append('media', f));
+        const compressed = await compressImageFiles(photoFiles, { maxDimension: 1440 });
+        compressed.forEach((f) => formData.append('media', f));
       } else if (postType === 'video' && videoFile) {
         formData.append('media', videoFile);
+        if (videoDurationSeconds !== null) {
+          formData.append('videoDurationSeconds', String(videoDurationSeconds));
+        }
       }
 
-      const res = await fetch('/api/school-updates/posts', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
+      const { ok, data } = await uploadFormDataWithProgress<{
+        post?: SchoolUpdatesPost;
+        error?: string;
+      }>({
+        url: '/api/school-updates/posts',
+        token,
+        formData,
+        onProgress: (pct) => setUploadProgress(pct),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.post) {
+
+      if (!ok || !data.post) {
         setComposerError(typeof data.error === 'string' ? data.error : 'Could not publish update.');
         return;
       }
@@ -396,12 +419,13 @@ export function SchoolUpdatesPage({
       clearComposerMedia();
       setPostText('');
       // Prepend newest update at top
-      setPosts((prev) => [data.post as SchoolUpdatesPost, ...prev]);
+      setPosts((prev) => [data.post!, ...prev]);
       onShareToast('School update posted.');
     } catch {
       setComposerError('Network error. Could not post update.');
     } finally {
       setPosting(false);
+      setUploadProgress(null);
     }
   }
 
@@ -959,6 +983,25 @@ export function SchoolUpdatesPage({
               placeholder="Write an official school update..."
               className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 py-2.5 text-sm text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] resize-none"
             />
+            {posting && uploadProgress !== null && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-[#4C1D95] dark:text-[#C4B5FD] tabular-nums">
+                  <span>
+                    {videoFile && videoDurationSeconds
+                      ? `Uploading video (${formatVideoDuration(videoDurationSeconds)})`
+                      : 'Uploading update...'}
+                  </span>
+                  <span>{uploadProgress}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                  <div
+                    className="h-full bg-[#4C1D95] transition-all duration-150"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 {!hasVideo && (
@@ -980,7 +1023,11 @@ export function SchoolUpdatesPage({
                     className="min-h-[40px] px-3 rounded-xl bg-[#F5F3FF] dark:bg-[#231B36] hover:bg-[#EDE9FE] dark:hover:bg-[#2D2246] disabled:opacity-45 text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Video size={16} />
-                    <span>Video</span>
+                    <span>
+                      {videoDurationSeconds
+                        ? `Video (${formatVideoDuration(videoDurationSeconds)})`
+                        : 'Video'}
+                    </span>
                   </button>
                 )}
               </div>

@@ -1,25 +1,39 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   Ban,
+  Check,
   ChevronRight,
+  Copy,
+  Crown,
+  Database,
   Eye,
   EyeOff,
   LogOut,
   Moon,
+  RefreshCw,
   Sun,
   Trash2,
   UserCog,
 } from 'lucide-react';
+import { SUPABASE_FULL_SETUP_SQL } from '../lib/supabase';
 import type { ThemeMode } from '../types';
+import {
+  fetchWithTimeout,
+  getCachedSupabaseHealthSync,
+  loadCachedSupabaseHealth,
+  saveCachedSupabaseHealth,
+} from '../utils/network';
 
 interface SettingsPageProps {
   theme: ThemeMode;
   token: string;
+  isOwner?: boolean;
   onBack: () => void;
   onOpenEditProfile: () => void;
   onToggleTheme: (nextTheme: ThemeMode) => void;
   onOpenBlockedUsers: () => void;
+  onOpenOwnerDashboard?: () => void;
   onLogOut: () => void;
   onAccountDeleted: () => void;
 }
@@ -27,14 +41,44 @@ interface SettingsPageProps {
 export function SettingsPage({
   theme,
   token,
+  isOwner = false,
   onBack,
   onOpenEditProfile,
   onToggleTheme,
   onOpenBlockedUsers,
+  onOpenOwnerDashboard,
   onLogOut,
   onAccountDeleted,
 }: SettingsPageProps) {
   const [confirmLogoutOpen, setConfirmLogoutOpen] = useState(false);
+
+  // Supabase cloud sync health state (loaded from cache; only checks when user taps Refresh)
+  const initialCachedSbHealth = getCachedSupabaseHealthSync();
+  const [sbHealth, setSbHealth] = useState<{
+    hasChecked: boolean;
+    checking: boolean;
+    connected: boolean;
+    missingTables: string[];
+    missingBuckets: string[];
+    error?: string;
+  }>(() =>
+    initialCachedSbHealth
+      ? {
+          hasChecked: true,
+          checking: false,
+          connected: initialCachedSbHealth.connected,
+          missingTables: initialCachedSbHealth.missingTables,
+          missingBuckets: initialCachedSbHealth.missingBuckets,
+        }
+      : {
+          hasChecked: false,
+          checking: false,
+          connected: false,
+          missingTables: [],
+          missingBuckets: [],
+        },
+  );
+  const [copiedFullSql, setCopiedFullSql] = useState(false);
 
   // Delete account 2-step state: 'idle' -> 'pin' -> 'final'
   const [deleteStep, setDeleteStep] = useState<'idle' | 'pin' | 'final'>('idle');
@@ -42,6 +86,134 @@ export function SettingsPage({
   const [showDeletePin, setShowDeletePin] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
+
+  // Hydrate cached Supabase Connected status from IndexedDB without triggering a network check
+  useEffect(() => {
+    let active = true;
+    void loadCachedSupabaseHealth().then((cached) => {
+      if (!active || !cached) return;
+      setSbHealth((prev) => {
+        if (prev.checking) return prev;
+        return {
+          hasChecked: true,
+          checking: false,
+          connected: cached.connected,
+          missingTables: cached.missingTables,
+          missingBuckets: cached.missingBuckets,
+        };
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const checkSupabaseHealth = useCallback(async () => {
+    const priorCached = getCachedSupabaseHealthSync() ?? (await loadCachedSupabaseHealth());
+    const wasConnected =
+      Boolean(
+        priorCached &&
+          priorCached.connected &&
+          priorCached.missingTables.length === 0 &&
+          priorCached.missingBuckets.length === 0,
+      ) ||
+      Boolean(
+        sbHealth.connected &&
+          sbHealth.missingTables.length === 0 &&
+          sbHealth.missingBuckets.length === 0,
+      );
+
+    setSbHealth((prev) => ({ ...prev, checking: true, error: undefined }));
+    try {
+      const res = await fetchWithTimeout(
+        '/api/supabase/health',
+        { headers: { Authorization: `Bearer ${token}` } },
+        30000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (wasConnected) {
+          setSbHealth({
+            hasChecked: true,
+            checking: false,
+            connected: true,
+            missingTables: [],
+            missingBuckets: [],
+          });
+          return;
+        }
+        setSbHealth({
+          hasChecked: true,
+          checking: false,
+          connected: false,
+          missingTables: [],
+          missingBuckets: [],
+          error: typeof data.error === 'string' ? data.error : 'Could not reach Supabase.',
+        });
+        return;
+      }
+
+      const connected = Boolean(data.connected);
+      const missingTables = Array.isArray(data.missingTables) ? (data.missingTables as string[]) : [];
+      const missingBuckets = Array.isArray(data.missingBuckets) ? (data.missingBuckets as string[]) : [];
+
+      if (!connected && missingTables.length === 0 && missingBuckets.length === 0 && wasConnected) {
+        setSbHealth({
+          hasChecked: true,
+          checking: false,
+          connected: true,
+          missingTables: [],
+          missingBuckets: [],
+        });
+        return;
+      }
+
+      setSbHealth({
+        hasChecked: true,
+        checking: false,
+        connected,
+        missingTables,
+        missingBuckets,
+      });
+
+      if (connected && missingTables.length === 0 && missingBuckets.length === 0) {
+        void saveCachedSupabaseHealth({
+          connected: true,
+          missingTables: [],
+          missingBuckets: [],
+        });
+      }
+    } catch (err) {
+      if (wasConnected) {
+        setSbHealth({
+          hasChecked: true,
+          checking: false,
+          connected: true,
+          missingTables: [],
+          missingBuckets: [],
+        });
+        return;
+      }
+      setSbHealth({
+        hasChecked: true,
+        checking: false,
+        connected: false,
+        missingTables: [],
+        missingBuckets: [],
+        error: err instanceof Error ? err.message : 'Supabase check timed out.',
+      });
+    }
+  }, [token, sbHealth.connected, sbHealth.missingTables.length, sbHealth.missingBuckets.length]);
+
+  async function handleCopyFullSql() {
+    try {
+      await navigator.clipboard.writeText(SUPABASE_FULL_SETUP_SQL);
+      setCopiedFullSql(true);
+      window.setTimeout(() => setCopiedFullSql(false), 2000);
+    } catch {
+      // Clipboard blocked
+    }
+  }
 
   async function handleVerifyDeletePin(e: FormEvent) {
     e.preventDefault();
@@ -53,22 +225,26 @@ export function SettingsPage({
 
     setDeleteBusy(true);
     try {
-      const res = await fetch('/api/profile/verify-pin', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+      const res = await fetchWithTimeout(
+        '/api/profile/verify-pin',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ pin: deletePin }),
         },
-        body: JSON.stringify({ pin: deletePin }),
-      });
+        5000,
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setDeleteError(typeof data.error === 'string' ? data.error : 'Wrong PIN. Please try again.');
         return;
       }
       setDeleteStep('final');
-    } catch {
-      setDeleteError('Network error. Please try again.');
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
       setDeleteBusy(false);
     }
@@ -78,14 +254,18 @@ export function SettingsPage({
     setDeleteBusy(true);
     setDeleteError('');
     try {
-      const res = await fetch('/api/profile', {
-        method: 'DELETE',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+      const res = await fetchWithTimeout(
+        '/api/profile',
+        {
+          method: 'DELETE',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ pin: deletePin }),
         },
-        body: JSON.stringify({ pin: deletePin }),
-      });
+        8000,
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setDeleteError(typeof data.error === 'string' ? data.error : 'Could not delete account.');
@@ -94,8 +274,8 @@ export function SettingsPage({
       }
       setDeleteStep('idle');
       onAccountDeleted();
-    } catch {
-      setDeleteError('Network error. Please try again.');
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
       setDeleteBusy(false);
     }
@@ -107,6 +287,11 @@ export function SettingsPage({
     setDeleteError('');
     setShowDeletePin(false);
   }
+
+  const needsSqlSetup =
+    sbHealth.hasChecked &&
+    !sbHealth.checking &&
+    (sbHealth.missingTables.length > 0 || sbHealth.missingBuckets.length > 0);
 
   return (
     <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden">
@@ -123,7 +308,7 @@ export function SettingsPage({
         <h1 className="font-display text-lg font-bold text-[#111111] dark:text-white">Settings</h1>
       </div>
 
-      {/* Exact 5-item Settings List */}
+      {/* Settings List */}
       <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
         {/* 1. Edit Profile */}
         <button
@@ -191,6 +376,28 @@ export function SettingsPage({
           <ChevronRight size={18} className="text-[#5B4B75] dark:text-[#B8AECB]" />
         </button>
 
+        {/* Owner Dashboard — Visible ONLY to Owner */}
+        {isOwner && onOpenOwnerDashboard && (
+          <button
+            type="button"
+            onClick={onOpenOwnerDashboard}
+            className="w-full min-h-[60px] px-5 py-3 flex items-center justify-between gap-3 bg-[#FAF8FF] dark:bg-[#1E1633] hover:bg-[#F5F3FF] dark:hover:bg-[#251D38] transition-colors cursor-pointer text-left"
+          >
+            <div className="flex items-center gap-3">
+              <Crown size={20} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+              <div>
+                <span className="block text-sm font-bold text-[#111111] dark:text-white">
+                  Owner Dashboard
+                </span>
+                <span className="block text-[11px] text-[#6D28D9] dark:text-[#C4B5FD]">
+                  Live stats & Boost Approvals
+                </span>
+              </div>
+            </div>
+            <ChevronRight size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+          </button>
+        )}
+
         {/* 4. Log Out */}
         <button
           type="button"
@@ -203,6 +410,63 @@ export function SettingsPage({
           </div>
           <ChevronRight size={18} className="text-[#5B4B75] dark:text-[#B8AECB]" />
         </button>
+
+        {/* Supabase Cloud Sync status */}
+        <div className="px-5 py-4 space-y-2.5 bg-[#FAF8FF]/60 dark:bg-[#1A1528]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Database size={18} className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-[#111111] dark:text-white">
+                  Supabase Cloud Sync
+                </p>
+                <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+                  {sbHealth.checking
+                    ? 'Checking cloud tables & buckets...'
+                    : sbHealth.connected && !needsSqlSetup
+                      ? 'Connected — posts, profile & statuses synced'
+                      : !sbHealth.hasChecked
+                        ? 'Tap refresh to check cloud connection'
+                        : sbHealth.error
+                          ? sbHealth.error
+                          : !sbHealth.connected &&
+                              sbHealth.missingTables.length === 0 &&
+                              sbHealth.missingBuckets.length === 0
+                            ? 'Could not reach Supabase right now.'
+                            : `Missing setup: ${[
+                                ...sbHealth.missingTables,
+                                ...sbHealth.missingBuckets.map((b) => `bucket:${b}`),
+                              ].join(', ')}`}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => checkSupabaseHealth()}
+              disabled={sbHealth.checking}
+              aria-label="Refresh Supabase status"
+              className="min-w-[40px] min-h-[40px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] flex items-center justify-center text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
+            >
+              <RefreshCw size={15} className={sbHealth.checking ? 'animate-spin' : ''} />
+            </button>
+          </div>
+
+          {needsSqlSetup && (
+            <div className="rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#14121B] p-3 flex items-center justify-between gap-3">
+              <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
+                Run full SQL once in Supabase SQL Editor to activate cloud buckets & tables.
+              </p>
+              <button
+                type="button"
+                onClick={handleCopyFullSql}
+                className="min-h-[38px] px-3 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                {copiedFullSql ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copiedFullSql ? 'Copied' : 'Copy Full SQL'}</span>
+              </button>
+            </div>
+          )}
+        </div>
 
         {/* 5. Delete Account (at bottom, in red) */}
         <div className="p-5 pt-6">

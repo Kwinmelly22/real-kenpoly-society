@@ -87,6 +87,7 @@ export interface ChatMessage {
   mediaUrl: string | null;
   mediaUrls?: string[];
   durationSeconds: number | null;
+  marketItemId?: string | null;
   isRead?: boolean;
   deliveryStatus?: 'sending' | 'delivered' | 'failed';
   createdAt: number;
@@ -189,6 +190,192 @@ export interface SchoolUpdatesPost {
   author: UserSummary;
 }
 
+export type EventRsvpStatus = 'going' | 'interested' | 'not_going';
+
+export interface EventComment {
+  id: string;
+  eventId: string;
+  userId: string;
+  content: string;
+  createdAt: number;
+  author: UserSummary;
+}
+
+export interface CampusEvent {
+  id: string;
+  organizerId: string;
+  title: string;
+  description: string;
+  location: string;
+  dressCode: string;
+  eventDate: string;
+  eventTime: string;
+  eventAt: number;
+  photoUrl: string;
+  createdAt: number;
+  goingCount: number;
+  interestedCount: number;
+  notGoingCount: number;
+  myRsvp: EventRsvpStatus | null;
+  commentsCount: number;
+  organizer: UserSummary;
+}
+
+export interface RealGistComment {
+  id: string;
+  postId: string;
+  userId: string;
+  content: string;
+  createdAt: number;
+  author: UserSummary;
+}
+
+export interface RealGistPost {
+  id: string;
+  userId: string;
+  content: string;
+  createdAt: number;
+  likesCount: number;
+  likedByMe: boolean;
+  commentsCount: number;
+  comments: RealGistComment[];
+  author: UserSummary;
+}
+
+export type MarketplaceStatus = 'available' | 'reserved' | 'sold';
+export type BoostPlanId = '3_days' | '7_days';
+
+export interface MarketplaceOrder {
+  id: string;
+  itemId: string;
+  buyerId: string;
+  sellerId: string;
+  orderType: 'buy' | 'offer';
+  offerPrice: number;
+  note: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  createdAt: number;
+  updatedAt: number;
+  buyer: UserSummary;
+}
+
+export interface PendingBoostSummary {
+  id: string;
+  itemId: string;
+  sellerId: string;
+  plan: BoostPlanId;
+  amountNgn: number;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+}
+
+export interface MarketplaceItem {
+  id: string;
+  sellerId: string;
+  title: string;
+  priceNgn: number;
+  category: string;
+  description: string;
+  location: string;
+  mediaType: 'photo' | 'video';
+  mediaUrls: string[];
+  status: MarketplaceStatus;
+  reservedForUserId: string | null;
+  boostPlan: BoostPlanId | null;
+  boostExpiresAt: number | null;
+  isSponsored: boolean;
+  boostEndsLabel: string | null;
+  latestBoostStatus: 'pending' | 'approved' | 'rejected' | null;
+  pendingBoostRequest?: PendingBoostSummary | null;
+  createdAt: number;
+  updatedAt: number;
+  seller: UserSummary;
+  orders?: MarketplaceOrder[];
+}
+
+export interface MarketplaceBoostRequest {
+  id: string;
+  itemId: string;
+  sellerId: string;
+  plan: BoostPlanId;
+  amountNgn: number;
+  receiptUrl: string | null;
+  receiptNote: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+  reviewedAt: number | null;
+  seller: UserSummary;
+  item: {
+    id: string;
+    title: string;
+    priceNgn: number;
+    mediaType: 'photo' | 'video';
+    mediaUrls: string[];
+    location: string;
+  };
+}
+
+export interface BoriCustomPlace {
+  id: string;
+  creatorId: string;
+  name: string;
+  description: string;
+  category: string;
+  lat: number;
+  lng: number;
+  photoUrls: string[];
+  createdAt: number;
+  creator?: UserSummary;
+}
+
+export interface OwnerDashboardStats {
+  visitsToday: number;
+  onlineNow: number;
+  totalUsers: number;
+  newUsersToday: number;
+  mostActiveDepartment: {
+    department: string;
+    level: string;
+    visits: number;
+  } | null;
+  postsToday: number;
+  marketplaceItemsToday: number;
+  boostRequests: MarketplaceBoostRequest[];
+}
+
+export type AnonymousReactionEmoji = '❤️' | '😂' | '😮' | '😢' | '🔥' | '👀';
+
+export interface CrushComment {
+  id: string;
+  postId: string;
+  userId: string;
+  content: string;
+  createdAt: number;
+  author: UserSummary;
+}
+
+export interface CrushPost {
+  id: string;
+  userId: string;
+  content: string;
+  mediaUrls: string[];
+  createdAt: number;
+  likesCount: number;
+  likedByMe: boolean;
+  commentsCount: number;
+  comments: CrushComment[];
+  author: UserSummary;
+}
+
+export interface AnonymousPost {
+  id: string;
+  content: string;
+  createdAt: number;
+  reactions: AnonymousReactionEmoji[];
+  myReaction: AnonymousReactionEmoji | null;
+  reportedByMe: boolean;
+}
+
 export type NotificationType =
   | 'follow'
   | 'like'
@@ -197,7 +384,74 @@ export type NotificationType =
   | 'message'
   | 'dept_join'
   | 'group_message'
-  | 'admin_announcement';
+  | 'admin_announcement'
+  | 'event_reminder'
+  | 'event_comment'
+  | 'gist_like'
+  | 'gist_comment'
+  | 'crush_like'
+  | 'crush_comment'
+  | 'market_order'
+  | 'market_offer'
+  | 'boost_update'
+  | 'artist_follow'
+  | 'artist_booking';
+
+export interface ArtistProfile {
+  id: string;
+  userId: string;
+  stageName: string;
+  category: string;
+  bio: string;
+  location: string;
+  coverPhotoUrl: string | null;
+  portfolioUrls: string[];
+  followersCount: number;
+  bookingsCount: number;
+  isFollowing: boolean;
+  createdAt: number;
+  updatedAt: number;
+  user: UserSummary;
+}
+
+export interface ArtistBooking {
+  id: string;
+  artistId: string;
+  artistUserId: string;
+  requesterId: string;
+  bookingType: 'book' | 'collab';
+  eventDate: string;
+  budgetNote: string;
+  message: string;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAt: number;
+  updatedAt: number;
+  requester: UserSummary;
+  artistStageName?: string;
+  artistCategory?: string;
+  artistPhotoUrl?: string | null;
+}
+
+export type StatusMediaType = 'photo' | 'video';
+
+export interface UserStatusItem {
+  id: string;
+  userId: string;
+  mediaType: StatusMediaType;
+  mediaUrl: string;
+  caption: string;
+  createdAt: number;
+  expiresAt: number;
+  viewedByMe: boolean;
+  viewsCount: number;
+}
+
+export interface UserStatusGroup {
+  user: UserSummary;
+  items: UserStatusItem[];
+  hasUnviewed: boolean;
+  latestCreatedAt: number;
+}
 
 export interface NotificationItem {
   id: string;

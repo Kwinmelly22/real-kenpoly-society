@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type TouchEvent } from 'react
 import {
   Bell,
   Compass,
+  Crown,
   Home as HomeIcon,
   LogOut,
   MapPin,
@@ -9,27 +10,49 @@ import {
   PlusSquare,
   RefreshCw,
   Search,
+  ShoppingBag,
+  Sparkles,
   User as UserIcon,
   X,
 } from 'lucide-react';
-import type { Post, PostComment, ThemeMode, User, UserSummary } from '../types';
+import type {
+  MarketplaceItem,
+  Post,
+  PostComment,
+  ThemeMode,
+  User,
+  UserStatusGroup,
+  UserSummary,
+} from '../types';
+import { fetchWithTimeout } from '../utils/network';
+import { AddStatusModal } from './AddStatusModal';
+import { ArtistMeetPage } from './ArtistMeetPage';
 import { Avatar } from './Avatar';
 import { BlockedUsersPage } from './BlockedUsersPage';
 import { BoriMapPage } from './BoriMapPage';
 import { BrandMark } from './BrandMark';
 import { ChatPage } from './ChatPage';
 import { CreatePostModal } from './CreatePostModal';
+import { CrushAnonymousPage } from './CrushAnonymousPage';
 import { DepartmentGroupChatPage } from './DepartmentGroupChatPage';
 import { DepartmentGroupInfoPage } from './DepartmentGroupInfoPage';
 import { EditProfilePage } from './EditProfilePage';
+import { EventsPage } from './EventsPage';
 import { ExplorePage } from './ExplorePage';
+import { HomePostBox } from './HomePostBox';
+import { MarketplacePage } from './MarketplacePage';
+import { setFeedVideosSuspended } from './MediaViewer';
 import { NotificationsPage } from './NotificationsPage';
+import { OwnerDashboardPage } from './OwnerDashboardPage';
 import { PhotoViewerModal, type PhotoTarget } from './PhotoViewerModal';
 import { PostCard } from './PostCard';
 import { PostDetailPage } from './PostDetailPage';
 import { ProfilePage } from './ProfilePage';
+import { RealGistPage } from './RealGistPage';
 import { SchoolUpdatesPage } from './SchoolUpdatesPage';
 import { SettingsPage } from './SettingsPage';
+import { StatusBar } from './StatusBar';
+import { StatusViewerModal } from './StatusViewerModal';
 
 type NavTab = 'home' | 'explore' | 'map' | 'profile';
 
@@ -38,10 +61,16 @@ type SubView =
   | { type: 'settings' }
   | { type: 'edit-profile' }
   | { type: 'blocked-users' }
-  | { type: 'chat'; partner: UserSummary | null }
+  | { type: 'chat'; partner: UserSummary | null; marketItem?: MarketplaceItem | null }
   | { type: 'department-group-chat' }
   | { type: 'department-group-info' }
   | { type: 'school-updates' }
+  | { type: 'events'; eventId?: string | null }
+  | { type: 'marketplace'; itemId?: string | null }
+  | { type: 'owner-dashboard' }
+  | { type: 'real-gist' }
+  | { type: 'crush-anonymous' }
+  | { type: 'artist-meet'; artistId?: string | null }
   | { type: 'notifications' }
   | { type: 'post'; postId: string }
   | null;
@@ -68,6 +97,7 @@ export function HomePage({
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [subViewStack, setSubViewStack] = useState<Exclude<SubView, null>[]>([]);
   const [posts, setPosts] = useState<Post[]>([]);
+  const [sponsoredMarkets, setSponsoredMarkets] = useState<MarketplaceItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [feedError, setFeedError] = useState('');
@@ -82,6 +112,16 @@ export function HomePage({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<UserSummary[]>([]);
   const [searching, setSearching] = useState(false);
+
+  // Instagram-style 24h Status state
+  const [myStatusGroup, setMyStatusGroup] = useState<UserStatusGroup | null>(null);
+  const [statusGroups, setStatusGroups] = useState<UserStatusGroup[]>([]);
+  const [statusesLoading, setStatusesLoading] = useState(true);
+  const [addStatusOpen, setAddStatusOpen] = useState(false);
+  const [statusViewerState, setStatusViewerState] = useState<{
+    userId: string;
+    nonce: number;
+  } | null>(null);
 
   // Pull-to-refresh state
   const touchStartYRef = useRef<number | null>(null);
@@ -103,38 +143,125 @@ export function HomePage({
   const fetchUnreadCounts = useCallback(async () => {
     try {
       const [notifRes, msgRes] = await Promise.all([
-        fetch('/api/notifications/unread-count', {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-        fetch('/api/messages/unread-count', {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
+        fetchWithTimeout(
+          '/api/notifications/unread-count',
+          { headers: { Authorization: `Bearer ${token}` } },
+          5000,
+        ),
+        fetchWithTimeout(
+          '/api/messages/unread-count',
+          { headers: { Authorization: `Bearer ${token}` } },
+          5000,
+        ),
       ]);
 
-      if (notifRes.status === 401 || msgRes.status === 401) {
-        onSignOut();
-        return;
+      if (notifRes.ok) {
+        const notifData = await notifRes.json().catch(() => ({ count: 0 }));
+        if (typeof notifData.count === 'number') {
+          setUnreadNotifications(notifData.count);
+        }
       }
 
-      const notifData = await notifRes.json().catch(() => ({ count: 0 }));
-      if (typeof notifData.count === 'number') {
-        setUnreadNotifications(notifData.count);
-      }
-
-      const msgData = await msgRes.json().catch(() => ({ count: 0 }));
-      if (typeof msgData.count === 'number') {
-        setUnreadMessages(msgData.count);
+      if (msgRes.ok) {
+        const msgData = await msgRes.json().catch(() => ({ count: 0 }));
+        if (typeof msgData.count === 'number') {
+          setUnreadMessages(msgData.count);
+        }
       }
     } catch {
       // Ignore transient network errors during background poll
     }
-  }, [token, onSignOut]);
+  }, [token]);
 
   useEffect(() => {
-    fetchUnreadCounts();
-    const interval = window.setInterval(fetchUnreadCounts, 8000);
+    void fetchUnreadCounts();
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void fetchUnreadCounts();
+    }, 8000);
     return () => window.clearInterval(interval);
   }, [fetchUnreadCounts]);
+
+  // Real-time visit tracking, 20s heartbeat, and immediate leave on tab close/unload
+  useEffect(() => {
+    fetchWithTimeout(
+      '/api/analytics/visit',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      },
+      5000,
+    ).catch(() => {});
+
+    const hb = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      fetchWithTimeout(
+        '/api/analytics/heartbeat',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      ).catch(() => {});
+    }, 20000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchWithTimeout(
+          '/api/analytics/heartbeat',
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          5000,
+        ).catch(() => {});
+      }
+    };
+
+    const handleLeave = () => {
+      try {
+        fetch('/api/analytics/leave', {
+          method: 'POST',
+          credentials: 'include',
+          keepalive: true,
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => {});
+      } catch {
+        // Ignore leave beacon failure
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handleLeave);
+    window.addEventListener('beforeunload', handleLeave);
+
+    return () => {
+      window.clearInterval(hb);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handleLeave);
+      window.removeEventListener('beforeunload', handleLeave);
+    };
+  }, [token]);
+
+  const fetchStatuses = useCallback(async () => {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/statuses',
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      setMyStatusGroup((data.myGroup as UserStatusGroup | null) ?? null);
+      setStatusGroups(Array.isArray(data.groups) ? (data.groups as UserStatusGroup[]) : []);
+    } catch {
+      // Keep existing statuses on transient network issue / timeout
+    } finally {
+      setStatusesLoading(false);
+    }
+  }, [token]);
 
   const fetchFeed = useCallback(
     async (isRefresh = false) => {
@@ -145,32 +272,58 @@ export function HomePage({
       }
       setFeedError('');
 
-      try {
-        const res = await fetch('/api/posts', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+      // Load statuses and sponsored markets independently so nothing blocks posts
+      void fetchStatuses();
+      void fetchUnreadCounts();
+      fetchWithTimeout(
+        '/api/marketplace?sponsoredOnly=1',
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      )
+        .then((spRes) => (spRes.ok ? spRes.json() : null))
+        .then((spData) => {
+          if (spData) {
+            setSponsoredMarkets(
+              Array.isArray(spData.items) ? (spData.items as MarketplaceItem[]) : [],
+            );
+          }
+        })
+        .catch(() => {});
 
-        if (res.status === 401) {
-          onSignOut();
+      try {
+        const res = await fetchWithTimeout(
+          '/api/posts',
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          5000,
+        );
+
+        if (!res.ok) {
+          setFeedError('Could not load campus feed. Tap Retry.');
           return;
         }
 
         const data = await res.json().catch(() => ({ posts: [] }));
         setPosts(Array.isArray(data.posts) ? (data.posts as Post[]) : []);
-        fetchUnreadCounts();
       } catch {
-        setFeedError('Could not load campus feed. Pull down to refresh.');
+        setFeedError('Could not load campus feed. Tap Retry.');
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [token, onSignOut, fetchUnreadCounts],
+    [token, fetchStatuses, fetchUnreadCounts],
   );
 
   useEffect(() => {
-    fetchFeed(false);
+    void fetchFeed(false);
   }, [fetchFeed]);
+
+  // Pause feed videos immediately when modals open
+  useEffect(() => {
+    setFeedVideosSuspended(composerOpen || Boolean(photoTarget) || Boolean(statusViewerState));
+  }, [composerOpen, photoTarget, statusViewerState]);
 
   // Real user search by Full Name, Nickname, Department
   useEffect(() => {
@@ -186,11 +339,15 @@ export function HomePage({
 
     const timer = window.setTimeout(async () => {
       try {
-        const res = await fetch(`/api/users/search?q=${encodeURIComponent(trimmed)}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.status === 401) {
-          onSignOut();
+        const res = await fetchWithTimeout(
+          `/api/users/search?q=${encodeURIComponent(trimmed)}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          5000,
+        );
+        if (!res.ok) {
+          if (!cancelled) setSearchResults([]);
           return;
         }
         const data = await res.json().catch(() => ({ users: [] }));
@@ -208,7 +365,7 @@ export function HomePage({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, token, onSignOut]);
+  }, [searchQuery, token]);
 
   function selectTab(tab: NavTab) {
     setActiveTab(tab);
@@ -304,6 +461,42 @@ export function HomePage({
     setProfileRefreshKey((k) => k + 1);
   }
 
+  const handleStatusViewed = useCallback((statusId: string) => {
+    setStatusGroups((prev) =>
+      prev.map((grp) => {
+        if (!grp.items.some((it) => it.id === statusId)) return grp;
+        const nextItems = grp.items.map((it) =>
+          it.id === statusId ? { ...it, viewedByMe: true } : it,
+        );
+        return {
+          ...grp,
+          items: nextItems,
+          hasUnviewed: nextItems.some((it) => !it.viewedByMe),
+        };
+      }),
+    );
+  }, []);
+
+  const handleStatusDeleted = useCallback((statusId: string) => {
+    setMyStatusGroup((prev) => {
+      if (!prev) return null;
+      const nextItems = prev.items.filter((it) => it.id !== statusId);
+      return nextItems.length > 0 ? { ...prev, items: nextItems } : null;
+    });
+    setStatusGroups((prev) =>
+      prev
+        .map((grp) => {
+          const nextItems = grp.items.filter((it) => it.id !== statusId);
+          return {
+            ...grp,
+            items: nextItems,
+            hasUnviewed: nextItems.some((it) => !it.viewedByMe),
+          };
+        })
+        .filter((grp) => grp.items.length > 0),
+    );
+  }, []);
+
   function renderMainContent() {
     if (currentSubView) {
       if (currentSubView.type === 'profile') {
@@ -316,6 +509,7 @@ export function HomePage({
             refreshKey={profileRefreshKey}
             onBack={popSubView}
             onOpenSettings={() => pushSubView({ type: 'settings' })}
+            onLogOut={onSignOut}
             onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
             onOpenProfile={openUserProfile}
             onOpenPhoto={setPhotoTarget}
@@ -329,10 +523,12 @@ export function HomePage({
           <SettingsPage
             theme={theme}
             token={token}
+            isOwner={user.isOwner}
             onBack={popSubView}
             onOpenEditProfile={() => pushSubView({ type: 'edit-profile' })}
             onToggleTheme={onToggleTheme}
             onOpenBlockedUsers={() => pushSubView({ type: 'blocked-users' })}
+            onOpenOwnerDashboard={() => pushSubView({ type: 'owner-dashboard' })}
             onLogOut={onSignOut}
             onAccountDeleted={onAccountDeleted}
           />
@@ -370,9 +566,11 @@ export function HomePage({
             currentUser={user}
             token={token}
             initialPartner={currentSubView.partner}
+            initialMarketItem={currentSubView.marketItem ?? null}
             canGoBack
             onBack={popSubView}
             onOpenProfile={openUserProfile}
+            onOpenMarketItem={(itemId) => pushSubView({ type: 'marketplace', itemId })}
             onUnreadMessagesChanged={fetchUnreadCounts}
           />
         );
@@ -420,6 +618,86 @@ export function HomePage({
         );
       }
 
+      if (currentSubView.type === 'events') {
+        return (
+          <EventsPage
+            token={token}
+            currentUserId={user.id}
+            currentUserIsOwner={user.isOwner}
+            initialEventId={currentSubView.eventId ?? null}
+            onBack={popSubView}
+            onOpenProfile={openUserProfile}
+            onShareToast={showToast}
+          />
+        );
+      }
+
+      if (currentSubView.type === 'marketplace') {
+        return (
+          <MarketplacePage
+            token={token}
+            currentUser={user}
+            initialItemId={currentSubView.itemId ?? null}
+            onBack={popSubView}
+            onOpenProfile={openUserProfile}
+            onOpenChat={(partner, marketItem) =>
+              pushSubView({ type: 'chat', partner, marketItem: marketItem ?? null })
+            }
+            onShareToast={showToast}
+          />
+        );
+      }
+
+      if (currentSubView.type === 'owner-dashboard' && user.isOwner) {
+        return (
+          <OwnerDashboardPage
+            token={token}
+            onBack={popSubView}
+            onOpenProfile={openUserProfile}
+            onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
+            onOpenMarketItem={(itemId) => pushSubView({ type: 'marketplace', itemId })}
+            onShareToast={showToast}
+          />
+        );
+      }
+
+      if (currentSubView.type === 'real-gist') {
+        return (
+          <RealGistPage
+            token={token}
+            currentUser={user}
+            onBack={popSubView}
+            onOpenProfile={openUserProfile}
+          />
+        );
+      }
+
+      if (currentSubView.type === 'crush-anonymous') {
+        return (
+          <CrushAnonymousPage
+            token={token}
+            currentUser={user}
+            onBack={popSubView}
+            onOpenProfile={openUserProfile}
+            onShareToast={showToast}
+          />
+        );
+      }
+
+      if (currentSubView.type === 'artist-meet') {
+        return (
+          <ArtistMeetPage
+            token={token}
+            currentUser={user}
+            initialArtistId={currentSubView.artistId ?? null}
+            onBack={popSubView}
+            onOpenProfile={openUserProfile}
+            onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
+            onShareToast={showToast}
+          />
+        );
+      }
+
       if (currentSubView.type === 'notifications') {
         return (
           <NotificationsPage
@@ -431,6 +709,13 @@ export function HomePage({
             onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
             onOpenGroupChat={() => pushSubView({ type: 'department-group-chat' })}
             onOpenSchoolUpdates={() => pushSubView({ type: 'school-updates' })}
+            onOpenEvent={(eventId) => pushSubView({ type: 'events', eventId })}
+            onOpenMarketplaceItem={(itemId) => pushSubView({ type: 'marketplace', itemId })}
+            onOpenRealGist={() => pushSubView({ type: 'real-gist' })}
+            onOpenCrushAnonymous={() => pushSubView({ type: 'crush-anonymous' })}
+            onOpenArtistMeet={(artistId) =>
+              pushSubView({ type: 'artist-meet', artistId: artistId ?? null })
+            }
           />
         );
       }
@@ -462,6 +747,7 @@ export function HomePage({
           refreshKey={profileRefreshKey}
           onBack={() => selectTab('home')}
           onOpenSettings={() => pushSubView({ type: 'settings' })}
+          onLogOut={onSignOut}
           onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
           onOpenProfile={openUserProfile}
           onOpenPhoto={setPhotoTarget}
@@ -473,26 +759,40 @@ export function HomePage({
     if (activeTab === 'explore') {
       return (
         <ExplorePage
+          currentUserId={user.id}
           token={token}
           onOpenGroupChat={() => pushSubView({ type: 'department-group-chat' })}
           onOpenSchoolUpdates={() => pushSubView({ type: 'school-updates' })}
+          onOpenEvents={() => pushSubView({ type: 'events', eventId: null })}
+          onOpenMarketplace={(itemId) =>
+            pushSubView({ type: 'marketplace', itemId: itemId ?? null })
+          }
+          onOpenRealGist={() => pushSubView({ type: 'real-gist' })}
+          onOpenCrushAnonymous={() => pushSubView({ type: 'crush-anonymous' })}
+          onOpenArtistMeet={() => pushSubView({ type: 'artist-meet', artistId: null })}
         />
       );
     }
 
     if (activeTab === 'map') {
-      return <BoriMapPage />;
+      return (
+        <BoriMapPage
+          token={token}
+          onOpenMarketItem={(itemId) => pushSubView({ type: 'marketplace', itemId })}
+          onOpenProfile={openUserProfile}
+        />
+      );
     }
 
     // Home Tab
     const hasSearchQuery = searchQuery.trim().length > 0;
 
     return (
-      <div className="space-y-4">
+      <div className="space-y-3.5">
         {/* Pull-to-refresh visual indicator */}
         {(pullDistance > 8 || refreshing) && (
           <div
-            className="flex items-center justify-center gap-2 text-xs font-semibold text-[#6D28D9] dark:text-[#C4B5FD] transition-all"
+            className="flex items-center justify-center gap-2 text-xs font-semibold text-[#4C1D95] dark:text-[#C4B5FD] transition-all"
             style={{ height: refreshing ? 40 : pullDistance }}
           >
             <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} />
@@ -509,12 +809,12 @@ export function HomePage({
         {/* Top Search Bar */}
         <section
           aria-label="Search users"
-          className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] px-4 py-3 space-y-3"
+          className="bg-white dark:bg-[#14121B] border-b sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-4 py-3 space-y-3"
         >
           <div className="relative">
             <Search
               size={18}
-              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#5B21B6] dark:text-[#C4B5FD] pointer-events-none"
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500 dark:text-zinc-400 pointer-events-none"
             />
             <input
               type="search"
@@ -522,14 +822,14 @@ export function HomePage({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search by Full Name, Nickname, or Department..."
               aria-label="Search Kenpoly users"
-              className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] pl-10 pr-10 py-2 text-sm text-[#111111] dark:text-white placeholder:text-[#6B5F7A] dark:placeholder:text-[#9D92B3] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+              className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-[#F4F4F6] dark:bg-[#1C1926] pl-10 pr-10 py-2 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6] focus:bg-white dark:focus:bg-[#181522] transition-colors"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
                 aria-label="Clear search"
-                className="absolute right-0.5 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
+                className="absolute right-0.5 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 cursor-pointer"
               >
                 <X size={17} />
               </button>
@@ -537,17 +837,17 @@ export function HomePage({
           </div>
 
           {hasSearchQuery && (
-            <div className="border-t border-[#F3EEFF] dark:border-[#2C2342] pt-2">
+            <div className="border-t border-zinc-100 dark:border-[#221F2D] pt-2">
               {searching ? (
-                <p className="py-3 text-center text-xs font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                <p className="py-3 text-center text-xs font-medium text-zinc-500 dark:text-zinc-400">
                   Searching...
                 </p>
               ) : searchResults.length === 0 ? (
-                <p className="py-3 text-center text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                <p className="py-3 text-center text-sm font-medium text-zinc-500 dark:text-zinc-400">
                   No user found.
                 </p>
               ) : (
-                <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
+                <div className="divide-y divide-zinc-100 dark:divide-[#221F2D]">
                   {searchResults.map((result) => (
                     <div key={result.id} className="flex items-center gap-3 py-2.5">
                       <Avatar
@@ -561,13 +861,13 @@ export function HomePage({
                         onClick={() => openUserProfile(result.id)}
                         className="flex-1 min-w-0 text-left cursor-pointer"
                       >
-                        <p className="text-sm font-bold text-[#111111] dark:text-white hover:underline truncate">
+                        <p className="text-sm font-semibold text-zinc-900 dark:text-white hover:underline truncate">
                           {result.fullName}
                         </p>
-                        <p className="text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] truncate">
+                        <p className="text-xs font-medium text-[#5B21B6] dark:text-[#C4B5FD] truncate">
                           @{result.nickname}
                         </p>
-                        <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
                           {result.department} - {result.level}
                         </p>
                       </button>
@@ -579,43 +879,100 @@ export function HomePage({
           )}
         </section>
 
-        {/* Quick Create Post Bar */}
-        <section className="bg-white dark:bg-[#161221] border-y sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] px-4 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0 flex-1">
-            <Avatar
-              src={user.profilePhoto}
-              alt={user.fullName}
-              size="md"
-              onClick={() => openUserProfile(user.id)}
-            />
-            <button
-              type="button"
-              onClick={() => setComposerOpen(true)}
-              className="flex-1 min-h-[44px] text-left rounded-xl bg-[#FAF8FF] dark:bg-[#1B1529] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] border border-[#EDE9FE] dark:border-[#34294D] px-3.5 text-sm text-[#4B4458] dark:text-[#B8AECB] truncate transition-colors cursor-pointer"
-            >
-              Share a text, photo, or video post...
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => setComposerOpen(true)}
-            className="min-h-[44px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+        {/* Instagram-style Horizontal Status Row directly under Search Bar */}
+        <StatusBar
+          currentUser={user}
+          myGroup={myStatusGroup}
+          groups={statusGroups}
+          loading={statusesLoading}
+          onAddStatus={() => setAddStatusOpen(true)}
+          onOpenGroup={(targetUserId) =>
+            setStatusViewerState((prev) => ({
+              userId: targetUserId,
+              nonce: (prev?.nonce ?? 0) + 1,
+            }))
+          }
+        />
+
+        {/* Post Box directly under Status */}
+        <HomePostBox
+          currentUser={user}
+          token={token}
+          onOpenProfile={openUserProfile}
+          onPostCreated={handlePostCreated}
+        />
+
+        {/* Actively Sponsored Marketplace Items at TOP of Home Feed */}
+        {sponsoredMarkets.length > 0 && (
+          <section
+            aria-label="Sponsored Markets"
+            className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card p-4 space-y-3"
           >
-            <PlusSquare size={17} />
-            <span>Post</span>
-          </button>
-        </section>
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#4C1D95] dark:text-[#C4B5FD]">
+                <Sparkles size={14} />
+                <span>Sponsored Market</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => pushSubView({ type: 'marketplace', itemId: null })}
+                className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:underline cursor-pointer"
+              >
+                Open Marketplace
+              </button>
+            </div>
+            <div className="flex items-stretch gap-3 overflow-x-auto no-scrollbar pb-0.5">
+              {sponsoredMarkets.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => pushSubView({ type: 'marketplace', itemId: item.id })}
+                  className="w-48 shrink-0 rounded-xl border border-zinc-200 dark:border-[#2C283B] bg-[#FAFAFC] dark:bg-[#1A1724] overflow-hidden text-left cursor-pointer hover:border-[#5B21B6] transition-colors"
+                >
+                  <div className="relative h-28 bg-zinc-900">
+                    {item.mediaType === 'photo' && item.mediaUrls[0] ? (
+                      <img
+                        src={item.mediaUrls[0]}
+                        alt={item.title}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-white">
+                        <ShoppingBag size={24} />
+                      </div>
+                    )}
+                    <span className="absolute top-1.5 left-1.5 px-2 py-0.5 rounded bg-[#4C1D95]/90 backdrop-blur-xs text-white text-[10px] font-semibold">
+                      Sponsored
+                    </span>
+                  </div>
+                  <div className="p-2.5 space-y-0.5">
+                    <p className="text-xs font-semibold text-zinc-900 dark:text-white truncate">
+                      {item.title}
+                    </p>
+                    <p className="text-sm font-bold text-[#4C1D95] dark:text-[#C4B5FD] tabular-nums">
+                      ₦{item.priceNgn.toLocaleString('en-NG')}
+                    </p>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                      {item.location}
+                      {item.boostEndsLabel ? ` · ${item.boostEndsLabel}` : ''}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
 
         {feedError && (
           <div
             role="alert"
-            className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#DDD6FE] dark:border-[#2C2342] p-4 flex items-center justify-between gap-3"
+            className="bg-white dark:bg-[#14121B] sm:rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-4 flex items-center justify-between gap-3"
           >
-            <p className="text-sm font-medium text-[#5B21B6] dark:text-[#C4B5FD]">{feedError}</p>
+            <p className="text-sm font-medium text-[#4C1D95] dark:text-[#C4B5FD]">{feedError}</p>
             <button
               type="button"
               onClick={() => fetchFeed(true)}
-              className="min-h-[44px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold shrink-0 cursor-pointer"
+              className="min-h-[44px] px-4 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold shrink-0 cursor-pointer"
             >
               Retry
             </button>
@@ -624,20 +981,20 @@ export function HomePage({
 
         {/* Posts Feed */}
         {loading ? (
-          <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-            <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+          <div className="bg-white dark:bg-[#14121B] sm:rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-8 text-center">
+            <p className="text-sm font-medium text-zinc-500 dark:text-zinc-400">
               Loading campus feed...
             </p>
           </div>
         ) : posts.length === 0 ? (
-          <div className="bg-white dark:bg-[#161221] border-y sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] px-6 py-14 text-center">
-            <p className="font-display text-base font-semibold text-[#111111] dark:text-white">
+          <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-6 py-14 text-center">
+            <p className="font-display text-base font-semibold text-zinc-900 dark:text-white">
               No posts yet. Be the first to post.
             </p>
             <button
               type="button"
               onClick={() => setComposerOpen(true)}
-              className="mt-4 min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
+              className="mt-4 min-h-[44px] px-5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
             >
               <PlusSquare size={17} />
               <span>Create First Post</span>
@@ -666,15 +1023,20 @@ export function HomePage({
     );
   }
 
+  const viewerGroups = [
+    ...(myStatusGroup ? [myStatusGroup] : []),
+    ...statusGroups,
+  ];
+
   return (
     <div
-      className="min-h-screen bg-white dark:bg-[#0D0B14] text-[#111111] dark:text-white transition-colors"
+      className="min-h-screen bg-[#F6F6F8] dark:bg-[#0B0A0F] text-zinc-900 dark:text-[#F8F8FA] transition-colors"
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
     >
       {/* Unified Sticky Top Header (Top-right order: Messages icon, Notification bell icon, Profile photo) */}
-      <header className="sticky top-0 z-30 h-14 bg-white/95 dark:bg-[#161221]/95 backdrop-blur-md border-b border-[#EDE9FE] dark:border-[#2C2342]">
+      <header className="sticky top-0 z-30 h-14 bg-white/95 dark:bg-[#14121B]/95 backdrop-blur-md border-b border-zinc-200/85 dark:border-[#262332]">
         <div className="max-w-6xl mx-auto h-full px-3 sm:px-5 lg:px-6 flex items-center justify-between gap-4">
           <button
             type="button"
@@ -684,19 +1046,35 @@ export function HomePage({
             <BrandMark compact />
           </button>
 
-          {/* Top-right exact order: Messages icon, Notification bell icon, Profile photo */}
+          {/* Top-right exact order: (Owner Dashboard if Owner), Messages icon, Notification bell icon, Profile photo */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {user.isOwner && (
+              <button
+                type="button"
+                onClick={() => pushSubView({ type: 'owner-dashboard' })}
+                aria-label="Owner Dashboard"
+                className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  currentSubView?.type === 'owner-dashboard'
+                    ? 'bg-[#4C1D95] text-white'
+                    : 'bg-zinc-100 dark:bg-[#211C30] text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-zinc-200/75'
+                }`}
+              >
+                <Crown size={15} />
+                <span className="hidden sm:inline">Owner Dashboard</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={openMessagesPage}
               aria-label={unreadMessages > 0 ? `Messages, ${unreadMessages} unread` : 'Messages'}
               className={`relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
                 currentSubView?.type === 'chat'
-                  ? 'bg-[#F5F3FF] dark:bg-[#231B36] text-[#6D28D9] dark:text-[#C4B5FD]'
-                  : 'text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36]'
+                  ? 'bg-[#F3EFFA] dark:bg-[#231B36] text-[#4C1D95] dark:text-[#C4B5FD]'
+                  : 'text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30]'
               }`}
             >
-              <MessageCircle size={23} strokeWidth={2} />
+              <MessageCircle size={22} strokeWidth={2} />
               {unreadMessages > 0 && (
                 <span className="absolute top-1.5 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
                   {unreadMessages > 99 ? '99+' : unreadMessages}
@@ -714,11 +1092,11 @@ export function HomePage({
               }
               className={`relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
                 currentSubView?.type === 'notifications'
-                  ? 'bg-[#F5F3FF] dark:bg-[#231B36] text-[#6D28D9] dark:text-[#C4B5FD]'
-                  : 'text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36]'
+                  ? 'bg-[#F3EFFA] dark:bg-[#231B36] text-[#4C1D95] dark:text-[#C4B5FD]'
+                  : 'text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30]'
               }`}
             >
-              <Bell size={23} strokeWidth={2} />
+              <Bell size={22} strokeWidth={2} />
               {unreadNotifications > 0 && (
                 <span className="absolute top-1.5 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
                   {unreadNotifications > 99 ? '99+' : unreadNotifications}
@@ -741,7 +1119,7 @@ export function HomePage({
       {/* Main Responsive Container */}
       <div className="max-w-6xl mx-auto lg:grid lg:grid-cols-[240px_minmax(0,1fr)] xl:grid-cols-[240px_minmax(0,560px)_280px] lg:gap-8 lg:px-6">
         {/* Desktop Left Navigation Rail (4 primary items matching bottom nav) */}
-        <aside className="hidden lg:flex flex-col justify-between sticky top-14 h-[calc(100vh-56px)] py-6 border-r border-[#EDE9FE] dark:border-[#2C2342] pr-5 bg-white dark:bg-[#0D0B14]">
+        <aside className="hidden lg:flex flex-col justify-between sticky top-14 h-[calc(100vh-56px)] py-6 border-r border-zinc-200/80 dark:border-[#262332] pr-5 bg-[#F6F6F8] dark:bg-[#0B0A0F]">
           <div className="space-y-6">
             <nav aria-label="Primary navigation" className="space-y-1.5">
               {/* 1. Home */}
@@ -750,8 +1128,8 @@ export function HomePage({
                 onClick={() => selectTab('home')}
                 className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
                   activeTab === 'home' && !currentSubView
-                    ? 'bg-[#6D28D9] text-white'
-                    : 'text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36]'
+                    ? 'bg-[#4C1D95] text-white shadow-xs'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-[#1B1726]'
                 }`}
               >
                 <HomeIcon size={20} />
@@ -766,9 +1144,13 @@ export function HomePage({
                   (activeTab === 'explore' && !currentSubView) ||
                   currentSubView?.type === 'department-group-chat' ||
                   currentSubView?.type === 'department-group-info' ||
-                  currentSubView?.type === 'school-updates'
-                    ? 'bg-[#6D28D9] text-white'
-                    : 'text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36]'
+                  currentSubView?.type === 'school-updates' ||
+                  currentSubView?.type === 'events' ||
+                  currentSubView?.type === 'marketplace' ||
+                  currentSubView?.type === 'real-gist' ||
+                  currentSubView?.type === 'crush-anonymous'
+                    ? 'bg-[#4C1D95] text-white shadow-xs'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-[#1B1726]'
                 }`}
               >
                 <Compass size={20} />
@@ -781,8 +1163,8 @@ export function HomePage({
                 onClick={() => selectTab('map')}
                 className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
                   activeTab === 'map' && !currentSubView
-                    ? 'bg-[#6D28D9] text-white'
-                    : 'text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36]'
+                    ? 'bg-[#4C1D95] text-white shadow-xs'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-[#1B1726]'
                 }`}
               >
                 <MapPin size={20} />
@@ -795,8 +1177,8 @@ export function HomePage({
                 onClick={() => selectTab('profile')}
                 className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
                   activeTab === 'profile' && !currentSubView
-                    ? 'bg-[#6D28D9] text-white'
-                    : 'text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36]'
+                    ? 'bg-[#4C1D95] text-white shadow-xs'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-[#1B1726]'
                 }`}
               >
                 <UserIcon size={20} />
@@ -807,7 +1189,7 @@ export function HomePage({
             <button
               type="button"
               onClick={() => setComposerOpen(true)}
-              className="w-full min-h-[46px] flex items-center justify-center gap-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold transition-colors cursor-pointer"
+              className="w-full min-h-[46px] flex items-center justify-center gap-2 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer"
             >
               <PlusSquare size={18} />
               <span>Post</span>
@@ -817,7 +1199,7 @@ export function HomePage({
           <button
             type="button"
             onClick={() => pushSubView({ type: 'settings' })}
-            className="w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] transition-colors cursor-pointer"
+            className="w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-[#1B1726] transition-colors cursor-pointer"
           >
             <LogOut size={18} />
             <span>Settings</span>
@@ -831,7 +1213,7 @@ export function HomePage({
 
         {/* Desktop Right Account Panel */}
         <aside className="hidden xl:block py-6">
-          <div className="sticky top-20 bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4">
+          <div className="sticky top-20 bg-white dark:bg-[#14121B] rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-5 space-y-4">
             <div className="flex items-center gap-3">
               <Avatar
                 src={user.profilePhoto}
@@ -844,27 +1226,37 @@ export function HomePage({
                 onClick={() => selectTab('profile')}
                 className="min-w-0 text-left cursor-pointer"
               >
-                <p className="font-display text-sm font-bold text-[#111111] dark:text-white hover:underline truncate">
+                <p className="font-display text-sm font-bold text-zinc-900 dark:text-white hover:underline truncate">
                   {user.fullName}
                 </p>
-                <p className="text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] truncate">
+                <p className="text-xs font-medium text-[#5B21B6] dark:text-[#C4B5FD] truncate">
                   @{user.nickname}
                 </p>
               </button>
             </div>
-            <div className="pt-3 border-t border-[#F3EEFF] dark:border-[#2C2342] text-xs text-[#4B4458] dark:text-[#B8AECB] space-y-1">
-              <p className="font-medium text-[#111111] dark:text-white">{user.department}</p>
+            <div className="pt-3 border-t border-zinc-100 dark:border-[#221F2D] text-xs text-zinc-500 dark:text-zinc-400 space-y-1">
+              <p className="font-medium text-zinc-900 dark:text-white">{user.department}</p>
               <p>{user.level}</p>
             </div>
             <button
               type="button"
               onClick={() => fetchFeed(true)}
               disabled={refreshing}
-              className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-[#F6F6F8] dark:bg-[#1B1824] hover:bg-zinc-200/70 dark:hover:bg-[#231E30] text-zinc-800 dark:text-zinc-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} />
               <span>{refreshing ? 'Refreshing...' : 'Refresh Feed'}</span>
             </button>
+            {user.isOwner && (
+              <button
+                type="button"
+                onClick={() => pushSubView({ type: 'owner-dashboard' })}
+                className="w-full min-h-[44px] rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
+              >
+                <Crown size={15} />
+                <span>Owner Dashboard</span>
+              </button>
+            )}
           </div>
         </aside>
       </div>
@@ -872,7 +1264,7 @@ export function HomePage({
       {/* Mobile / Tablet Fixed Bottom Navigation Bar (ONLY 4 BUTTONS: Home, Explore, Bori Map, Profile) */}
       <nav
         aria-label="Bottom navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#161221]/95 backdrop-blur-md border-t border-[#EDE9FE] dark:border-[#2C2342] pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#14121B]/95 backdrop-blur-md border-t border-zinc-200/85 dark:border-[#262332] pb-safe"
       >
         <div className="grid grid-cols-4 h-16 max-w-lg mx-auto">
           {/* 1. Home */}
@@ -881,8 +1273,8 @@ export function HomePage({
             onClick={() => selectTab('home')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
               activeTab === 'home' && !currentSubView
-                ? 'text-[#6D28D9] dark:text-[#C4B5FD]'
-                : 'text-[#4B4458] dark:text-[#B8AECB]'
+                ? 'text-[#4C1D95] dark:text-[#C4B5FD]'
+                : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
             <HomeIcon size={21} strokeWidth={activeTab === 'home' && !currentSubView ? 2.4 : 1.9} />
@@ -897,9 +1289,13 @@ export function HomePage({
               (activeTab === 'explore' && !currentSubView) ||
               currentSubView?.type === 'department-group-chat' ||
               currentSubView?.type === 'department-group-info' ||
-              currentSubView?.type === 'school-updates'
-                ? 'text-[#6D28D9] dark:text-[#C4B5FD]'
-                : 'text-[#4B4458] dark:text-[#B8AECB]'
+              currentSubView?.type === 'school-updates' ||
+              currentSubView?.type === 'events' ||
+              currentSubView?.type === 'marketplace' ||
+              currentSubView?.type === 'real-gist' ||
+              currentSubView?.type === 'crush-anonymous'
+                ? 'text-[#4C1D95] dark:text-[#C4B5FD]'
+                : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
             <Compass
@@ -908,7 +1304,11 @@ export function HomePage({
                 (activeTab === 'explore' && !currentSubView) ||
                 currentSubView?.type === 'department-group-chat' ||
                 currentSubView?.type === 'department-group-info' ||
-                currentSubView?.type === 'school-updates'
+                currentSubView?.type === 'school-updates' ||
+                currentSubView?.type === 'events' ||
+                currentSubView?.type === 'marketplace' ||
+                currentSubView?.type === 'real-gist' ||
+                currentSubView?.type === 'crush-anonymous'
                   ? 2.4
                   : 1.9
               }
@@ -922,8 +1322,8 @@ export function HomePage({
             onClick={() => selectTab('map')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
               activeTab === 'map' && !currentSubView
-                ? 'text-[#6D28D9] dark:text-[#C4B5FD]'
-                : 'text-[#4B4458] dark:text-[#B8AECB]'
+                ? 'text-[#4C1D95] dark:text-[#C4B5FD]'
+                : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
             <MapPin size={21} strokeWidth={activeTab === 'map' && !currentSubView ? 2.4 : 1.9} />
@@ -936,8 +1336,8 @@ export function HomePage({
             onClick={() => selectTab('profile')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
               activeTab === 'profile' && !currentSubView
-                ? 'text-[#6D28D9] dark:text-[#C4B5FD]'
-                : 'text-[#4B4458] dark:text-[#B8AECB]'
+                ? 'text-[#4C1D95] dark:text-[#C4B5FD]'
+                : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
             <UserIcon size={21} strokeWidth={activeTab === 'profile' && !currentSubView ? 2.4 : 1.9} />
@@ -950,7 +1350,7 @@ export function HomePage({
       {toastMessage && (
         <div
           role="status"
-          className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 bg-[#111111] dark:bg-white text-white dark:text-[#111111] text-xs font-semibold px-4 py-2.5 rounded-xl shadow-lg whitespace-nowrap"
+          className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-xs font-semibold px-4 py-2.5 rounded-xl shadow-lg whitespace-nowrap"
         >
           {toastMessage}
         </div>
@@ -963,6 +1363,33 @@ export function HomePage({
         onClose={() => setComposerOpen(false)}
         onCreated={handlePostCreated}
       />
+
+      {/* Add 24h Status Modal */}
+      <AddStatusModal
+        isOpen={addStatusOpen}
+        token={token}
+        onClose={() => setAddStatusOpen(false)}
+        onCreated={() => {
+          fetchStatuses();
+          showToast('Status shared for 24 hours.');
+        }}
+      />
+
+      {/* Full-Screen Instagram-Style Status Viewer — cleanly unmounts & destroys on close */}
+      {statusViewerState && viewerGroups.length > 0 && (
+        <StatusViewerModal
+          key={`${statusViewerState.userId}-${statusViewerState.nonce}`}
+          groups={viewerGroups}
+          initialUserId={statusViewerState.userId}
+          currentUserId={user.id}
+          currentUserIsOwner={user.isOwner}
+          token={token}
+          onClose={() => setStatusViewerState(null)}
+          onStatusViewed={handleStatusViewed}
+          onStatusDeleted={handleStatusDeleted}
+          onOpenProfile={openUserProfile}
+        />
+      )}
 
       {/* Full Photo Zoom Modal (Profile Page only) */}
       <PhotoViewerModal

@@ -7,6 +7,7 @@ import {
   isValidPin,
 } from '../constants/kenpoly';
 import type { User } from '../types';
+import { fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 
 interface EditProfilePageProps {
@@ -43,9 +44,11 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    fetch('/api/auth/me', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    fetchWithTimeout(
+      '/api/auth/me',
+      { headers: { Authorization: `Bearer ${token}` } },
+      5000,
+    )
       .then((res) => res.json())
       .then((data) => {
         if (typeof data.departmentMemberCount === 'number') {
@@ -85,10 +88,14 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
     setExitingDept(true);
     setError('');
     try {
-      const res = await fetch('/api/profile/exit-department', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        '/api/profile/exit-department',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.user) {
         setDepartmentUnlocked(true);
@@ -100,8 +107,8 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
       } else {
         setError('Could not exit current department.');
       }
-    } catch {
-      setError('Network error. Please try again.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
       setExitingDept(false);
     }
@@ -159,11 +166,15 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         formData.append('profilePhoto', photoFile);
       }
 
-      const res = await fetch('/api/profile', {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
-      });
+      const res = await fetchWithTimeout(
+        '/api/profile',
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        },
+        10000,
+      );
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.user) {
@@ -178,8 +189,8 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
 
       onSaved(data.user as User);
       onBack();
-    } catch {
-      setError('Network error. Please try again.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
       setSaving(false);
     }

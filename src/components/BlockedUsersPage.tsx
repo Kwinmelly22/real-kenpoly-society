@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import type { UserSummary } from '../types';
+import { fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 
 interface BlockedUsersPageProps {
@@ -23,11 +24,17 @@ export function BlockedUsersPage({
   const loadBlocked = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/blocks', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        '/api/blocks',
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
       const data = await res.json().catch(() => ({ users: [] }));
       setUsers(Array.isArray(data.users) ? (data.users as UserSummary[]) : []);
+    } catch {
+      setUsers([]);
     } finally {
       setLoading(false);
     }

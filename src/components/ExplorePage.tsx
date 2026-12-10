@@ -5,35 +5,46 @@ import {
   Flame,
   GraduationCap,
   HeartHandshake,
+  MapPin,
   Megaphone,
   Music,
+  RefreshCw,
   ShoppingBag,
+  Sparkles,
   Users,
-  X,
 } from 'lucide-react';
-import type { DepartmentGroupSummary } from '../types';
+import type { DepartmentGroupSummary, MarketplaceItem } from '../types';
+import { fetchWithTimeout, loadCachedGroup, saveCachedGroup } from '../utils/network';
 import { formatDuration, formatRelativeTime } from '../utils/time';
 
 interface ExplorePageProps {
+  currentUserId: string;
   token: string;
   onOpenGroupChat: () => void;
   onOpenSchoolUpdates: () => void;
+  onOpenEvents: () => void;
+  onOpenMarketplace: (itemId?: string | null) => void;
+  onOpenRealGist: () => void;
+  onOpenCrushAnonymous: () => void;
+  onOpenArtistMeet: () => void;
 }
 
-interface ComingSoonSection {
+interface ExploreSectionItem {
   id: string;
   title: string;
   description: string;
   icon: ReactNode;
+  isLive?: boolean;
 }
 
-const COMING_SOON_SECTIONS: ComingSoonSection[] = [
+const EXPLORE_LOWER_SECTIONS: ExploreSectionItem[] = [
   {
     id: 'events',
     title: 'Events',
     description:
       'Discover what is happening around Kenpoly. Student gatherings, campus activities and upcoming events.',
     icon: <Calendar size={20} />,
+    isLive: true,
   },
   {
     id: 'marketplace',
@@ -41,6 +52,7 @@ const COMING_SOON_SECTIONS: ComingSoonSection[] = [
     description:
       'Buy, sell and discover products and services within Kenpoly student community.',
     icon: <ShoppingBag size={20} />,
+    isLive: true,
   },
   {
     id: 'real-gist',
@@ -48,13 +60,15 @@ const COMING_SOON_SECTIONS: ComingSoonSection[] = [
     description:
       'Campus conversations, trending discussions, student experiences and everything happening around Kenpoly.',
     icon: <Flame size={20} />,
+    isLive: true,
   },
   {
     id: 'crush-anonymous',
-    title: 'Crush + Anonymous Zone',
+    title: 'Crush + Anonymous',
     description:
-      'Anonymous confessions, secret admirations, crush stories. Anonymity must be protected.',
+      'Campus crushes with photos and 100% anonymous text confessions.',
     icon: <HeartHandshake size={20} />,
+    isLive: true,
   },
   {
     id: 'artist-meet',
@@ -62,6 +76,7 @@ const COMING_SOON_SECTIONS: ComingSoonSection[] = [
     description:
       'Meet Kenpoly artists, musicians, designers and creatives. Discover talent around campus.',
     icon: <Music size={20} />,
+    isLive: true,
   },
 ];
 
@@ -82,64 +97,178 @@ function formatGroupLastMessage(group: DepartmentGroupSummary): string {
 }
 
 export function ExplorePage({
+  currentUserId,
   token,
   onOpenGroupChat,
   onOpenSchoolUpdates,
+  onOpenEvents,
+  onOpenMarketplace,
+  onOpenRealGist,
+  onOpenCrushAnonymous,
+  onOpenArtistMeet,
 }: ExplorePageProps) {
   const [group, setGroup] = useState<DepartmentGroupSummary | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [comingSoonModal, setComingSoonModal] = useState<ComingSoonSection | null>(null);
+  const [sponsoredItems, setSponsoredItems] = useState<MarketplaceItem[]>([]);
+  const [groupLoading, setGroupLoading] = useState(true);
+  const [groupFailed, setGroupFailed] = useState(false);
 
-  const loadGroupSummary = useCallback(async () => {
-    setLoading(true);
+  const loadGroup = useCallback(async () => {
+    const cached = await loadCachedGroup(currentUserId).catch(() => null);
+    if (cached) {
+      setGroup(cached);
+      setGroupLoading(false);
+    } else {
+      setGroupLoading(true);
+    }
+    setGroupFailed(false);
+
     try {
-      const res = await fetch('/api/department-group', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json().catch(() => ({}));
-      if (data.group) {
-        setGroup(data.group as DepartmentGroupSummary);
+      const groupRes = await fetchWithTimeout(
+        '/api/department-group',
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
+      const data = await groupRes.json().catch(() => ({}));
+      if (!groupRes.ok || !data.group) {
+        setGroupFailed(true);
+        return;
       }
+      const nextGroup = data.group as DepartmentGroupSummary;
+      setGroup(nextGroup);
+      void saveCachedGroup(currentUserId, nextGroup);
+    } catch {
+      setGroupFailed(true);
     } finally {
-      setLoading(false);
+      setGroupLoading(false);
+    }
+  }, [currentUserId, token]);
+
+  const loadSponsored = useCallback(async () => {
+    try {
+      const sponsoredRes = await fetchWithTimeout(
+        '/api/marketplace?sponsoredOnly=1',
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
+      const spData = await sponsoredRes.json().catch(() => ({ items: [] }));
+      if (sponsoredRes.ok) {
+        setSponsoredItems(Array.isArray(spData.items) ? (spData.items as MarketplaceItem[]) : []);
+      }
+    } catch {
+      // Non-blocking sponsored banner
     }
   }, [token]);
 
   useEffect(() => {
-    loadGroupSummary();
-  }, [loadGroupSummary]);
+    void loadGroup();
+  }, [loadGroup]);
+
+  useEffect(() => {
+    void loadSponsored();
+  }, [loadSponsored]);
 
   return (
     <div className="space-y-3 px-3 sm:px-0 pt-2 pb-4">
+      {/* Actively Sponsored Marketplace Items at TOP of Explore */}
+      {sponsoredItems.length > 0 && (
+        <section
+          aria-label="Sponsored Markets"
+          className="bg-white dark:bg-[#14121B] rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-3.5 space-y-2.5"
+        >
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#4C1D95] dark:text-[#C4B5FD]">
+              <Sparkles size={14} />
+              <span>Sponsored Market</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenMarketplace(null)}
+              className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:underline cursor-pointer"
+            >
+              See Marketplace
+            </button>
+          </div>
+          <div className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-0.5">
+            {sponsoredItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onOpenMarketplace(item.id)}
+                className="w-44 shrink-0 rounded-xl border border-zinc-200 dark:border-[#2C283B] bg-[#FAFAFC] dark:bg-[#1A1724] overflow-hidden text-left cursor-pointer hover:border-[#5B21B6] transition-colors"
+              >
+                <div className="relative h-24 bg-zinc-900">
+                  {item.mediaType === 'photo' && item.mediaUrls[0] ? (
+                    <img
+                      src={item.mediaUrls[0]}
+                      alt={item.title}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-white">
+                      <ShoppingBag size={22} />
+                    </div>
+                  )}
+                  <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-[#4C1D95]/90 backdrop-blur-xs text-white text-[10px] font-semibold">
+                    Sponsored
+                  </span>
+                </div>
+                <div className="p-2 space-y-0.5">
+                  <p className="text-xs font-semibold text-zinc-900 dark:text-white truncate">
+                    {item.title}
+                  </p>
+                  <p className="text-xs font-bold text-[#4C1D95] dark:text-[#C4B5FD] tabular-nums">
+                    ₦{item.priceNgn.toLocaleString('en-NG')}
+                  </p>
+                  <p className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate flex items-center gap-1">
+                    <MapPin size={10} />
+                    <span className="truncate">{item.location}</span>
+                  </p>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* 1. Departmental Groups */}
       <section
         aria-label="Departmental Groups"
-        className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 space-y-3"
+        className="bg-white dark:bg-[#14121B] rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-4 space-y-3"
       >
         <div className="flex items-center gap-2.5">
-          <div className="w-10 h-10 rounded-xl bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0 shadow-xs">
             <GraduationCap size={20} />
           </div>
           <div>
-            <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+            <h2 className="font-display text-base font-bold text-zinc-900 dark:text-white">
               Departmental Groups
             </h2>
-            <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
               Your automatic department and level group chat
             </p>
           </div>
         </div>
 
-        {loading ? (
-          <p className="py-4 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
+        {groupLoading && !group ? (
+          <p className="py-4 text-center text-sm text-zinc-500 dark:text-zinc-400">
             Loading your group...
           </p>
         ) : !group ? (
-          <p className="py-3 text-sm text-[#4B4458] dark:text-[#B8AECB]">
-            Group information unavailable.
-          </p>
+          <div className="rounded-xl border border-zinc-200 dark:border-[#262332] bg-[#F7F7F9] dark:bg-[#1A1724] p-3.5 flex items-center justify-between gap-3">
+            <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">
+              {groupFailed ? 'No group yet' : 'No group yet'}
+            </p>
+            <button
+              type="button"
+              onClick={() => loadGroup()}
+              className="min-h-[40px] px-4 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <RefreshCw size={13} />
+              <span>Retry</span>
+            </button>
+          </div>
         ) : !group.isMember ? (
-          <div className="rounded-xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 text-xs text-[#4B4458] dark:text-[#B8AECB]">
+          <div className="rounded-xl border border-zinc-200 dark:border-[#262332] bg-[#F7F7F9] dark:bg-[#1A1724] p-3.5 text-xs text-zinc-600 dark:text-zinc-300">
             Complete your Department and Level in Settings &gt; Edit Profile to rejoin your departmental group.
           </div>
         ) : (
@@ -153,24 +282,24 @@ export function ExplorePage({
                 onOpenGroupChat();
               }
             }}
-            className="rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] p-3.5 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+            className="rounded-xl border border-zinc-200/90 dark:border-[#2E2A3B] bg-[#FAFAFC] dark:bg-[#1A1724] hover:bg-[#F3EFFA]/65 dark:hover:bg-[#231B36] p-3.5 flex items-center justify-between gap-3 transition-colors cursor-pointer"
           >
             <div className="flex items-start gap-3 min-w-0 flex-1">
-              <div className="w-11 h-11 rounded-full bg-[#EDE9FE] dark:bg-[#2A1D47] text-[#5B21B6] dark:text-[#C4B5FD] flex items-center justify-center shrink-0">
+              <div className="w-11 h-11 rounded-full bg-[#F3EFFA] dark:bg-[#281F3D] text-[#4C1D95] dark:text-[#C4B5FD] flex items-center justify-center shrink-0">
                 <Users size={20} />
               </div>
               <div className="min-w-0 flex-1">
-                <h3 className="font-display text-sm font-bold text-[#111111] dark:text-white truncate">
+                <h3 className="font-display text-sm font-bold text-zinc-900 dark:text-white truncate">
                   {group.name}
                 </h3>
-                <p className="text-xs font-semibold text-[#6D28D9] dark:text-[#C4B5FD] tabular-nums mt-0.5">
+                <p className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] tabular-nums mt-0.5">
                   {group.memberCount} {group.memberCount === 1 ? 'member' : 'members'}
                 </p>
-                <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate mt-1">
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-1">
                   {formatGroupLastMessage(group)}
                 </p>
                 {group.lastMessage && (
-                  <p className="text-[11px] text-[#5B4B75] dark:text-[#9D92B3] mt-0.5">
+                  <p className="text-[11px] text-zinc-400 dark:text-zinc-500 mt-0.5">
                     {formatRelativeTime(group.lastMessage.createdAt)}
                   </p>
                 )}
@@ -183,7 +312,7 @@ export function ExplorePage({
                 e.stopPropagation();
                 onOpenGroupChat();
               }}
-              className="min-h-[44px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold shrink-0 cursor-pointer"
+              className="min-h-[44px] px-4 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold shrink-0 shadow-xs cursor-pointer"
             >
               Open
             </button>
@@ -195,91 +324,71 @@ export function ExplorePage({
       <button
         type="button"
         onClick={onOpenSchoolUpdates}
-        className="w-full text-left bg-white dark:bg-[#161221] hover:bg-[#FAF8FF] dark:hover:bg-[#1B1529] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 flex items-center gap-3.5 transition-colors cursor-pointer"
+        className="w-full text-left bg-white dark:bg-[#14121B] hover:bg-[#FAFAFC] dark:hover:bg-[#191622] rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-4 flex items-center gap-3.5 transition-colors cursor-pointer"
       >
-        <div className="w-10 h-10 rounded-xl bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
+        <div className="w-10 h-10 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0 shadow-xs">
           <Megaphone size={20} />
         </div>
         <div className="flex-1 min-w-0">
-          <h2 className="font-display text-sm font-bold text-[#111111] dark:text-white">
+          <h2 className="font-display text-sm font-bold text-zinc-900 dark:text-white">
             School Updates
           </h2>
-          <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] leading-snug mt-0.5">
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-snug mt-0.5">
             Stay informed about what is happening at Kenpoly. Important school announcements and campus updates.
           </p>
         </div>
-        <ChevronRight size={18} className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0" />
+        <ChevronRight size={18} className="text-zinc-400 dark:text-zinc-500 shrink-0" />
       </button>
 
-      {/* Sections 3 to 7 in EXACT required order — Coming Soon on tap */}
-      {COMING_SOON_SECTIONS.map((section) => (
+      {/* Sections 3 to 7 in EXACT required order */}
+      {EXPLORE_LOWER_SECTIONS.map((section) => (
         <button
           key={section.id}
           type="button"
-          onClick={() => setComingSoonModal(section)}
-          className="w-full text-left bg-white dark:bg-[#161221] hover:bg-[#FAF8FF] dark:hover:bg-[#1B1529] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 flex items-center gap-3.5 transition-colors cursor-pointer"
+          onClick={() => {
+            if (section.id === 'events') {
+              onOpenEvents();
+              return;
+            }
+            if (section.id === 'marketplace') {
+              onOpenMarketplace(null);
+              return;
+            }
+            if (section.id === 'real-gist') {
+              onOpenRealGist();
+              return;
+            }
+            if (section.id === 'crush-anonymous') {
+              onOpenCrushAnonymous();
+              return;
+            }
+            if (section.id === 'artist-meet') {
+              onOpenArtistMeet();
+              return;
+            }
+          }}
+          className="w-full text-left bg-white dark:bg-[#14121B] hover:bg-[#FAFAFC] dark:hover:bg-[#191622] rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-4 flex items-center gap-3.5 transition-colors cursor-pointer"
         >
-          <div className="w-10 h-10 rounded-xl bg-[#F5F3FF] dark:bg-[#231B36] text-[#6D28D9] dark:text-[#C4B5FD] flex items-center justify-center shrink-0">
+          <div
+            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              section.isLive
+                ? 'bg-[#4C1D95] text-white shadow-xs'
+                : 'bg-zinc-100 dark:bg-[#211C30] text-[#4C1D95] dark:text-[#C4B5FD]'
+            }`}
+          >
             {section.icon}
           </div>
           <div className="flex-1 min-w-0">
-            <h2 className="font-display text-sm font-bold text-[#111111] dark:text-white">
+            <h2 className="font-display text-sm font-bold text-zinc-900 dark:text-white">
               {section.title}
             </h2>
-            <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] leading-snug mt-0.5">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-snug mt-0.5">
               {section.description}
             </p>
           </div>
-          <ChevronRight size={18} className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0" />
+          <ChevronRight size={18} className="text-zinc-400 dark:text-zinc-500 shrink-0" />
         </button>
       ))}
-
-      {/* Coming Soon Modal */}
-      {comingSoonModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setComingSoonModal(null)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm bg-white dark:bg-[#161221] rounded-3xl border border-[#EDE9FE] dark:border-[#2C2342] p-6 text-center space-y-4 shadow-xl"
-          >
-            <div className="flex justify-end -mt-2 -mr-2">
-              <button
-                type="button"
-                onClick={() => setComingSoonModal(null)}
-                aria-label="Close"
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#4B4458] dark:text-[#B8AECB] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
-              >
-                <X size={20} />
-              </button>
-            </div>
-            <div className="w-14 h-14 mx-auto rounded-2xl bg-[#F5F3FF] dark:bg-[#231B36] text-[#6D28D9] dark:text-[#C4B5FD] flex items-center justify-center -mt-4">
-              {comingSoonModal.icon}
-            </div>
-            <div className="space-y-1.5">
-              <h3 className="font-display text-lg font-bold text-[#111111] dark:text-white">
-                {comingSoonModal.title}
-              </h3>
-              <p className="text-sm font-bold text-[#6D28D9] dark:text-[#C4B5FD]">
-                Coming Soon
-              </p>
-              <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] leading-relaxed">
-                {comingSoonModal.description}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setComingSoonModal(null)}
-              className="w-full min-h-[44px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold cursor-pointer"
-            >
-              OK
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -59,3 +59,72 @@ export function isValidNickname(value: unknown): value is string {
     /^[a-zA-Z0-9_.-]+$/.test(value)
   );
 }
+
+export const MARKETPLACE_CATEGORIES = [
+  'Clothes',
+  'Food',
+  'Electronics',
+  'Books',
+  'Hostel Items',
+  'Hair / Beauty',
+  'Services',
+  'Others',
+] as const;
+
+export type MarketplaceCategory = (typeof MARKETPLACE_CATEGORIES)[number];
+
+export function isValidMarketplaceCategory(value: unknown): value is MarketplaceCategory {
+  return (
+    typeof value === 'string' && (MARKETPLACE_CATEGORIES as readonly string[]).includes(value)
+  );
+}
+
+export const BORI_LOCATIONS = [
+  'Bori Market',
+  'Kenpoly Gate',
+  'Polytechnic Road',
+  'Kenpoly Management Campus',
+  'Kenpoly Engineering Campus',
+  'Bori Town',
+  'Khana LGA Secretariat, Bori',
+  'Birabi Memorial Grammar School, Bori',
+  'Bori Police Area Command',
+  'Kaani',
+  'Yeghe',
+  'Zaakpon',
+  'Betem 3',
+] as const;
+
+export const BOOST_PLANS = {
+  '3_days': {
+    id: '3_days' as const,
+    days: 3,
+    priceNgn: 1000,
+    label: 'Boost for 3 Days = ₦1,000',
+    shortLabel: '3 Days (₦1,000)',
+  },
+  '7_days': {
+    id: '7_days' as const,
+    days: 7,
+    priceNgn: 2000,
+    label: 'Boost for 7 Days = ₦2,000',
+    shortLabel: '7 Days (₦2,000)',
+  },
+};
+
+export const ARTIST_CATEGORIES = [
+  'Music',
+  'Painting',
+  'Dance',
+  'Photography',
+  'Fashion',
+  'Comedy',
+  'DJ',
+] as const;
+
+export type ArtistCategory = (typeof ARTIST_CATEGORIES)[number];
+
+export function isValidArtistCategory(value: unknown): value is ArtistCategory {
+  return typeof value === 'string' && (ARTIST_CATEGORIES as readonly string[]).includes(value);
+}
+

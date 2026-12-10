@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Ban, Crown, MessageCircle, Settings as SettingsIcon, UserCheck, UserPlus } from 'lucide-react';
+import {
+  ArrowLeft,
+  Ban,
+  Crown,
+  LogOut,
+  MessageCircle,
+  RefreshCw,
+  Settings as SettingsIcon,
+  UserCheck,
+  UserPlus,
+} from 'lucide-react';
 import type { Post, PostComment, User, UserProfile } from '../types';
+import { fetchWithTimeout, loadCachedProfile, saveCachedProfile } from '../utils/network';
 import { Avatar } from './Avatar';
 import { FollowListModal } from './FollowListModal';
 import type { PhotoTarget } from './PhotoViewerModal';
@@ -14,6 +25,7 @@ interface ProfilePageProps {
   refreshKey?: number;
   onBack: () => void;
   onOpenSettings: () => void;
+  onLogOut?: () => void;
   onOpenChat: (user: {
     id: string;
     fullName: string;
@@ -36,57 +48,101 @@ export function ProfilePage({
   refreshKey = 0,
   onBack,
   onOpenSettings,
+  onLogOut,
   onOpenChat,
   onOpenProfile,
   onOpenPhoto,
   onShareToast,
 }: ProfilePageProps) {
-  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const isOwnProfile = profileUserId === currentUser.id;
+  const [profile, setProfile] = useState<UserProfile | null>(() =>
+    isOwnProfile
+      ? {
+          id: currentUser.id,
+          fullName: currentUser.fullName,
+          nickname: currentUser.nickname,
+          department: currentUser.department,
+          level: currentUser.level,
+          profilePhoto: currentUser.profilePhoto,
+          isOwner: currentUser.isOwner,
+          bio: currentUser.bio,
+          postsCount: 0,
+          followersCount: 0,
+          followingCount: 0,
+          isFollowing: false,
+          isBlockedByMe: false,
+          departmentMemberCount: 0,
+          createdAt: currentUser.createdAt,
+        }
+      : null,
+  );
   const [posts, setPosts] = useState<Post[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!isOwnProfile);
   const [error, setError] = useState('');
   const [followBusy, setFollowBusy] = useState(false);
   const [blockBusy, setBlockBusy] = useState(false);
   const [confirmBlockOpen, setConfirmBlockOpen] = useState(false);
+  const [confirmLogoutOpen, setConfirmLogoutOpen] = useState(false);
   const [followModalMode, setFollowModalMode] = useState<'followers' | 'following' | null>(null);
 
   const loadProfile = useCallback(async () => {
-    setLoading(true);
+    let hasCachedOrFallback = isOwnProfile;
+    const cached = await loadCachedProfile(profileUserId).catch(() => null);
+    if (cached?.profile) {
+      hasCachedOrFallback = true;
+      setProfile(cached.profile);
+      setPosts(cached.posts);
+      setLoading(false);
+    } else if (!hasCachedOrFallback) {
+      setLoading(true);
+    }
+
     setError('');
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(profileUserId)}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(profileUserId)}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.profile) {
-        setProfile(null);
-        setPosts([]);
+        if (!hasCachedOrFallback) {
+          setProfile(null);
+          setPosts([]);
+        }
         setError(typeof data.error === 'string' ? data.error : 'Profile unavailable.');
         return;
       }
-      setProfile(data.profile as UserProfile);
-      setPosts(Array.isArray(data.posts) ? (data.posts as Post[]) : []);
-    } catch {
-      setError('Network error. Could not load profile.');
+      const nextProfile = data.profile as UserProfile;
+      const nextPosts = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+      setProfile(nextProfile);
+      setPosts(nextPosts);
+      void saveCachedProfile(profileUserId, nextProfile, nextPosts);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Network error. Could not load profile.');
     } finally {
       setLoading(false);
     }
-  }, [profileUserId, token]);
+  }, [profileUserId, token, isOwnProfile]);
 
   useEffect(() => {
-    loadProfile();
+    void loadProfile();
   }, [loadProfile, refreshKey]);
-
-  const isOwnProfile = profileUserId === currentUser.id;
 
   async function handleToggleFollow() {
     if (!profile || followBusy || isOwnProfile) return;
     setFollowBusy(true);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(profile.id)}/follow`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(profile.id)}/follow`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
       const data = await res.json().catch(() => ({}));
       if (res.ok && typeof data.following === 'boolean' && typeof data.followersCount === 'number') {
         setProfile((prev) =>
@@ -99,6 +155,8 @@ export function ProfilePage({
             : null,
         );
       }
+    } catch {
+      onShareToast('Could not update follow status.');
     } finally {
       setFollowBusy(false);
     }
@@ -108,15 +166,21 @@ export function ProfilePage({
     if (!profile || blockBusy || isOwnProfile) return;
     setBlockBusy(true);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(profile.id)}/block`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(profile.id)}/block`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
       if (res.ok) {
         setConfirmBlockOpen(false);
         onShareToast(`Blocked @${profile.nickname}.`);
         await loadProfile();
       }
+    } catch {
+      onShareToast('Could not block user.');
     } finally {
       setBlockBusy(false);
     }
@@ -126,14 +190,20 @@ export function ProfilePage({
     if (!profile || blockBusy) return;
     setBlockBusy(true);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(profile.id)}/block`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(profile.id)}/block`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
       if (res.ok) {
         onShareToast(`Unblocked @${profile.nickname}.`);
         await loadProfile();
       }
+    } catch {
+      onShareToast('Could not unblock user.');
     } finally {
       setBlockBusy(false);
     }
@@ -164,7 +234,7 @@ export function ProfilePage({
     );
   }
 
-  if (loading) {
+  if (loading && !profile) {
     return (
       <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
         <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">Loading profile...</p>
@@ -172,28 +242,58 @@ export function ProfilePage({
     );
   }
 
-  if (error || !profile) {
+  if (!profile) {
     return (
       <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center space-y-4">
+        <div className="flex justify-center">
+          <Avatar src={null} alt="Kenpoly User" size="xl" />
+        </div>
         <p className="text-sm font-semibold text-[#111111] dark:text-white">
           {error || 'Profile unavailable.'}
         </p>
-        {canGoBack && (
+        <div className="flex items-center justify-center gap-2.5 flex-wrap">
           <button
             type="button"
-            onClick={onBack}
-            className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold cursor-pointer"
+            onClick={() => loadProfile()}
+            className="min-h-[44px] px-5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
           >
-            Go Back
+            <RefreshCw size={15} />
+            <span>Retry</span>
           </button>
-        )}
+          {canGoBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-h-[44px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#4C1D95] dark:text-[#C4B5FD] text-sm font-semibold cursor-pointer"
+            >
+              Go Back
+            </button>
+          )}
+        </div>
       </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden">
+      {error && (
+        <div
+          role="alert"
+          className="bg-white dark:bg-[#14121B] sm:rounded-2xl border border-zinc-200/85 dark:border-[#262332] px-4 py-3 flex items-center justify-between gap-3"
+        >
+          <p className="text-xs font-medium text-zinc-600 dark:text-zinc-300">{error}</p>
+          <button
+            type="button"
+            onClick={() => loadProfile()}
+            className="min-h-[36px] px-3.5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <RefreshCw size={13} />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
+
+      <section className="bg-white dark:bg-[#14121B] border-b sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card overflow-hidden">
         {/* Clean Purple & White Top Controls Bar (no cover banner) */}
         <div className="px-4 pt-3 flex items-center justify-between">
           {canGoBack ? (
@@ -201,7 +301,7 @@ export function ProfilePage({
               type="button"
               onClick={onBack}
               aria-label="Go back"
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] transition-colors cursor-pointer"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36] transition-colors cursor-pointer"
             >
               <ArrowLeft size={22} />
             </button>
@@ -210,14 +310,27 @@ export function ProfilePage({
           )}
 
           {isOwnProfile && (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              aria-label="Settings"
-              className="min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] transition-colors cursor-pointer"
-            >
-              <SettingsIcon size={24} />
-            </button>
+            <div className="flex items-center gap-1">
+              {onLogOut && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmLogoutOpen(true)}
+                  aria-label="Log Out"
+                  className="min-h-[42px] px-3 rounded-xl border border-zinc-200 dark:border-[#2E2A3B] text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <LogOut size={15} />
+                  <span>Log Out</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                aria-label="Settings"
+                className="min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36] transition-colors cursor-pointer"
+              >
+                <SettingsIcon size={24} />
+              </button>
+            </div>
           )}
         </div>
 
@@ -241,61 +354,61 @@ export function ProfilePage({
           </div>
 
           {/* 2. Full Name */}
-          <h1 className="font-display text-2xl font-bold text-[#111111] dark:text-white leading-tight break-words">
+          <h1 className="font-display text-2xl font-bold text-zinc-900 dark:text-white leading-tight break-words">
             {profile.fullName}
           </h1>
 
           {/* 3. Nickname - directly under Full Name */}
-          <p className="mt-1 text-sm font-semibold text-[#6D28D9] dark:text-[#C4B5FD]">
+          <p className="mt-1 text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
             @{profile.nickname}
           </p>
 
           {/* 4. Department and Level */}
-          <p className="mt-1.5 text-sm font-medium text-[#4B4458] dark:text-[#D0C7E2]">
+          <p className="mt-1.5 text-sm font-medium text-zinc-600 dark:text-zinc-300">
             {profile.department} - {profile.level}
           </p>
 
           {/* 5. Bio */}
           {profile.isOwner ? (
-            <div className="mt-3 inline-flex items-center justify-center gap-2 text-sm font-semibold text-[#111111] dark:text-white">
-              <Crown size={16} className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0" />
+            <div className="mt-3 inline-flex items-center justify-center gap-2 text-sm font-semibold text-zinc-900 dark:text-white">
+              <Crown size={16} className="text-[#4C1D95] dark:text-[#C4B5FD] shrink-0" />
               <span>{profile.bio}</span>
             </div>
           ) : profile.bio ? (
-            <p className="mt-3 text-sm text-[#111111] dark:text-white whitespace-pre-wrap break-words leading-relaxed max-w-md mx-auto">
+            <p className="mt-3 text-sm text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-words leading-relaxed max-w-md mx-auto">
               {profile.bio}
             </p>
           ) : null}
 
           {/* 6. Posts - Followers - Following counts, 3 equal sections */}
-          <div className="mt-5 grid grid-cols-3 border-y border-[#EDE9FE] dark:border-[#2C2342] py-3 text-center">
+          <div className="mt-5 grid grid-cols-3 border-y border-zinc-100 dark:border-[#221F2D] py-3 text-center">
             <div className="flex flex-col items-center justify-center">
-              <p className="text-lg font-bold tabular-nums text-[#111111] dark:text-white">
+              <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
                 {profile.postsCount}
               </p>
-              <p className="text-xs font-medium text-[#4B4458] dark:text-[#B8AECB]">Posts</p>
+              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Posts</p>
             </div>
 
             <button
               type="button"
               onClick={() => !profile.isBlockedByMe && setFollowModalMode('followers')}
-              className="min-h-[44px] flex flex-col items-center justify-center rounded-xl hover:bg-[#FAF8FF] dark:hover:bg-[#1F192E] transition-colors cursor-pointer"
+              className="min-h-[44px] flex flex-col items-center justify-center rounded-xl hover:bg-zinc-50 dark:hover:bg-[#1F192E] transition-colors cursor-pointer"
             >
-              <p className="text-lg font-bold tabular-nums text-[#111111] dark:text-white">
+              <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
                 {profile.followersCount}
               </p>
-              <p className="text-xs font-medium text-[#4B4458] dark:text-[#B8AECB]">Followers</p>
+              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Followers</p>
             </button>
 
             <button
               type="button"
               onClick={() => !profile.isBlockedByMe && setFollowModalMode('following')}
-              className="min-h-[44px] flex flex-col items-center justify-center rounded-xl hover:bg-[#FAF8FF] dark:hover:bg-[#1F192E] transition-colors cursor-pointer"
+              className="min-h-[44px] flex flex-col items-center justify-center rounded-xl hover:bg-zinc-50 dark:hover:bg-[#1F192E] transition-colors cursor-pointer"
             >
-              <p className="text-lg font-bold tabular-nums text-[#111111] dark:text-white">
+              <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
                 {profile.followingCount}
               </p>
-              <p className="text-xs font-medium text-[#4B4458] dark:text-[#B8AECB]">Following</p>
+              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Following</p>
             </button>
           </div>
 
@@ -303,15 +416,15 @@ export function ProfilePage({
           {!isOwnProfile && (
             <div className="mt-4 text-left">
               {profile.isBlockedByMe ? (
-                <div className="rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1D172B] p-4 flex items-center justify-between gap-3">
-                  <p className="text-xs font-semibold text-[#111111] dark:text-white">
+                <div className="rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-[#F7F7F9] dark:bg-[#1D172B] p-4 flex items-center justify-between gap-3">
+                  <p className="text-xs font-semibold text-zinc-900 dark:text-white">
                     You blocked @{profile.nickname}.
                   </p>
                   <button
                     type="button"
                     onClick={handleUnblock}
                     disabled={blockBusy}
-                    className="min-h-[44px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold cursor-pointer"
+                    className="min-h-[44px] px-4 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold cursor-pointer"
                   >
                     Unblock
                   </button>
@@ -325,8 +438,8 @@ export function ProfilePage({
                     disabled={followBusy}
                     className={`min-h-[46px] rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                       profile.isFollowing
-                        ? 'bg-[#F5F3FF] dark:bg-[#231B36] border border-[#DDD6FE] dark:border-[#3E2F63] text-[#5B21B6] dark:text-[#C4B5FD]'
-                        : 'bg-[#6D28D9] hover:bg-[#5B21B6] text-white'
+                        ? 'bg-zinc-100 dark:bg-[#231B36] border border-zinc-200 dark:border-[#3E2F63] text-[#4C1D95] dark:text-[#C4B5FD]'
+                        : 'bg-[#4C1D95] hover:bg-[#3B0764] text-white shadow-xs'
                     }`}
                   >
                     {profile.isFollowing ? <UserCheck size={16} /> : <UserPlus size={16} />}
@@ -347,7 +460,7 @@ export function ProfilePage({
                         isOwner: profile.isOwner,
                       })
                     }
-                    className="min-h-[46px] rounded-xl bg-[#5B21B6] hover:bg-[#4C1D95] text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    className="min-h-[46px] rounded-xl bg-[#5B21B6] hover:bg-[#4C1D95] text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
                   >
                     <MessageCircle size={16} />
                     <span>Message</span>
@@ -357,7 +470,7 @@ export function ProfilePage({
                   <button
                     type="button"
                     onClick={() => setConfirmBlockOpen(true)}
-                    className="min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] hover:bg-[#FAF8FF] dark:hover:bg-[#251D38] text-[#111111] dark:text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    className="min-h-[46px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#1B1529] hover:bg-zinc-50 dark:hover:bg-[#251D38] text-zinc-800 dark:text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                   >
                     <Ban size={16} />
                     <span>Block</span>
@@ -373,8 +486,8 @@ export function ProfilePage({
       {!profile.isBlockedByMe && (
         <div className="space-y-4">
           {posts.length === 0 ? (
-            <div className="bg-white dark:bg-[#161221] border-y sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-              <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+            <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card p-8 text-center">
+              <p className="text-sm font-medium text-zinc-500 dark:text-zinc-400">
                 No posts yet.
               </p>
             </div>
@@ -401,22 +514,22 @@ export function ProfilePage({
       {/* Block confirmation modal */}
       {confirmBlockOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-sm bg-white dark:bg-[#161221] rounded-3xl border border-[#EDE9FE] dark:border-[#2C2342] p-6 space-y-4 shadow-xl">
-            <h2 className="font-display text-lg font-bold text-[#111111] dark:text-white">
+          <div className="w-full max-w-sm bg-white dark:bg-[#14121B] rounded-3xl border border-zinc-200 dark:border-[#262332] p-6 space-y-4 shadow-2xl">
+            <h2 className="font-display text-lg font-bold text-zinc-900 dark:text-white">
               Block @{profile.nickname}?
             </h2>
-            <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">
               They will not be able to see your profile, posts, or message you. You can unblock them anytime in Settings.
             </p>
             <div className="flex items-center gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setConfirmBlockOpen(false)}
-                className="flex-1 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-sm font-semibold text-[#111111] dark:text-white cursor-pointer"
+                className="flex-1 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] text-sm font-semibold text-zinc-800 dark:text-white cursor-pointer"
               >
                 Cancel
               </button>
@@ -427,6 +540,43 @@ export function ProfilePage({
                 className="flex-1 min-h-[44px] rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"
               >
                 {blockBusy ? 'Blocking...' : 'Block'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Log Out confirmation modal */}
+      {confirmLogoutOpen && onLogOut && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-sm bg-white dark:bg-[#14121B] rounded-3xl border border-zinc-200 dark:border-[#262332] p-6 space-y-4 shadow-2xl">
+            <h2 className="font-display text-lg font-bold text-zinc-900 dark:text-white">
+              Log Out
+            </h2>
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+              Are you sure you want to log out? Your posts and profile stay saved in Supabase.
+            </p>
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmLogoutOpen(false)}
+                className="flex-1 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] text-sm font-semibold text-zinc-800 dark:text-white cursor-pointer"
+              >
+                No
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmLogoutOpen(false);
+                  onLogOut();
+                }}
+                className="flex-1 min-h-[44px] rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold cursor-pointer"
+              >
+                Yes
               </button>
             </div>
           </div>

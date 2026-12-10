@@ -8,26 +8,53 @@ import {
 } from 'react';
 import {
   ArrowLeft,
+  Check,
   CheckCheck,
   Clock,
+  Flame,
+  MapPin,
   MessageCircle,
   Search,
+  ShoppingBag,
   Trash2,
   X,
 } from 'lucide-react';
-import type { ChatMessage, ChatThread, User, UserSummary } from '../types';
+import type {
+  BoostPlanId,
+  ChatMessage,
+  ChatThread,
+  MarketplaceItem,
+  User,
+  UserSummary,
+} from '../types';
 import { formatClockTime, formatDuration, formatRelativeTime } from '../utils/time';
+import { fetchWithTimeout } from '../utils/network';
+import { uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
 import { ChatComposer, VoiceNotePlayer } from './ChatMedia';
 import { FullscreenMediaModal, PostVideoPlayer, SwipeablePhotoGallery } from './MediaViewer';
+
+interface ChatPendingBoost {
+  id: string;
+  itemId: string;
+  sellerId: string;
+  plan: BoostPlanId;
+  amountNgn: number;
+  status: 'pending';
+  createdAt: number;
+  itemTitle: string;
+  itemPriceNgn: number;
+}
 
 interface ChatPageProps {
   currentUser: User;
   token: string;
   initialPartner: UserSummary | null;
+  initialMarketItem?: MarketplaceItem | null;
   canGoBack?: boolean;
   onBack: () => void;
   onOpenProfile: (userId: string) => void;
+  onOpenMarketItem?: (itemId: string) => void;
   onUnreadMessagesChanged?: () => void;
 }
 
@@ -221,12 +248,20 @@ export function ChatPage({
   currentUser,
   token,
   initialPartner,
+  initialMarketItem = null,
   canGoBack = true,
   onBack,
   onOpenProfile,
+  onOpenMarketItem,
   onUnreadMessagesChanged,
 }: ChatPageProps) {
   const [selectedPartner, setSelectedPartner] = useState<UserSummary | null>(initialPartner);
+  const [pinnedMarketItem, setPinnedMarketItem] = useState<MarketplaceItem | null>(
+    initialMarketItem,
+  );
+  const [orderActionBusy, setOrderActionBusy] = useState<string | null>(null);
+  const [pendingBoosts, setPendingBoosts] = useState<ChatPendingBoost[]>([]);
+  const [boostActionBusy, setBoostActionBusy] = useState<string | null>(null);
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingThreads, setLoadingThreads] = useState(false);
@@ -250,15 +285,20 @@ export function ChatPage({
 
   useEffect(() => {
     setSelectedPartner(initialPartner);
-  }, [initialPartner]);
+    setPinnedMarketItem(initialMarketItem);
+  }, [initialPartner, initialMarketItem]);
 
   const loadThreads = useCallback(async () => {
     setLoadingThreads(true);
     setError('');
     try {
-      const res = await fetch('/api/messages', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        '/api/messages',
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
       const data = await res.json().catch(() => ({ threads: [] }));
       setThreads(Array.isArray(data.threads) ? (data.threads as ChatThread[]) : []);
     } catch {
@@ -273,9 +313,16 @@ export function ChatPage({
       if (!silent) setLoadingMessages(true);
       if (!silent) setError('');
       try {
-        const res = await fetch(`/api/messages/${encodeURIComponent(partnerId)}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const itemParam = initialMarketItem?.id
+          ? `?marketItemId=${encodeURIComponent(initialMarketItem.id)}`
+          : '';
+        const res = await fetchWithTimeout(
+          `/api/messages/${encodeURIComponent(partnerId)}${itemParam}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          5000,
+        );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           if (!silent) {
@@ -287,6 +334,14 @@ export function ChatPage({
         if (data.otherUser) {
           setSelectedPartner(data.otherUser as UserSummary);
         }
+        if (data.activeMarketItem) {
+          setPinnedMarketItem(data.activeMarketItem as MarketplaceItem);
+        } else if (!initialMarketItem) {
+          setPinnedMarketItem(null);
+        }
+        setPendingBoosts(
+          Array.isArray(data.pendingBoosts) ? (data.pendingBoosts as ChatPendingBoost[]) : [],
+        );
         const serverMsgs = Array.isArray(data.messages)
           ? (data.messages as ChatMessage[]).map((m) => ({
               ...m,
@@ -304,13 +359,14 @@ export function ChatPage({
         if (!silent) setLoadingMessages(false);
       }
     },
-    [token, onUnreadMessagesChanged],
+    [token, onUnreadMessagesChanged, initialMarketItem],
   );
 
   useEffect(() => {
     if (selectedPartner) {
       loadConversation(selectedPartner.id, false);
       const interval = window.setInterval(() => {
+        if (document.visibilityState === 'hidden') return;
         loadConversation(selectedPartner.id, true);
       }, 3500);
       return () => window.clearInterval(interval);
@@ -388,6 +444,65 @@ export function ChatPage({
     }
   }
 
+  async function handleRespondToMarketOrder(orderId: string, action: 'accept' | 'reject') {
+    if (orderActionBusy || !selectedPartner) return;
+    setOrderActionBusy(orderId);
+    setError('');
+    try {
+      const res = await fetch(`/api/marketplace/orders/${encodeURIComponent(orderId)}/respond`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(typeof data.error === 'string' ? data.error : 'Could not respond to order.');
+        return;
+      }
+      if (data.item) {
+        setPinnedMarketItem(data.item as MarketplaceItem);
+      }
+      await loadConversation(selectedPartner.id, true);
+    } catch {
+      setError('Network error. Please try again.');
+    } finally {
+      setOrderActionBusy(null);
+    }
+  }
+
+  async function handleReviewBoostInChat(requestId: string, action: 'approve' | 'reject') {
+    if (boostActionBusy || !selectedPartner || !currentUser.isOwner) return;
+    setBoostActionBusy(requestId);
+    setError('');
+    try {
+      const res = await fetch(`/api/owner/boost-requests/${encodeURIComponent(requestId)}/review`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(typeof data.error === 'string' ? data.error : 'Could not update boost request.');
+        return;
+      }
+      if (data.item) {
+        setPinnedMarketItem(data.item as MarketplaceItem);
+      }
+      setPendingBoosts((prev) => prev.filter((b) => b.id !== requestId));
+      await loadConversation(selectedPartner.id, true);
+    } catch {
+      setError('Network error. Please try again.');
+    } finally {
+      setBoostActionBusy(null);
+    }
+  }
+
   async function handleSendText(text: string) {
     if (!selectedPartner) return;
     const tempId = `temp-${Date.now()}-${Math.random()}`;
@@ -400,6 +515,7 @@ export function ChatPage({
       mediaUrl: null,
       mediaUrls: [],
       durationSeconds: null,
+      marketItemId: pinnedMarketItem?.id ?? null,
       isRead: false,
       deliveryStatus: 'sending',
       createdAt: Date.now(),
@@ -414,7 +530,11 @@ export function ChatPage({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ type: 'text', content: text }),
+        body: JSON.stringify({
+          type: 'text',
+          content: text,
+          marketItemId: pinnedMarketItem?.id ?? null,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.message) {
@@ -439,6 +559,7 @@ export function ChatPage({
     filenames: string[];
     caption?: string;
     durationSeconds?: number;
+    onProgress?: (percent: number) => void;
   }) {
     if (!selectedPartner) return;
     const tempId = `temp-${Date.now()}-${Math.random()}`;
@@ -452,6 +573,7 @@ export function ChatPage({
       mediaUrl: localPreviewUrls[0] ?? null,
       mediaUrls: localPreviewUrls,
       durationSeconds: params.durationSeconds ?? null,
+      marketItemId: pinnedMarketItem?.id ?? null,
       isRead: false,
       deliveryStatus: 'sending',
       createdAt: Date.now(),
@@ -463,27 +585,36 @@ export function ChatPage({
       const formData = new FormData();
       formData.append('type', params.type);
       if (params.caption) formData.append('content', params.caption);
+      if (pinnedMarketItem?.id) formData.append('marketItemId', pinnedMarketItem.id);
       if (typeof params.durationSeconds === 'number') {
-        formData.append('durationSeconds', String(params.durationSeconds));
+        if (params.type === 'video') {
+          formData.append('videoDurationSeconds', String(params.durationSeconds));
+        } else {
+          formData.append('durationSeconds', String(params.durationSeconds));
+        }
       }
       params.files.forEach((file, idx) => {
         formData.append('media', file, params.filenames[idx] || `media-${idx}`);
       });
 
-      const res = await fetch(`/api/messages/${encodeURIComponent(selectedPartner.id)}`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
+      const { ok, data } = await uploadFormDataWithProgress<{
+        message?: ChatMessage;
+        error?: string;
+      }>({
+        url: `/api/messages/${encodeURIComponent(selectedPartner.id)}`,
+        token,
+        formData,
+        onProgress: params.onProgress,
       });
-      const data = await res.json().catch(() => ({}));
+
       localPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
-      if (!res.ok || !data.message) {
+      if (!ok || !data.message) {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
         setError(typeof data.error === 'string' ? data.error : 'Could not send media.');
         return;
       }
       const saved: ChatMessage = {
-        ...(data.message as ChatMessage),
+        ...data.message,
         deliveryStatus: 'delivered',
       };
       setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
@@ -594,9 +725,16 @@ export function ChatPage({
               Loading messages...
             </p>
           ) : error ? (
-            <p role="alert" className="py-10 text-center text-sm font-semibold text-red-600">
-              {error}
-            </p>
+            <div role="alert" className="py-10 px-6 text-center space-y-3">
+              <p className="text-sm font-semibold text-red-600">{error}</p>
+              <button
+                type="button"
+                onClick={() => loadThreads()}
+                className="min-h-[40px] px-4 rounded-xl bg-[#5B21B6] hover:bg-[#4C1D95] text-white text-xs font-semibold cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
           ) : threads.length === 0 ? (
             <div className="py-12 px-6 text-center space-y-2">
               <MessageCircle size={32} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
@@ -681,6 +819,7 @@ export function ChatPage({
               onBack();
             } else {
               setSelectedPartner(null);
+              setPinnedMarketItem(null);
               loadThreads();
             }
           }}
@@ -714,6 +853,147 @@ export function ChatPage({
           </button>
         </div>
       </div>
+
+      {/* Pinned Marketplace Item Banner inside Chat */}
+      {pinnedMarketItem && (
+        <div className="px-3.5 py-2.5 border-b border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] space-y-2">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onOpenMarketItem?.(pinnedMarketItem.id)}
+              className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer"
+            >
+              {pinnedMarketItem.mediaType === 'photo' && pinnedMarketItem.mediaUrls[0] ? (
+                <img
+                  src={pinnedMarketItem.mediaUrls[0]}
+                  alt={pinnedMarketItem.title}
+                  className="w-12 h-12 rounded-xl object-cover border border-[#DDD6FE] dark:border-[#34294D] shrink-0"
+                />
+              ) : (
+                <div className="w-12 h-12 rounded-xl bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
+                  <ShoppingBag size={20} />
+                </div>
+              )}
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                    {pinnedMarketItem.title}
+                  </p>
+                  {pinnedMarketItem.status === 'sold' ? (
+                    <span className="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold shrink-0">
+                      SOLD
+                    </span>
+                  ) : pinnedMarketItem.status === 'reserved' ? (
+                    <span className="px-1.5 py-0.5 rounded bg-[#6D28D9] text-white text-[10px] font-bold shrink-0">
+                      Reserved
+                    </span>
+                  ) : null}
+                </div>
+                <p className="text-xs font-extrabold text-[#6D28D9] dark:text-[#C4B5FD] tabular-nums">
+                  ₦{pinnedMarketItem.priceNgn.toLocaleString('en-NG')}
+                </p>
+                <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate flex items-center gap-1">
+                  <MapPin size={11} className="shrink-0" />
+                  <span className="truncate">{pinnedMarketItem.location}</span>
+                </p>
+              </div>
+            </button>
+
+            {onOpenMarketItem && (
+              <button
+                type="button"
+                onClick={() => onOpenMarketItem(pinnedMarketItem.id)}
+                className="min-h-[34px] px-3 rounded-lg border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] shrink-0 cursor-pointer"
+              >
+                View Item
+              </button>
+            )}
+          </div>
+
+          {/* Pending Buyer Orders/Offers for Seller right inside Chat */}
+          {pinnedMarketItem.sellerId === currentUser.id &&
+            pinnedMarketItem.status !== 'sold' &&
+            pinnedMarketItem.orders &&
+            pinnedMarketItem.orders
+              .filter((o) => o.status === 'pending' && o.buyerId === selectedPartner.id)
+              .map((order) => (
+                <div
+                  key={order.id}
+                  className="flex items-center justify-between gap-2 pt-2 border-t border-[#EDE9FE] dark:border-[#2C2342]"
+                >
+                  <p className="text-xs font-medium text-[#111111] dark:text-white truncate">
+                    {order.orderType === 'offer'
+                      ? `Offer: ₦${order.offerPrice.toLocaleString('en-NG')}`
+                      : `Buy request: ₦${order.offerPrice.toLocaleString('en-NG')}`}
+                  </p>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={orderActionBusy === order.id}
+                      onClick={() => handleRespondToMarketOrder(order.id, 'accept')}
+                      className="min-h-[34px] px-3 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Check size={13} />
+                      <span>Accept</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={orderActionBusy === order.id}
+                      onClick={() => handleRespondToMarketOrder(order.id, 'reject')}
+                      className="min-h-[34px] px-3 rounded-lg border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] disabled:opacity-50 text-red-600 text-xs font-semibold cursor-pointer"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              ))}
+        </div>
+      )}
+
+      {/* Owner Boost Approval Controls inside Chat */}
+      {currentUser.isOwner && pendingBoosts.length > 0 && (
+        <div className="px-3.5 py-2.5 border-b border-zinc-200 dark:border-[#2C2342] bg-[#F5F2FB] dark:bg-[#1E1730] space-y-2">
+          {pendingBoosts.map((req) => (
+            <div key={req.id} className="space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#4C1D95] dark:text-[#C4B5FD] inline-flex items-center gap-1.5">
+                    <Flame size={14} className="shrink-0" />
+                    <span className="truncate">
+                      Boost Request: {req.itemTitle} (
+                      {req.plan === '3_days' ? '3 Days - N1,000' : '7 Days - N2,000'})
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-zinc-600 dark:text-zinc-300">
+                    Confirm payment & receipt photo in chat before clicking Approve Boost.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={boostActionBusy === req.id}
+                  onClick={() => handleReviewBoostInChat(req.id, 'approve')}
+                  className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Check size={14} />
+                  <span>{boostActionBusy === req.id ? 'Updating...' : 'Approve Boost'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={boostActionBusy === req.id}
+                  onClick={() => handleReviewBoostInChat(req.id, 'reject')}
+                  className="flex-1 min-h-[38px] px-3 rounded-xl border border-red-200 dark:border-red-900 bg-white dark:bg-[#161221] hover:bg-red-50 disabled:opacity-50 text-red-600 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <X size={14} />
+                  <span>Reject Boost</span>
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Messages Area */}
       <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#FAF8FF] dark:bg-[#0D0B14]">
@@ -767,7 +1047,12 @@ export function ChatPage({
 
                   {m.type === 'video' && m.mediaUrl && (
                     <div className="mb-1.5">
-                      <PostVideoPlayer src={m.mediaUrl} compact roundedClass="rounded-xl" />
+                      <PostVideoPlayer
+                        src={m.mediaUrl}
+                        compact
+                        roundedClass="rounded-xl"
+                        isUploading={m.deliveryStatus === 'sending'}
+                      />
                     </div>
                   )}
 

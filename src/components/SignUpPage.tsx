@@ -1,5 +1,5 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { Camera, Eye, EyeOff, X } from 'lucide-react';
+import { Camera, Check, Copy, Eye, EyeOff, X } from 'lucide-react';
 import {
   KENPOLY_DEPARTMENTS,
   KENPOLY_LEVELS,
@@ -8,10 +8,17 @@ import {
   isValidNickname,
   isValidPin,
 } from '../constants/kenpoly';
+import {
+  SUPABASE_PROFILES_SETUP_SQL,
+  findProfileByNickname,
+} from '../lib/supabase';
+import type { User } from '../types';
+import { compressImageFile } from '../utils/imageCompress';
+import { fetchWithTimeout } from '../utils/network';
 import { BrandMark } from './BrandMark';
 
 interface SignUpPageProps {
-  onSuccess: (message: string) => void;
+  onSuccess: (token: string, user: User) => void;
   onGoToSignIn: () => void;
 }
 
@@ -33,6 +40,9 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
   const [nicknameError, setNicknameError] = useState('');
   const [pinMatchError, setPinMatchError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const [showSqlSetup, setShowSqlSetup] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
 
   function handleNicknameChange(val: string) {
     setNickname(val);
@@ -96,11 +106,23 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
     }
   }
 
+  async function handleCopySql() {
+    try {
+      await navigator.clipboard.writeText(SUPABASE_PROFILES_SETUP_SQL);
+      setCopiedSql(true);
+      window.setTimeout(() => setCopiedSql(false), 2000);
+    } catch {
+      // Clipboard blocked
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (submittingRef.current) return;
     setError('');
     setNicknameError('');
     setPinMatchError('');
+    setShowSqlSetup(false);
 
     const trimmedName = fullName.trim();
     const trimmedNick = nickname.trim();
@@ -115,7 +137,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
       return;
     }
 
-    if (/\s/.test(nickname)) {
+    if (/\s/.test(trimmedNick)) {
       setNicknameError('Nickname cannot contain spaces.');
       return;
     }
@@ -145,9 +167,29 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
+      // 1. Check Supabase profiles table case-insensitively (5s timeout, non-blocking fallback if table exists)
+      const lookup = await findProfileByNickname(trimmedNick);
+      if (lookup.tableMissing) {
+        setShowSqlSetup(true);
+        setError('Please create the "profiles" table in Supabase SQL Editor first.');
+        return;
+      }
+      if (lookup.profile) {
+        setNicknameError('Nickname already taken');
+        return;
+      }
+
+      // 2. Create account atomically on backend + upload avatar to Supabase 'avatars' bucket + upsert Supabase profiles + issue persistent session
+      const profileId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2, 14)}`;
+
       const formData = new FormData();
+      formData.append('id', profileId);
       formData.append('fullName', trimmedName);
       formData.append('nickname', trimmedNick);
       formData.append('department', department);
@@ -155,19 +197,25 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
       formData.append('pin', pin);
       formData.append('confirmPin', confirmPin);
       if (photoFile) {
-        formData.append('profilePhoto', photoFile);
+        const compressedAvatar = await compressImageFile(photoFile, { maxDimension: 640 });
+        formData.append('profilePhoto', compressedAvatar);
       }
 
-      const res = await fetch('/api/auth/signup', {
-        method: 'POST',
-        body: formData,
-      });
+      const res = await fetchWithTimeout(
+        '/api/auth/signup',
+        {
+          method: 'POST',
+          credentials: 'include',
+          body: formData,
+        },
+        12000,
+      );
 
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!res.ok || !data.token || !data.user) {
         const msg = typeof data.error === 'string' ? data.error : 'Could not complete sign up.';
         if (res.status === 409 || msg.toLowerCase().includes('nickname')) {
-          setNicknameError(msg);
+          setNicknameError('Nickname already taken');
         } else if (msg.toLowerCase().includes('match')) {
           setPinMatchError(msg);
         } else {
@@ -176,10 +224,11 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
         return;
       }
 
-      onSuccess('Account created successfully. Sign in with your nickname and PIN.');
-    } catch {
-      setError('Network error. Please try again.');
+      onSuccess(data.token as string, data.user as User);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -203,6 +252,27 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
             className="mb-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#F5F3FF] dark:bg-[#231B36] px-4 py-3 text-sm font-medium text-[#5B21B6] dark:text-[#C4B5FD]"
           >
             {error}
+          </div>
+        )}
+
+        {showSqlSetup && (
+          <div className="mb-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-bold text-[#2E1065] dark:text-white">
+                Run in Supabase SQL Editor:
+              </p>
+              <button
+                type="button"
+                onClick={handleCopySql}
+                className="min-h-[32px] px-2.5 rounded-lg bg-[#6D28D9] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                {copiedSql ? <Check size={13} /> : <Copy size={13} />}
+                <span>{copiedSql ? 'Copied' : 'Copy SQL'}</span>
+              </button>
+            </div>
+            <pre className="text-[10px] leading-snug text-[#4B4458] dark:text-[#D0C7E2] overflow-x-auto whitespace-pre-wrap">
+              {SUPABASE_PROFILES_SETUP_SQL}
+            </pre>
           </div>
         )}
 

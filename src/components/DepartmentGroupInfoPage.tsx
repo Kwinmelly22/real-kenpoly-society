@@ -21,6 +21,8 @@ import type {
   UserSummary,
 } from '../types';
 import { formatRelativeTime } from '../utils/time';
+import { compressImageFile } from '../utils/imageCompress';
+import { fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 import { FullscreenMediaModal, PostVideoPlayer } from './MediaViewer';
 
@@ -89,9 +91,13 @@ export function DepartmentGroupInfoPage({
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const res = await fetch('/api/department-group/info', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const res = await fetchWithTimeout(
+          '/api/department-group/info',
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          5000,
+        );
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.group) {
           if (!silent) {
@@ -238,13 +244,18 @@ export function DepartmentGroupInfoPage({
 
     setSavingInfo(true);
     try {
+      const compressedIcon = await compressImageFile(file, { maxDimension: 640 });
       const formData = new FormData();
-      formData.append('groupPhoto', file);
-      const res = await fetch('/api/department-group/info', {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
-      });
+      formData.append('groupPhoto', compressedIcon);
+      const res = await fetchWithTimeout(
+        '/api/department-group/info',
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        },
+        10000,
+      );
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setGroup((prev) =>

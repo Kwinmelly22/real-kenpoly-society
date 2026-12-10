@@ -37,14 +37,14 @@ export function Avatar({ src, alt, size = 'md', onClick, className = '' }: Avata
         alt={alt}
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className={`${SIZE_CLASSES[size]} rounded-full object-cover border-2 border-[#DDD6FE] dark:border-[#3B2A66] bg-[#F5F3FF] dark:bg-[#1E1633] shrink-0 ${className}`}
+        className={`${SIZE_CLASSES[size]} rounded-full object-cover ring-1 ring-black/10 dark:ring-white/15 bg-zinc-100 dark:bg-[#1C1926] shrink-0 ${className}`}
       />
     ) : (
       <div
         aria-label={alt}
-        className={`${SIZE_CLASSES[size]} rounded-full bg-[#EDE9FE] dark:bg-[#2A1D47] border-2 border-[#DDD6FE] dark:border-[#3B2A66] text-[#5B21B6] dark:text-[#C4B5FD] flex items-center justify-center shrink-0 ${className}`}
+        className={`${SIZE_CLASSES[size]} rounded-full bg-[#F2EEF9] dark:bg-[#231B36] ring-1 ring-[#DDD6FE] dark:ring-[#3A2E58] text-[#5B21B6] dark:text-[#C4B5FD] flex items-center justify-center shrink-0 ${className}`}
       >
-        <UserIcon size={ICON_SIZES[size]} strokeWidth={2} />
+        <UserIcon size={ICON_SIZES[size]} strokeWidth={1.9} />
       </div>
     );
 

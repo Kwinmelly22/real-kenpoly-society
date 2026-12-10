@@ -138,6 +138,8 @@ export function SwipeablePhotoGallery({
                   <img
                     src={src}
                     alt={`${altPrefix}${count > 1 ? ` (${idx + 1} of ${count})` : ''}`}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     draggable={false}
                     onError={() => setFailedIndices((prev) => ({ ...prev, [idx]: true }))}
@@ -552,33 +554,336 @@ interface PostVideoPlayerProps {
   src: string;
   compact?: boolean;
   roundedClass?: string;
+  isUploading?: boolean;
+  autoPlayOnView?: boolean;
+}
+
+interface FeedVideoEntry {
+  id: symbol;
+  container: HTMLDivElement;
+  video: HTMLVideoElement;
+  ratio: number;
+  userPaused: boolean;
+  isUploading: boolean;
+  onSyncMuted: (muted: boolean) => void;
+}
+
+const feedVideoRegistry = new Map<symbol, FeedVideoEntry>();
+let feedVideosSuspended = false;
+
+export function pauseAllFeedVideos() {
+  for (const entry of feedVideoRegistry.values()) {
+    if (!entry.video.paused) {
+      entry.video.pause();
+    }
+  }
+}
+
+export function setFeedVideosSuspended(suspended: boolean) {
+  feedVideosSuspended = suspended;
+  if (suspended) {
+    pauseAllFeedVideos();
+  } else {
+    reconcileActiveFeedVideo();
+  }
+}
+
+function getDistanceFromViewportCenter(el: HTMLElement): number {
+  const rect = el.getBoundingClientRect();
+  const centerY = rect.top + rect.height / 2;
+  return Math.abs(centerY - window.innerHeight / 2);
+}
+
+function reconcileActiveFeedVideo(preferredId?: symbol) {
+  if (feedVideosSuspended || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+    pauseAllFeedVideos();
+    return;
+  }
+
+  let winner: FeedVideoEntry | null = null;
+  let bestScore = -1;
+
+  for (const entry of feedVideoRegistry.values()) {
+    // Immediately pause any video that scrolled away or isn't visible enough
+    if (entry.ratio < 0.45 || entry.isUploading) {
+      if (!entry.video.paused) {
+        entry.video.pause();
+      }
+      if (entry.ratio < 0.1) {
+        entry.userPaused = false;
+      }
+      continue;
+    }
+
+    if (entry.userPaused) {
+      continue;
+    }
+
+    if (entry.ratio >= 0.55) {
+      const centerBonus = Math.max(0, 1 - getDistanceFromViewportCenter(entry.container) / 1000) * 0.15;
+      const prefBonus = preferredId === entry.id ? 0.25 : 0;
+      const score = entry.ratio + centerBonus + prefBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        winner = entry;
+      }
+    }
+  }
+
+  for (const entry of feedVideoRegistry.values()) {
+    if (!winner || entry.id !== winner.id) {
+      if (!entry.video.paused) {
+        entry.video.pause();
+      }
+    }
+  }
+
+  if (winner && winner.video.paused) {
+    // Always start muted on autoplay per TikTok-style feed rules
+    if (winner.video.currentTime < 0.05 && !winner.video.muted) {
+      winner.video.muted = true;
+      winner.onSyncMuted(true);
+    }
+    winner.video.play().catch(() => {
+      // Browser autoplay policy blocked; Play button remains visible for tap
+    });
+  }
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      pauseAllFeedVideos();
+    } else {
+      reconcileActiveFeedVideo();
+    }
+  });
+}
+
+function isCanvasMostlyBlack(ctx: CanvasRenderingContext2D, width: number, height: number): boolean {
+  try {
+    const sampleW = Math.min(width, 48);
+    const sampleH = Math.min(height, 48);
+    const data = ctx.getImageData(0, 0, sampleW, sampleH).data;
+    let totalLum = 0;
+    let count = 0;
+    for (let i = 0; i < data.length; i += 16) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      totalLum += 0.299 * r + 0.587 * g + 0.114 * b;
+      count++;
+    }
+    return count > 0 ? totalLum / count < 6 : false;
+  } catch {
+    return false;
+  }
 }
 
 export function PostVideoPlayer({
   src,
   compact = false,
   roundedClass = '',
+  isUploading = false,
+  autoPlayOnView = false,
 }: PostVideoPlayerProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const playerIdRef = useRef<symbol>(Symbol('feed-video'));
   const [playing, setPlaying] = useState(false);
-  const [muted, setMuted] = useState(false);
+  const [hasStarted, setHasStarted] = useState(false);
+  const [muted, setMuted] = useState(autoPlayOnView ? true : false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [thumbnailUrl, setThumbnailUrl] = useState<string | null>(null);
+  const [extractingThumb, setExtractingThumb] = useState(true);
+
+  // Extract a non-black cover thumbnail automatically around 0:01s
+  useEffect(() => {
+    let cancelled = false;
+    setThumbnailUrl(null);
+    setExtractingThumb(true);
+    setHasStarted(false);
+    setPlaying(false);
+    setMuted(autoPlayOnView ? true : false);
+    setCurrentTime(0);
+
+    if (!src || isUploading) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const probe = document.createElement('video');
+    probe.muted = true;
+    probe.playsInline = true;
+    probe.preload = 'auto';
+    if (!src.startsWith('blob:') && !src.startsWith('data:')) {
+      probe.crossOrigin = 'anonymous';
+    }
+
+    let triedFallbackSeek = false;
+    let done = false;
+
+    const cleanup = () => {
+      probe.removeEventListener('loadedmetadata', handleMeta);
+      probe.removeEventListener('seeked', handleSeeked);
+      probe.removeEventListener('loadeddata', handleLoadedData);
+      probe.removeEventListener('error', handleError);
+      probe.pause();
+      probe.removeAttribute('src');
+      probe.load();
+    };
+
+    const captureFrame = (): string | null => {
+      try {
+        const vw = probe.videoWidth;
+        const vh = probe.videoHeight;
+        if (!vw || !vh) return null;
+        const maxDim = 640;
+        const scale = Math.min(1, maxDim / Math.max(vw, vh));
+        const cw = Math.max(1, Math.round(vw * scale));
+        const ch = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(probe, 0, 0, cw, ch);
+
+        if (isCanvasMostlyBlack(ctx, cw, ch) && !triedFallbackSeek) {
+          return null;
+        }
+        return canvas.toDataURL('image/jpeg', 0.82);
+      } catch {
+        return null;
+      }
+    };
+
+    const handleMeta = () => {
+      if (cancelled || done) return;
+      const dur = Number.isFinite(probe.duration) ? probe.duration : 0;
+      if (dur > 0) {
+        setDuration((prev) => (prev > 0 ? prev : dur));
+      }
+      const targetTime = dur > 0 ? Math.min(1, Math.max(0.12, dur * 0.25)) : 0.25;
+      try {
+        probe.currentTime = Math.min(targetTime, dur > 0.1 ? dur - 0.05 : targetTime);
+      } catch {
+        // Seek not ready yet, wait for loadeddata
+      }
+    };
+
+    const handleLoadedData = () => {
+      if (cancelled || done) return;
+      const dur = Number.isFinite(probe.duration) ? probe.duration : 0;
+      if (dur > 0) {
+        setDuration((prev) => (prev > 0 ? prev : dur));
+      }
+      if (probe.currentTime < 0.05 && dur > 0.2) {
+        try {
+          probe.currentTime = Math.min(1, Math.max(0.12, dur * 0.25));
+          return;
+        } catch {
+          // Fall through and capture
+        }
+      }
+      const img = captureFrame();
+      if (img) {
+        done = true;
+        setThumbnailUrl(img);
+        setExtractingThumb(false);
+        cleanup();
+      }
+    };
+
+    const handleSeeked = () => {
+      if (cancelled || done) return;
+      const img = captureFrame();
+      if (img) {
+        done = true;
+        setThumbnailUrl(img);
+        setExtractingThumb(false);
+        cleanup();
+        return;
+      }
+      if (!triedFallbackSeek) {
+        triedFallbackSeek = true;
+        const dur = Number.isFinite(probe.duration) ? probe.duration : 0;
+        const alt = dur > 1.5 ? dur * 0.5 : 0.15;
+        try {
+          probe.currentTime = alt;
+          return;
+        } catch {
+          // Finish without thumbnail if canvas blocked
+        }
+      }
+      done = true;
+      setExtractingThumb(false);
+      cleanup();
+    };
+
+    const handleError = () => {
+      if (cancelled || done) return;
+      done = true;
+      setExtractingThumb(false);
+      cleanup();
+    };
+
+    const fallbackTimer = window.setTimeout(() => {
+      if (!cancelled && !done) {
+        done = true;
+        setExtractingThumb(false);
+        cleanup();
+      }
+    }, 4500);
+
+    probe.addEventListener('loadedmetadata', handleMeta);
+    probe.addEventListener('loadeddata', handleLoadedData);
+    probe.addEventListener('seeked', handleSeeked);
+    probe.addEventListener('error', handleError);
+    probe.src = src;
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(fallbackTimer);
+      if (!done) {
+        done = true;
+        cleanup();
+      }
+    };
+  }, [src, isUploading, autoPlayOnView]);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
 
+    if (autoPlayOnView) {
+      video.muted = true;
+    }
+
     const onLoaded = () => {
-      if (Number.isFinite(video.duration)) {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
         setDuration(video.duration);
       }
     };
     const onTimeUpdate = () => setCurrentTime(video.currentTime);
-    const onPlay = () => setPlaying(true);
+    const onPlay = () => {
+      setPlaying(true);
+      setHasStarted(true);
+      // Guarantee strictly ONE video plays at a time across the feed
+      const pid = playerIdRef.current;
+      for (const entry of feedVideoRegistry.values()) {
+        if (entry.id !== pid && !entry.video.paused) {
+          entry.video.pause();
+        }
+      }
+    };
     const onPause = () => setPlaying(false);
-    const onEnded = () => setPlaying(false);
+    const onEnded = () => {
+      setPlaying(false);
+    };
 
     video.addEventListener('loadedmetadata', onLoaded);
     video.addEventListener('durationchange', onLoaded);
@@ -594,15 +899,80 @@ export function PostVideoPlayer({
       video.removeEventListener('play', onPlay);
       video.removeEventListener('pause', onPause);
       video.removeEventListener('ended', onEnded);
+      if (!video.paused) {
+        video.pause();
+      }
     };
-  }, [src]);
+  }, [src, autoPlayOnView]);
 
-  function togglePlay() {
+  // TikTok-style IntersectionObserver autoplay & immediate pause when scrolled away
+  useEffect(() => {
+    if (!autoPlayOnView) return;
+    const container = containerRef.current;
+    const video = videoRef.current;
+    if (!container || !video) return;
+
+    const pid = playerIdRef.current;
+    const entry: FeedVideoEntry = {
+      id: pid,
+      container,
+      video,
+      ratio: 0,
+      userPaused: false,
+      isUploading,
+      onSyncMuted: (m) => setMuted(m),
+    };
+    feedVideoRegistry.set(pid, entry);
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const item of entries) {
+          entry.ratio = item.isIntersecting ? item.intersectionRatio : 0;
+        }
+        reconcileActiveFeedVideo();
+      },
+      { threshold: [0, 0.25, 0.45, 0.55, 0.75, 1.0] },
+    );
+
+    observer.observe(container);
+
+    return () => {
+      observer.disconnect();
+      if (!video.paused) {
+        video.pause();
+      }
+      feedVideoRegistry.delete(pid);
+      reconcileActiveFeedVideo();
+    };
+  }, [autoPlayOnView, isUploading, src]);
+
+  function startOrTogglePlay() {
+    if (isUploading) return;
     const video = videoRef.current;
     if (!video) return;
+    const entry = feedVideoRegistry.get(playerIdRef.current);
+
     if (video.paused || video.ended) {
+      if (video.ended) {
+        video.currentTime = 0;
+      }
+      if (entry) {
+        entry.userPaused = false;
+      }
+      if (!hasStarted && !autoPlayOnView) {
+        video.currentTime = 0;
+        video.muted = false;
+        setMuted(false);
+      } else {
+        video.muted = muted;
+      }
+      setHasStarted(true);
+      pauseAllFeedVideos();
       video.play().catch(() => setPlaying(false));
     } else {
+      if (entry) {
+        entry.userPaused = true;
+      }
       video.pause();
     }
   }
@@ -611,8 +981,9 @@ export function PostVideoPlayer({
     e.stopPropagation();
     const video = videoRef.current;
     if (!video) return;
-    video.muted = !video.muted;
-    setMuted(video.muted);
+    const nextMuted = !video.muted;
+    video.muted = nextMuted;
+    setMuted(nextMuted);
   }
 
   function handleSeek(e: ReactMouseEvent<HTMLDivElement>) {
@@ -624,87 +995,126 @@ export function PostVideoPlayer({
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     video.currentTime = ratio * duration;
     setCurrentTime(video.currentTime);
+    setHasStarted(true);
   }
 
   const progress = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const heightClass = compact ? 'h-48 sm:h-56' : 'h-72 sm:h-96';
+  const showControls = hasStarted || autoPlayOnView;
 
   return (
     <div
-      className={`relative bg-[#0D0B14] overflow-hidden select-none ${roundedClass}`}
-      onClick={togglePlay}
+      ref={containerRef}
+      className={`relative bg-black overflow-hidden select-none ${roundedClass}`}
+      onClick={startOrTogglePlay}
     >
+      {/* Real Video Element */}
       <video
         ref={videoRef}
         src={src}
         playsInline
-        preload="metadata"
-        className={`w-full block cursor-pointer ${compact ? 'max-h-60' : 'max-h-[520px]'}`}
+        loop={autoPlayOnView}
+        muted={muted}
+        preload={autoPlayOnView ? 'auto' : 'metadata'}
+        poster={thumbnailUrl ?? undefined}
+        className={`w-full block cursor-pointer object-cover ${
+          hasStarted ? (compact ? 'max-h-60' : 'max-h-[540px]') : heightClass
+        } ${!hasStarted && thumbnailUrl && !autoPlayOnView ? 'opacity-0 pointer-events-none' : ''}`}
       />
 
-      {/* Center Play Overlay Button when paused */}
-      {!playing && (
+      {/* Extracted Cover Thumbnail before playback */}
+      {!hasStarted && !playing && thumbnailUrl && !isUploading && (
+        <img
+          src={thumbnailUrl}
+          alt="Video cover preview"
+          className={`absolute inset-0 w-full ${heightClass} object-cover pointer-events-none`}
+        />
+      )}
+
+      {/* Subtle Dark Cover while extracting or uploading */}
+      {!hasStarted && !playing && (isUploading || (extractingThumb && !thumbnailUrl)) && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-[#14111D]/95 via-[#1F1830]/90 to-[#0B0A0F]/95 backdrop-blur-md">
+          <div className="mb-14 px-3 py-1 rounded-full bg-white/12 text-white text-[11px] font-semibold backdrop-blur-xs">
+            Loading...
+          </div>
+        </div>
+      )}
+
+      {/* Center Play Overlay Button ONLY when paused */}
+      {!playing && !isUploading && (
         <button
           type="button"
           onClick={(e) => {
             e.stopPropagation();
-            togglePlay();
+            startOrTogglePlay();
           }}
           aria-label="Play video"
-          className="absolute inset-0 flex items-center justify-center bg-black/25 cursor-pointer"
+          className="absolute inset-0 flex items-center justify-center bg-black/20 cursor-pointer z-10"
         >
-          <span className="w-14 h-14 rounded-full bg-[#6D28D9]/95 hover:bg-[#5B21B6] text-white flex items-center justify-center shadow-lg transition-transform active:scale-95">
+          <span className="w-14 h-14 rounded-full bg-black/60 hover:bg-[#4C1D95]/90 backdrop-blur-sm ring-1 ring-white/25 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95">
             <Play size={26} className="ml-0.5 fill-white" />
           </span>
         </button>
       )}
 
-      {/* Bottom Controls + Visible Progress Bar */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="px-3 py-2 bg-gradient-to-t from-black/85 via-black/60 to-transparent flex items-center gap-2.5"
-      >
-        <button
-          type="button"
-          onClick={togglePlay}
-          aria-label={playing ? 'Pause video' : 'Play video'}
-          className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 cursor-pointer"
-        >
-          {playing ? <Pause size={15} /> : <Play size={15} className="ml-0.5" />}
-        </button>
-
-        {/* Interactive Progress Bar */}
-        <div
-          ref={progressBarRef}
-          onClick={handleSeek}
-          role="slider"
-          aria-label="Video progress"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(duration)}
-          aria-valuenow={Math.round(currentTime)}
-          tabIndex={0}
-          className="flex-1 py-2 cursor-pointer"
-        >
-          <div className="h-1.5 w-full rounded-full bg-white/30 overflow-hidden">
-            <div
-              className="h-full rounded-full bg-[#A78BFA] transition-all duration-100"
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-        </div>
-
-        <span className="text-[11px] font-semibold text-white/90 tabular-nums shrink-0">
-          {formatDuration(currentTime)} / {formatDuration(duration)}
+      {/* Duration badge on bottom-right before play starts (non-autoplay only) */}
+      {!hasStarted && !autoPlayOnView && !isUploading && (
+        <span className="absolute bottom-2.5 right-2.5 z-10 px-2 py-0.5 rounded-md bg-black/75 text-white text-[11px] font-bold tabular-nums pointer-events-none">
+          {formatDuration(duration)}
         </span>
+      )}
 
-        <button
-          type="button"
-          onClick={toggleMute}
-          aria-label={muted ? 'Unmute video' : 'Mute video'}
-          className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 cursor-pointer"
+      {/* Bottom Controls + Sound Button */}
+      {showControls && !isUploading && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute inset-x-0 bottom-0 px-3 py-2 bg-gradient-to-t from-black/80 via-black/45 to-transparent flex items-center gap-2.5 z-20"
         >
-          {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-        </button>
-      </div>
+          <button
+            type="button"
+            onClick={startOrTogglePlay}
+            aria-label={playing ? 'Pause video' : 'Play video'}
+            className="w-8 h-8 rounded-full bg-black/45 hover:bg-black/70 text-white ring-1 ring-white/15 flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            {playing ? <Pause size={14} /> : <Play size={14} className="ml-0.5" />}
+          </button>
+
+          {/* Interactive Progress Bar */}
+          <div
+            ref={progressBarRef}
+            onClick={handleSeek}
+            role="slider"
+            aria-label="Video progress"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(duration)}
+            aria-valuenow={Math.round(currentTime)}
+            tabIndex={0}
+            className="flex-1 py-2 cursor-pointer"
+          >
+            <div className="h-1 w-full rounded-full bg-white/30 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-white transition-all duration-100"
+                style={{ width: `${progress}%` }}
+              />
+            </div>
+          </div>
+
+          {duration > 0 && (
+            <span className="text-[11px] font-medium text-white/90 tabular-nums shrink-0">
+              {formatDuration(currentTime)} / {formatDuration(duration)}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={toggleMute}
+            aria-label={muted ? 'Unmute video' : 'Mute video'}
+            className="w-8 h-8 rounded-full bg-black/55 hover:bg-black/80 text-white ring-1 ring-white/20 flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,0 +1,141 @@
+import { Plus } from 'lucide-react';
+import type { User, UserStatusGroup } from '../types';
+import { Avatar } from './Avatar';
+
+interface StatusBarProps {
+  currentUser: User;
+  myGroup: UserStatusGroup | null;
+  groups: UserStatusGroup[];
+  loading?: boolean;
+  onAddStatus: () => void;
+  onOpenGroup: (userId: string) => void;
+}
+
+export function StatusBar({
+  currentUser,
+  myGroup,
+  groups,
+  loading = false,
+  onAddStatus,
+  onOpenGroup,
+}: StatusBarProps) {
+  const hasMyStatus = Boolean(myGroup && myGroup.items.length > 0);
+
+  return (
+    <section
+      aria-label="Campus Status"
+      className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-4 py-3 space-y-2.5"
+    >
+      {/* Compact Header Row with small Add Status button */}
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-display text-xs font-bold tracking-tight text-zinc-700 dark:text-zinc-300">
+          Status
+        </span>
+        <button
+          type="button"
+          onClick={onAddStatus}
+          className="min-h-[32px] px-2.5 rounded-lg bg-[#F3EFFA] hover:bg-[#E7DDF7] dark:bg-[#231B36] dark:hover:bg-[#2E2445] text-[#4C1D95] dark:text-[#C4B5FD] text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+        >
+          <Plus size={13} strokeWidth={2.5} />
+          <span>Add Status</span>
+        </button>
+      </div>
+
+      {/* Horizontal Status Circles */}
+      <div className="flex items-start gap-3.5 overflow-x-auto no-scrollbar py-0.5">
+        {/* First Circle: Your Status with + button */}
+        <div className="flex flex-col items-center gap-1.5 shrink-0 w-[68px]">
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                if (hasMyStatus) {
+                  onOpenGroup(currentUser.id);
+                } else {
+                  onAddStatus();
+                }
+              }}
+              aria-label={hasMyStatus ? 'View your status' : 'Add your status'}
+              className={`w-[62px] h-[62px] rounded-full p-[2.5px] flex items-center justify-center transition-transform active:scale-95 cursor-pointer ${
+                hasMyStatus
+                  ? 'bg-gradient-to-tr from-[#3B0764] via-[#6D28D9] to-[#A855F7]'
+                  : 'bg-zinc-200 dark:bg-zinc-700'
+              }`}
+            >
+              <div className="w-full h-full rounded-full bg-white dark:bg-[#14121B] p-[2px] flex items-center justify-center overflow-hidden">
+                <Avatar
+                  src={currentUser.profilePhoto}
+                  alt={currentUser.fullName}
+                  size="lg"
+                  className="!w-full !h-full !ring-0"
+                />
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAddStatus();
+              }}
+              aria-label="Add new status"
+              className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[#4C1D95] hover:bg-[#3B0764] text-white border-2 border-white dark:border-[#14121B] flex items-center justify-center shadow-sm transition-transform active:scale-95 cursor-pointer"
+            >
+              <Plus size={13} strokeWidth={2.8} />
+            </button>
+          </div>
+
+          <span className="w-full text-center text-[11px] font-medium text-zinc-700 dark:text-zinc-300 truncate leading-tight">
+            Your Status
+          </span>
+        </div>
+
+        {/* Next Circles: Other Users' Statuses (Purple ring if unviewed, Grey if viewed) */}
+        {groups.map((group) => {
+          const isUnviewed = group.hasUnviewed;
+          return (
+            <button
+              key={group.user.id}
+              type="button"
+              onClick={() => onOpenGroup(group.user.id)}
+              aria-label={`View ${group.user.fullName}'s status${isUnviewed ? ' (unviewed)' : ''}`}
+              className="flex flex-col items-center gap-1.5 shrink-0 w-[68px] cursor-pointer group focus:outline-none"
+            >
+              <div
+                className={`w-[62px] h-[62px] rounded-full p-[2.5px] flex items-center justify-center transition-transform group-active:scale-95 ${
+                  isUnviewed
+                    ? 'bg-gradient-to-tr from-[#3B0764] via-[#6D28D9] to-[#A855F7]'
+                    : 'bg-zinc-300 dark:bg-zinc-700'
+                }`}
+              >
+                <div className="w-full h-full rounded-full bg-white dark:bg-[#14121B] p-[2px] flex items-center justify-center overflow-hidden">
+                  <Avatar
+                    src={group.user.profilePhoto}
+                    alt={group.user.fullName}
+                    size="lg"
+                    className="!w-full !h-full !ring-0"
+                  />
+                </div>
+              </div>
+              <span
+                className={`w-full text-center text-[11px] truncate leading-tight ${
+                  isUnviewed
+                    ? 'font-semibold text-zinc-900 dark:text-white'
+                    : 'font-normal text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                {group.user.nickname}
+              </span>
+            </button>
+          );
+        })}
+
+        {loading && groups.length === 0 && (
+          <div className="flex items-center h-[62px] px-2 text-xs text-zinc-400 dark:text-zinc-500 whitespace-nowrap">
+            Loading statuses...
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

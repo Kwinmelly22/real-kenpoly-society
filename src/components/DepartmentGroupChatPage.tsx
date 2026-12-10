@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, CheckCheck, Clock, Users } from 'lucide-react';
+import { ArrowLeft, CheckCheck, Clock, RefreshCw, Users } from 'lucide-react';
 import type {
   DepartmentGroupMessage,
   DepartmentGroupSummary,
   User,
 } from '../types';
+import { fetchWithTimeout, loadCachedGroup, saveCachedGroup } from '../utils/network';
 import { formatClockTime } from '../utils/time';
+import { uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
 import { ChatComposer, VoiceNotePlayer } from './ChatMedia';
 import { FullscreenMediaModal, PostVideoPlayer, SwipeablePhotoGallery } from './MediaViewer';
@@ -35,27 +37,39 @@ export function DepartmentGroupChatPage({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const prevCountRef = useRef<number>(0);
 
+  useEffect(() => {
+    void loadCachedGroup(currentUser.id).then((cached) => {
+      if (cached) setGroup(cached);
+    });
+  }, [currentUser.id]);
+
   const loadMessages = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const res = await fetch('/api/department-group/messages', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const res = await fetchWithTimeout(
+          '/api/department-group/messages',
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          5000,
+        );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           if (!silent) {
             setError(
               typeof data.error === 'string'
                 ? data.error
-                : 'Could not open departmental group chat.',
+                : 'No group yet',
             );
           }
           return;
         }
         setError('');
         if (data.group) {
-          setGroup(data.group as DepartmentGroupSummary);
+          const nextGroup = data.group as DepartmentGroupSummary;
+          setGroup(nextGroup);
+          void saveCachedGroup(currentUser.id, nextGroup);
         }
         const serverMessages = Array.isArray(data.messages)
           ? (data.messages as DepartmentGroupMessage[])
@@ -64,19 +78,22 @@ export function DepartmentGroupChatPage({
           const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
           return [...serverMessages, ...pendingLocal];
         });
-      } catch {
-        if (!silent) setError('Network error. Could not load group chat.');
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Network error. Could not load group chat.');
+        }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [token],
+    [token, currentUser.id],
   );
 
   useEffect(() => {
-    loadMessages(false);
+    void loadMessages(false);
     const interval = window.setInterval(() => {
-      loadMessages(true);
+      if (document.visibilityState === 'hidden') return;
+      void loadMessages(true);
     }, 3500);
     return () => window.clearInterval(interval);
   }, [loadMessages]);
@@ -115,14 +132,18 @@ export function DepartmentGroupChatPage({
     setError('');
 
     try {
-      const res = await fetch('/api/department-group/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+      const res = await fetchWithTimeout(
+        '/api/department-group/messages',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ type: 'text', content: text }),
         },
-        body: JSON.stringify({ type: 'text', content: text }),
-      });
+        5000,
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.message) {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
@@ -146,6 +167,7 @@ export function DepartmentGroupChatPage({
     filenames: string[];
     caption?: string;
     durationSeconds?: number;
+    onProgress?: (percent: number) => void;
   }) {
     const tempId = `temp-${Date.now()}-${Math.random()}`;
     const localPreviewUrls = params.files.map((f) => URL.createObjectURL(f));
@@ -178,26 +200,34 @@ export function DepartmentGroupChatPage({
       formData.append('type', params.type);
       if (params.caption) formData.append('content', params.caption);
       if (typeof params.durationSeconds === 'number') {
-        formData.append('durationSeconds', String(params.durationSeconds));
+        if (params.type === 'video') {
+          formData.append('videoDurationSeconds', String(params.durationSeconds));
+        } else {
+          formData.append('durationSeconds', String(params.durationSeconds));
+        }
       }
       params.files.forEach((file, idx) => {
         formData.append('media', file, params.filenames[idx] || `media-${idx}`);
       });
 
-      const res = await fetch('/api/department-group/messages', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
+      const { ok, data } = await uploadFormDataWithProgress<{
+        message?: DepartmentGroupMessage;
+        error?: string;
+      }>({
+        url: '/api/department-group/messages',
+        token,
+        formData,
+        onProgress: params.onProgress,
       });
-      const data = await res.json().catch(() => ({}));
+
       localPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
-      if (!res.ok || !data.message) {
+      if (!ok || !data.message) {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
         setError(typeof data.error === 'string' ? data.error : 'Could not send media.');
         return;
       }
       const saved: DepartmentGroupMessage = {
-        ...(data.message as DepartmentGroupMessage),
+        ...data.message,
         deliveryStatus: 'delivered',
       };
       setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
@@ -263,9 +293,17 @@ export function DepartmentGroupChatPage({
           </p>
         ) : error && messages.length === 0 ? (
           <div className="py-10 px-4 text-center space-y-3">
-            <p role="alert" className="text-sm font-semibold text-red-600 dark:text-red-400">
+            <p role="alert" className="text-sm font-semibold text-zinc-700 dark:text-zinc-200">
               {error}
             </p>
+            <button
+              type="button"
+              onClick={() => loadMessages(false)}
+              className="min-h-[44px] px-5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw size={14} />
+              <span>Retry</span>
+            </button>
           </div>
         ) : messages.length === 0 ? (
           <div className="py-12 px-4 text-center space-y-2">
@@ -341,7 +379,12 @@ export function DepartmentGroupChatPage({
 
                   {m.type === 'video' && m.mediaUrl && (
                     <div className="mb-1.5">
-                      <PostVideoPlayer src={m.mediaUrl} compact roundedClass="rounded-xl" />
+                      <PostVideoPlayer
+                        src={m.mediaUrl}
+                        compact
+                        roundedClass="rounded-xl"
+                        isUploading={m.deliveryStatus === 'sending'}
+                      />
                     </div>
                   )}
 

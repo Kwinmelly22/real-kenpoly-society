@@ -3,13 +3,20 @@ import {
   ArrowLeft,
   AtSign,
   Bell,
+  Calendar,
+  Flame,
   Heart,
+  HeartHandshake,
   Megaphone,
   MessageCircle,
+  Music,
+  ShoppingBag,
+  Tag,
   UserPlus,
   Users,
 } from 'lucide-react';
 import type { NotificationItem, NotificationType, UserSummary } from '../types';
+import { fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
 
@@ -22,6 +29,11 @@ interface NotificationsPageProps {
   onOpenChat: (partner: UserSummary) => void;
   onOpenGroupChat: () => void;
   onOpenSchoolUpdates?: () => void;
+  onOpenEvent?: (eventId: string) => void;
+  onOpenMarketplaceItem?: (itemId: string) => void;
+  onOpenRealGist?: () => void;
+  onOpenCrushAnonymous?: () => void;
+  onOpenArtistMeet?: (artistId?: string | null) => void;
 }
 
 function getNotificationIcon(type: NotificationType) {
@@ -41,6 +53,25 @@ function getNotificationIcon(type: NotificationType) {
       return <Users size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
     case 'admin_announcement':
       return <Megaphone size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'event_reminder':
+    case 'event_comment':
+      return <Calendar size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'gist_like':
+    case 'gist_comment':
+      return <Flame size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'crush_like':
+    case 'crush_comment':
+      return <HeartHandshake size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'market_order':
+      return <ShoppingBag size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'market_offer':
+      return <Tag size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'boost_update':
+      return <Flame size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'artist_follow':
+      return <Music size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'artist_booking':
+      return <Calendar size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
   }
 }
 
@@ -53,6 +84,11 @@ export function NotificationsPage({
   onOpenChat,
   onOpenGroupChat,
   onOpenSchoolUpdates,
+  onOpenEvent,
+  onOpenMarketplaceItem,
+  onOpenRealGist,
+  onOpenCrushAnonymous,
+  onOpenArtistMeet,
 }: NotificationsPageProps) {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -60,14 +96,18 @@ export function NotificationsPage({
   const loadNotifications = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/notifications', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        '/api/notifications',
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
       const data = await res.json().catch(() => ({ notifications: [] }));
       setNotifications(
         Array.isArray(data.notifications) ? (data.notifications as NotificationItem[]) : [],
       );
       onNotificationsCleared();
+    } catch {
+      // Stop loading cleanly after 5s timeout
     } finally {
       setLoading(false);
     }
@@ -98,6 +138,49 @@ export function NotificationsPage({
 
     if (item.type === 'admin_announcement' && item.messageText.startsWith('School Updates:') && onOpenSchoolUpdates) {
       onOpenSchoolUpdates();
+      return;
+    }
+
+    if ((item.type === 'event_reminder' || item.type === 'event_comment') && item.entityId && onOpenEvent) {
+      onOpenEvent(item.entityId);
+      return;
+    }
+
+    if ((item.type === 'gist_like' || item.type === 'gist_comment') && onOpenRealGist) {
+      onOpenRealGist();
+      return;
+    }
+
+    if ((item.type === 'crush_like' || item.type === 'crush_comment') && onOpenCrushAnonymous) {
+      onOpenCrushAnonymous();
+      return;
+    }
+
+    if (
+      item.type === 'boost_update' &&
+      item.messageText.startsWith('New Boost Request') &&
+      item.actor
+    ) {
+      onOpenChat(item.actor);
+      return;
+    }
+
+    if (
+      (item.type === 'market_order' ||
+        item.type === 'market_offer' ||
+        item.type === 'boost_update') &&
+      item.entityId &&
+      onOpenMarketplaceItem
+    ) {
+      onOpenMarketplaceItem(item.entityId);
+      return;
+    }
+
+    if (
+      (item.type === 'artist_follow' || item.type === 'artist_booking') &&
+      onOpenArtistMeet
+    ) {
+      onOpenArtistMeet(item.entityId ?? null);
       return;
     }
 

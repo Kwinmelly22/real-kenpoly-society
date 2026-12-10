@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Camera, Check, User as UserIcon, X } from 'lucide-react';
 import type { User } from '../types';
+import { compressImageFile } from '../utils/imageCompress';
+import { fetchWithTimeout } from '../utils/network';
 
 export interface PhotoTarget {
   id: string;
@@ -76,16 +78,21 @@ export function PhotoViewerModal({
     setError('');
 
     try {
+      const compressedAvatar = await compressImageFile(selectedFile, { maxDimension: 640 });
       const formData = new FormData();
-      formData.append('profilePhoto', selectedFile);
+      formData.append('profilePhoto', compressedAvatar);
 
-      const res = await fetch('/api/profile/photo', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
+      const res = await fetchWithTimeout(
+        '/api/profile/photo',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+          body: formData,
         },
-        body: formData,
-      });
+        10000,
+      );
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.user) {
@@ -95,8 +102,8 @@ export function PhotoViewerModal({
 
       onPhotoUpdated(data.user as User);
       onClose();
-    } catch {
-      setError('Network error. Please try again.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
       setSaving(false);
     }
