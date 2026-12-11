@@ -11,7 +11,12 @@ import {
   UserPlus,
 } from 'lucide-react';
 import type { Post, PostComment, User, UserProfile } from '../types';
-import { fetchWithTimeout, loadCachedProfile, saveCachedProfile } from '../utils/network';
+import {
+  fetchWithTimeout,
+  isJsonResponse,
+  loadCachedProfile,
+  saveCachedProfile,
+} from '../utils/network';
 import { Avatar } from './Avatar';
 import { FollowListModal } from './FollowListModal';
 import type { PhotoTarget } from './PhotoViewerModal';
@@ -106,6 +111,16 @@ export function ProfilePage({
         },
         5000,
       );
+      if (!isJsonResponse(res)) {
+        if (isOwnProfile) {
+          setError('');
+        } else if (!hasCachedOrFallback) {
+          setProfile(null);
+          setPosts([]);
+          setError('Profile unavailable.');
+        }
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.profile) {
         if (!hasCachedOrFallback) {

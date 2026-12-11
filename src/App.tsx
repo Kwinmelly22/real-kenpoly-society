@@ -14,15 +14,20 @@ import {
 import { WelcomeScreen } from './components/WelcomeScreen';
 import {
   deleteUserFromFirestore,
+  firestoreRecordToPublicUser,
+  getUserByNicknameFromFirestore,
   getUserFromFirestore,
   initFirebase,
   isInteractiveAuthInProgress,
+  testFirestoreConnection,
+  updateUserProfileInFirestore,
 } from './lib/firebase';
 import { verifyCrushAndAnonymousSupabase } from './lib/supabase';
 import type { ThemeMode, User } from './types';
 import {
   clearPersistedSession,
   fetchWithTimeout,
+  isJsonResponse,
   loadPersistedSession,
   savePersistedSession,
 } from './utils/network';
@@ -85,12 +90,13 @@ export default function App() {
     }
   }, [theme]);
 
-  // Verify Supabase crush_posts & anonymous_posts connectivity on app load (logs real SELECT errors)
+  // Verify Firestore & Supabase connectivity on app load
   useEffect(() => {
+    void testFirestoreConnection();
     void verifyCrushAndAnonymousSupabase();
   }, []);
 
-  // Keep user logged in forever via Firebase onAuthStateChanged + persisted backend session until explicit logout
+  // Keep user logged in forever via Firebase + Firestore + persisted session until explicit logout
   useEffect(() => {
     let active = true;
     let unsubscribeFirebase: (() => void) | null = null;
@@ -108,6 +114,23 @@ export default function App() {
       setScreen('home');
     };
 
+    const refreshUserFromFirestore = async (fallbackUser: User): Promise<User> => {
+      try {
+        const fsRec =
+          (await getUserFromFirestore(fallbackUser.id)) ??
+          (await getUserByNicknameFromFirestore(fallbackUser.nickname));
+        if (!fsRec) return fallbackUser;
+        const fromFs = firestoreRecordToPublicUser(fsRec);
+        return {
+          ...fallbackUser,
+          ...fromFs,
+          isOwner: fallbackUser.isOwner || fromFs.isOwner,
+        };
+      } catch {
+        return fallbackUser;
+      }
+    };
+
     const restoreSessionFromBackendOrFirebase = async (
       fbUser: import('firebase/auth').User | null,
     ) => {
@@ -116,6 +139,14 @@ export default function App() {
         saved = await loadPersistedSession().catch(() => null);
 
         if (saved?.token) {
+          if (saved.token.startsWith('fb_fs_') && saved.user) {
+            const latestUser = await refreshUserFromFirestore(saved.user);
+            if (active) {
+              applyAuthenticatedSession(saved.token, latestUser);
+              return;
+            }
+          }
+
           const meRes = await fetchWithTimeout(
             '/api/auth/me',
             {
@@ -125,21 +156,30 @@ export default function App() {
             5000,
           ).catch(() => null);
 
-          if (meRes && meRes.ok) {
-            const data = await meRes.json().catch(() => ({}));
-            if (active && data.user && data.token) {
-              applyAuthenticatedSession(data.token as string, data.user as User);
+          if (isJsonResponse(meRes)) {
+            if (meRes!.ok) {
+              const data = await meRes!.json().catch(() => ({}));
+              if (active && data.user && data.token) {
+                applyAuthenticatedSession(data.token as string, data.user as User);
+                return;
+              }
+            }
+
+            if (meRes!.status === 401 && !fbUser) {
+              await clearPersistedSession().catch(() => {});
+              return;
+            }
+          } else if (saved.user) {
+            // Static Netlify deployment: restore directly from Firestore + persisted session
+            const latestUser = await refreshUserFromFirestore(saved.user);
+            if (active) {
+              applyAuthenticatedSession(saved.token, latestUser);
               return;
             }
           }
-
-          if (meRes && meRes.status === 401 && !fbUser) {
-            await clearPersistedSession().catch(() => {});
-            return;
-          }
         }
 
-        // If Firebase user is logged in (onAuthStateChanged), seamlessly restore/create backend session!
+        // If Firebase user is logged in (onAuthStateChanged), seamlessly restore backend or Firestore session
         if (fbUser) {
           try {
             const [idToken, fsProfile] = await Promise.all([
@@ -167,10 +207,23 @@ export default function App() {
                   }),
                 },
                 8000,
-              );
-              const fbData = await fbRes.json().catch(() => ({}));
-              if (active && fbRes.ok && fbData.token && fbData.user) {
-                applyAuthenticatedSession(fbData.token as string, fbData.user as User);
+              ).catch(() => null);
+
+              if (isJsonResponse(fbRes) && fbRes!.ok) {
+                const fbData = await fbRes!.json().catch(() => ({}));
+                if (active && fbData.token && fbData.user) {
+                  applyAuthenticatedSession(fbData.token as string, fbData.user as User);
+                  return;
+                }
+              }
+
+              // Static Netlify fallback: restore directly from Firestore profile
+              const resolvedRecord =
+                fsProfile ?? (await getUserByNicknameFromFirestore(derivedNick));
+              if (resolvedRecord && active) {
+                const publicUser = firestoreRecordToPublicUser(resolvedRecord);
+                const localToken = `fb_fs_${resolvedRecord.uid}_${Math.random().toString(36).slice(2, 12)}`;
+                applyAuthenticatedSession(localToken, publicUser);
                 return;
               }
             }
@@ -180,14 +233,13 @@ export default function App() {
         }
 
         if (!fbUser) {
-          // Check cookie session as final fallback for pre-Firebase legacy sessions
           const cookieRes = await fetchWithTimeout(
             '/api/auth/me',
             { credentials: 'include' },
             5000,
           ).catch(() => null);
-          if (cookieRes && cookieRes.ok) {
-            const data = await cookieRes.json().catch(() => ({}));
+          if (isJsonResponse(cookieRes) && cookieRes!.ok) {
+            const data = await cookieRes!.json().catch(() => ({}));
             if (active && data.user && data.token) {
               applyAuthenticatedSession(data.token as string, data.user as User);
               return;
@@ -243,13 +295,20 @@ export default function App() {
   const handleToggleTheme = useCallback(
     async (nextTheme: ThemeMode) => {
       setTheme(nextTheme);
+      let userIdForFirestore = '';
       setCurrentUser((prev) => {
         const updated = prev ? { ...prev, theme: nextTheme } : null;
-        if (updated && token) {
-          void savePersistedSession(token, updated);
+        if (updated) {
+          userIdForFirestore = updated.id;
+          if (token) {
+            void savePersistedSession(token, updated);
+          }
         }
         return updated;
       });
+      if (userIdForFirestore) {
+        void updateUserProfileInFirestore(userIdForFirestore, { theme: nextTheme });
+      }
       if (token) {
         try {
           await fetchWithTimeout(
@@ -347,6 +406,7 @@ export default function App() {
   }, [token]);
 
   const handleAccountDeleted = useCallback(async () => {
+    const deletedId = currentUser?.id;
     isAuthenticatedRef.current = false;
     setToken(null);
     setCurrentUser(null);
@@ -359,9 +419,11 @@ export default function App() {
     await clearPersistedSession().catch(() => {});
     try {
       const { auth } = await initFirebase();
+      const targetUid = auth.currentUser?.uid || deletedId;
+      if (targetUid) {
+        await deleteUserFromFirestore(targetUid).catch(() => {});
+      }
       if (auth.currentUser) {
-        const uid = auth.currentUser.uid;
-        await deleteUserFromFirestore(uid).catch(() => {});
         await deleteUser(auth.currentUser).catch(async () => {
           await signOut(auth).catch(() => {});
         });
@@ -369,7 +431,7 @@ export default function App() {
     } catch {
       // Ignore Firebase delete cleanup error
     }
-  }, []);
+  }, [currentUser?.id]);
 
   // Public standalone About Us / Contact Us / Privacy Policy access (for crawlers & logged-out visitors)
   if (publicLegalPage && screen !== 'home') {

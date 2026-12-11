@@ -62,6 +62,31 @@ export async function withTimeout<T>(
   }
 }
 
+export function isJsonResponse(res: Response | null | undefined): boolean {
+  if (!res) return false;
+  const contentType = res.headers.get('content-type') || '';
+  return contentType.toLowerCase().includes('application/json');
+}
+
+export function fileToDataUrl(file: File, maxLength = 180000): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string' && reader.result.length <= maxLength) {
+          resolve(reader.result);
+        } else {
+          resolve(null);
+        }
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 // Fast in-memory + IndexedDB cache (NOT localStorage) so profile, group, and active session survive slow networks & iframe cookie quirks
 const IDB_NAME = 'kenpoly_app_db';
 const IDB_VERSION = 1;

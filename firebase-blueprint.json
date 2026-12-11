@@ -1,0 +1,95 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Real Kenpoly Society student account document used for Create Account, Sign In, profile sync, and Forgot PIN Reset.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Unique user identifier.",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nickname": {
+          "type": "string",
+          "description": "Display nickname.",
+          "minLength": 2,
+          "maxLength": 30
+        },
+        "nicknameLower": {
+          "type": "string",
+          "description": "Lowercase canonical nickname for case-insensitive lookup.",
+          "minLength": 2,
+          "maxLength": 30
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Student full name.",
+          "maxLength": 80
+        },
+        "department": {
+          "type": "string",
+          "description": "Kenpoly department.",
+          "maxLength": 120
+        },
+        "level": {
+          "type": "string",
+          "description": "Kenpoly level.",
+          "maxLength": 40
+        },
+        "bio": {
+          "type": "string",
+          "description": "Profile bio.",
+          "maxLength": 500
+        },
+        "profilePhoto": {
+          "type": "string",
+          "description": "Profile picture URL or compressed data URI.",
+          "maxLength": 200000
+        },
+        "pinHash": {
+          "type": "string",
+          "description": "Salted SHA-256 hash of the student PIN.",
+          "minLength": 10,
+          "maxLength": 200
+        },
+        "isOwner": {
+          "type": "boolean",
+          "description": "Whether the account is the community owner."
+        },
+        "departmentUnlocked": {
+          "type": "boolean",
+          "description": "Whether the user exited their departmental group."
+        },
+        "theme": {
+          "type": "string",
+          "description": "Preferred UI theme.",
+          "enum": ["light", "dark"]
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Creation epoch milliseconds."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Last update epoch milliseconds."
+        },
+        "lastLoginAt": {
+          "type": "integer",
+          "description": "Last sign-in epoch milliseconds."
+        }
+      },
+      "required": ["uid", "nickname", "nicknameLower", "pinHash", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserAccount"
+      },
+      "description": "Student accounts collection supporting signup, nickname lookup, PIN verification, and PIN resets."
+    }
+  }
+}

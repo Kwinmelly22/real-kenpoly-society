@@ -1,0 +1,102 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'nickname', 'nicknameLower', 'pinHash', 'createdAt']) &&
+        data.keys().hasOnly([
+          'uid',
+          'nickname',
+          'nicknameLower',
+          'fullName',
+          'department',
+          'level',
+          'bio',
+          'profilePhoto',
+          'pinHash',
+          'isOwner',
+          'departmentUnlocked',
+          'theme',
+          'createdAt',
+          'updatedAt',
+          'lastLoginAt'
+        ]) &&
+        data.uid is string &&
+        data.uid == userId &&
+        data.nickname is string &&
+        data.nickname.size() >= 2 &&
+        data.nickname.size() <= 30 &&
+        data.nicknameLower is string &&
+        data.nicknameLower.size() >= 2 &&
+        data.nicknameLower.size() <= 30 &&
+        data.pinHash is string &&
+        data.pinHash.size() >= 10 &&
+        data.pinHash.size() <= 200 &&
+        data.createdAt is number &&
+        data.createdAt > 0 &&
+        (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 80)) &&
+        (!('department' in data) || (data.department is string && data.department.size() <= 120)) &&
+        (!('level' in data) || (data.level is string && data.level.size() <= 40)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 500)) &&
+        (!('profilePhoto' in data) || data.profilePhoto == null || (data.profilePhoto is string && data.profilePhoto.size() <= 200000)) &&
+        (!('isOwner' in data) || data.isOwner is bool) &&
+        (!('departmentUnlocked' in data) || data.departmentUnlocked is bool) &&
+        (!('theme' in data) || data.theme in ['light', 'dark']) &&
+        (!('updatedAt' in data) || data.updatedAt is number) &&
+        (!('lastLoginAt' in data) || data.lastLoginAt is number);
+    }
+
+    // Startup connection validation check
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Kenpoly user accounts (Create Account, Sign In, Profile sync, Forgot PIN Reset)
+    match /users/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if request.query.limit != null && request.query.limit <= 10;
+      allow create: if isValidId(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        (!('isOwner' in incoming()) || incoming().isOwner == false);
+      allow update: if isValidId(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().nicknameLower == existing().nicknameLower &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+        (!('isOwner' in incoming()) || (('isOwner' in existing()) && incoming().isOwner == existing().isOwner) || (!('isOwner' in existing()) && incoming().isOwner == false)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'pinHash',
+          'updatedAt',
+          'lastLoginAt',
+          'fullName',
+          'department',
+          'level',
+          'bio',
+          'profilePhoto',
+          'theme'
+        ]);
+      allow delete: if isValidId(userId) && isSignedIn() && request.auth.uid == userId;
+    }
+  }
+}

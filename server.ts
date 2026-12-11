@@ -81,18 +81,38 @@ const MAX_POST_PHOTOS = 5;
 const MAX_EXTRA_CHANNEL_ADMINS = 6;
 const SESSION_COOKIE_NAME = 'kenpoly_session';
 
-const FIREBASE_PUBLIC_CONFIG = {
-  apiKey: 'AIzaSyCRO1fpC_ncCq39srwxpJemmE6MT_ZLiG8',
-  authDomain: 'realkenpolysociety-1a505.firebaseapp.com',
-  projectId: 'realkenpolysociety-1a505',
-  storageBucket: 'realkenpolysociety-1a505.firebasestorage.app',
-  messagingSenderId: '439609739504',
-  appId: '1:439609739504:web:0af007a46dd68ec2179a35',
-  measurementId: 'G-T1WGH4Y1PT',
-} as const;
+function loadFirebaseAppletConfig(): {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+  firestoreDatabaseId?: string;
+} {
+  try {
+    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(configPath)) {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      if (parsed && typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+  return {
+    apiKey: process.env.FIREBASE_API_KEY || '',
+    authDomain: '',
+    projectId: '',
+    storageBucket: '',
+    messagingSenderId: '',
+    appId: '',
+  };
+}
 
 function getFirebaseApiKey(): string {
-  return FIREBASE_PUBLIC_CONFIG.apiKey;
+  return loadFirebaseAppletConfig().apiKey;
 }
 
 async function verifyFirebaseIdToken(idToken: string): Promise<{
@@ -102,7 +122,7 @@ async function verifyFirebaseIdToken(idToken: string): Promise<{
 }> {
   const apiKey = getFirebaseApiKey();
   if (!apiKey) {
-    throw new Error('FIREBASE_API_KEY is not configured on the server.');
+    throw new Error('Firebase API key is not configured on the server.');
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
@@ -1270,9 +1290,10 @@ async function startServer() {
 
   // Serve public Firebase web config
   app.get('/api/firebase-config', (_req, res) => {
+    const cfg = loadFirebaseAppletConfig();
     res.json({
-      ...FIREBASE_PUBLIC_CONFIG,
-      configured: true,
+      ...cfg,
+      configured: Boolean(cfg.apiKey),
     });
   });
 

@@ -11,9 +11,11 @@ import {
   initFirebase,
   pinToFirebasePassword,
   saveUserToFirestore,
+  updateUserProfileInFirestore,
 } from '../lib/firebase';
 import type { User } from '../types';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFile } from '../utils/imageCompress';
+import { fetchWithTimeout, fileToDataUrl, isJsonResponse } from '../utils/network';
 import { Avatar } from './Avatar';
 
 interface EditProfilePageProps {
@@ -55,7 +57,11 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
       { headers: { Authorization: `Bearer ${token}` } },
       5000,
     )
-      .then((res) => res.json())
+      .then((res) =>
+        isJsonResponse(res)
+          ? (res.json() as Promise<{ departmentMemberCount?: number; user?: User }>)
+          : ({} as { departmentMemberCount?: number; user?: User }),
+      )
       .then((data) => {
         if (typeof data.departmentMemberCount === 'number') {
           setDeptMemberCount(data.departmentMemberCount);
@@ -102,7 +108,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         },
         5000,
       );
-      const data = await res.json().catch(() => ({}));
+      const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
       if (res.ok && data.user) {
         setDepartmentUnlocked(true);
         setDeptMemberCount(
@@ -157,12 +163,13 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
 
     setSaving(true);
     try {
+      const cleanBio = user.isOwner ? 'Owner of Kenpoly Society' : bio.trim();
       const formData = new FormData();
       formData.append('fullName', trimmedName);
       formData.append('nickname', trimmedNick);
       formData.append('department', department);
       formData.append('level', level);
-      formData.append('bio', user.isOwner ? 'Owner of Kenpoly Society' : bio.trim());
+      formData.append('bio', cleanBio);
       if (wantsPinChange) {
         formData.append('oldPin', oldPin);
         formData.append('newPin', newPin);
@@ -180,31 +187,60 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           body: formData,
         },
         10000,
-      );
+      ).catch(() => null);
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.user) {
-        const msg = typeof data.error === 'string' ? data.error : 'Could not update profile.';
-        if (res.status === 409 || msg.toLowerCase().includes('nickname')) {
-          setNicknameError(msg);
-        } else {
-          setError(msg);
+      let savedUser: User | null = null;
+      if (isJsonResponse(res)) {
+        const data = await res!.json().catch(() => ({}));
+        if (!res!.ok || !data.user) {
+          const msg = typeof data.error === 'string' ? data.error : 'Could not update profile.';
+          if (res!.status === 409 || msg.toLowerCase().includes('nickname')) {
+            setNicknameError(msg);
+          } else {
+            setError(msg);
+          }
+          return;
         }
-        return;
+        savedUser = data.user as User;
+      } else {
+        // Static Netlify fallback: update Firestore directly
+        const compactPhoto = photoFile
+          ? await fileToDataUrl(
+              await compressImageFile(photoFile, { maxDimension: 240, quality: 0.72 }),
+            )
+          : user.profilePhoto;
+        savedUser = {
+          ...user,
+          fullName: trimmedName,
+          department,
+          level,
+          bio: cleanBio,
+          profilePhoto: compactPhoto ?? user.profilePhoto,
+        };
       }
 
-      // Sync updated profile metadata & PIN to Firebase Auth + Firestore if signed in
+      // Sync updated profile metadata & PIN to Firebase Auth + Firestore
       try {
         const { auth } = await initFirebase();
         const fbUser = auth.currentUser;
+        const targetUid = fbUser?.uid || savedUser.id;
         if (fbUser) {
-          const savedUser = data.user as User;
           if (savedUser.nickname !== fbUser.displayName) {
             await updateProfile(fbUser, { displayName: savedUser.nickname }).catch(() => {});
           }
           if (wantsPinChange && newPin) {
             await updatePassword(fbUser, pinToFirebasePassword(newPin)).catch(() => {});
           }
+        }
+        await updateUserProfileInFirestore(targetUid, {
+          fullName: savedUser.fullName,
+          department: savedUser.department,
+          level: savedUser.level,
+          profilePhoto: savedUser.profilePhoto,
+          bio: savedUser.bio,
+          newPin: wantsPinChange && newPin ? newPin : undefined,
+        });
+        if (fbUser && fbUser.uid !== savedUser.id) {
           void saveUserToFirestore(fbUser.uid, {
             uid: fbUser.uid,
             nickname: savedUser.nickname,
@@ -220,7 +256,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         // Non-blocking Firebase profile sync
       }
 
-      onSaved(data.user as User);
+      onSaved(savedUser);
       onBack();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error. Please try again.');
