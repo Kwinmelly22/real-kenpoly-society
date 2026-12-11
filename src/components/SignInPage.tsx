@@ -7,6 +7,7 @@ import {
 } from 'firebase/auth';
 import { ArrowLeft, Eye, EyeOff } from 'lucide-react';
 import { isValidPin } from '../constants/kenpoly';
+import { ensureUserInDepartmentGroupInFirestore } from '../lib/departmentGroups';
 import {
   firestoreRecordToPublicUser,
   getUserByNicknameFromFirestore,
@@ -267,7 +268,9 @@ export function SignInPage({
           if (isJsonResponse(res)) {
             const data = await res!.json().catch(() => ({}));
             if (res!.ok && data.token && data.user) {
-              onSuccess(data.token as string, data.user as User);
+              const signedInUser = data.user as User;
+              void ensureUserInDepartmentGroupInFirestore(signedInUser).catch(() => {});
+              onSuccess(data.token as string, signedInUser);
               return;
             }
           }
@@ -290,7 +293,9 @@ export function SignInPage({
         if (isJsonResponse(signinRes)) {
           const data = await signinRes!.json().catch(() => ({}));
           if (signinRes!.ok && data.token && data.user) {
-            onSuccess(data.token as string, data.user as User);
+            const signedInUser = data.user as User;
+            void ensureUserInDepartmentGroupInFirestore(signedInUser).catch(() => {});
+            onSuccess(data.token as string, signedInUser);
             return;
           }
         }
@@ -303,6 +308,7 @@ export function SignInPage({
 
       // Live Netlify static path: authenticate directly from Firestore user record
       const publicUser = firestoreRecordToPublicUser(fsProfile);
+      await ensureUserInDepartmentGroupInFirestore(publicUser).catch(() => {});
       const localToken = `fb_fs_${fsProfile.uid}_${Math.random().toString(36).slice(2, 12)}`;
       onSuccess(localToken, publicUser);
     } catch (err) {

@@ -8,10 +8,18 @@ import {
   isValidPin,
 } from '../constants/kenpoly';
 import {
+  ensureUserInDepartmentGroupInFirestore,
+  exitDepartmentGroupInFirestore,
+  getDepartmentGroupSummaryFromFirestore,
+  removeMemberFromDepartmentGroupInFirestore,
+} from '../lib/departmentGroups';
+import {
+  getUserFromFirestore,
   initFirebase,
   pinToFirebasePassword,
   saveUserToFirestore,
   updateUserProfileInFirestore,
+  verifyPinForFirestore,
 } from '../lib/firebase';
 import type { User } from '../types';
 import { compressImageFile } from '../utils/imageCompress';
@@ -57,11 +65,13 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
       { headers: { Authorization: `Bearer ${token}` } },
       5000,
     )
-      .then((res) =>
-        isJsonResponse(res)
-          ? (res.json() as Promise<{ departmentMemberCount?: number; user?: User }>)
-          : ({} as { departmentMemberCount?: number; user?: User }),
-      )
+      .then(async (res) => {
+        if (isJsonResponse(res)) {
+          return res.json() as Promise<{ departmentMemberCount?: number; user?: User }>;
+        }
+        const summary = await getDepartmentGroupSummaryFromFirestore(user);
+        return { departmentMemberCount: summary.memberCount };
+      })
       .then((data) => {
         if (typeof data.departmentMemberCount === 'number') {
           setDeptMemberCount(data.departmentMemberCount);
@@ -71,7 +81,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         }
       })
       .catch(() => {});
-  }, [token]);
+  }, [token, user]);
 
   useEffect(() => {
     return () => {
@@ -107,18 +117,30 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           headers: { Authorization: `Bearer ${token}` },
         },
         5000,
-      );
-      const data = isJsonResponse(res) ? await res.json().catch(() => ({})) : {};
-      if (res.ok && data.user) {
-        setDepartmentUnlocked(true);
-        setDeptMemberCount(
-          typeof data.departmentMemberCount === 'number' ? data.departmentMemberCount : 0,
-        );
-        onSaved(data.user as User);
-        setConfirmExitOpen(false);
-      } else {
-        setError('Could not exit current department.');
+      ).catch(() => null);
+
+      if (isJsonResponse(res)) {
+        const data = await res!.json().catch(() => ({}));
+        if (res!.ok && data.user) {
+          await exitDepartmentGroupInFirestore(user).catch(() => {});
+          setDepartmentUnlocked(true);
+          setDeptMemberCount(
+            typeof data.departmentMemberCount === 'number' ? data.departmentMemberCount : 0,
+          );
+          onSaved(data.user as User);
+          setConfirmExitOpen(false);
+        } else {
+          setError('Could not exit current department.');
+        }
+        return;
       }
+
+      // Static Netlify fallback: exit current department group in Firestore
+      const updatedUser = await exitDepartmentGroupInFirestore(user);
+      setDepartmentUnlocked(true);
+      setDeptMemberCount(0);
+      onSaved(updatedUser);
+      setConfirmExitOpen(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
@@ -203,7 +225,23 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         }
         savedUser = data.user as User;
       } else {
-        // Static Netlify fallback: update Firestore directly
+        // Static Netlify fallback: verify department unlock & optional PIN change, then update Firestore directly
+        const isChangingDeptOrLevel =
+          department !== user.department || level !== user.level;
+        if (isChangingDeptOrLevel && !departmentUnlocked) {
+          setError('You must exit your current department and level before changing them.');
+          return;
+        }
+        if (wantsPinChange) {
+          const fsUser = await getUserFromFirestore(user.id);
+          if (fsUser?.pinHash) {
+            const okOldPin = await verifyPinForFirestore(oldPin, fsUser.pinHash);
+            if (!okOldPin) {
+              setError('Old PIN is incorrect.');
+              return;
+            }
+          }
+        }
         const compactPhoto = photoFile
           ? await fileToDataUrl(
               await compressImageFile(photoFile, { maxDimension: 240, quality: 0.72 }),
@@ -214,12 +252,13 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           fullName: trimmedName,
           department,
           level,
+          departmentUnlocked: false,
           bio: cleanBio,
           profilePhoto: compactPhoto ?? user.profilePhoto,
         };
       }
 
-      // Sync updated profile metadata & PIN to Firebase Auth + Firestore
+      // Sync updated profile metadata, PIN & exact Department + Level group to Firebase Auth + Firestore
       try {
         const { auth } = await initFirebase();
         const fbUser = auth.currentUser;
@@ -236,6 +275,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           fullName: savedUser.fullName,
           department: savedUser.department,
           level: savedUser.level,
+          departmentUnlocked: false,
           profilePhoto: savedUser.profilePhoto,
           bio: savedUser.bio,
           newPin: wantsPinChange && newPin ? newPin : undefined,
@@ -248,10 +288,19 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
             fullName: savedUser.fullName,
             department: savedUser.department,
             level: savedUser.level,
+            departmentUnlocked: false,
             profilePhoto: savedUser.profilePhoto,
             bio: savedUser.bio,
           });
         }
+        if (user.department !== savedUser.department || user.level !== savedUser.level) {
+          await removeMemberFromDepartmentGroupInFirestore(
+            user.id,
+            user.department,
+            user.level,
+          );
+        }
+        await ensureUserInDepartmentGroupInFirestore(savedUser).catch(() => {});
       } catch {
         // Non-blocking Firebase profile sync
       }

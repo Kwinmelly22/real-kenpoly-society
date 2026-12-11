@@ -853,11 +853,12 @@ function getBlockedUserIdsFor(userId: string): Set<string> {
 }
 
 function getDepartmentMemberCount(department: string, level: string): number {
-  const groupKey = makeGroupKey(department, level);
   const row = db
-    .prepare('SELECT member_count FROM department_level_groups WHERE group_key = ?')
-    .get(groupKey) as { member_count: number } | undefined;
-  return row ? row.member_count : 0;
+    .prepare(
+      'SELECT COUNT(*) AS member_count FROM department_group_members WHERE department = ? AND level = ?',
+    )
+    .get(department, level) as { member_count: number } | undefined;
+  return row ? Number(row.member_count || 0) : 0;
 }
 
 type NotificationType =
@@ -4069,9 +4070,22 @@ async function startServer() {
   // Departmental Group Overview (User's own Department + Level group only)
   app.get('/api/department-group', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const membership = db
+    let membership = db
       .prepare('SELECT department, level FROM department_group_members WHERE user_id = ?')
       .get(user.id) as { department: string; level: string } | undefined;
+
+    if (
+      !membership &&
+      !user.departmentUnlocked &&
+      isValidDepartment(user.department) &&
+      isValidLevel(user.level)
+    ) {
+      db.prepare(
+        'INSERT OR IGNORE INTO department_group_members (user_id, department, level, joined_at) VALUES (?, ?, ?, ?)',
+      ).run(user.id, user.department, user.level, Date.now());
+      membership = { department: user.department, level: user.level };
+      void syncGroupMembershipToSupabase(user.id);
+    }
 
     if (!membership || user.departmentUnlocked) {
       const groupKey = makeGroupKey(user.department, user.level);

@@ -82,6 +82,228 @@
         }
       },
       "required": ["uid", "nickname", "nicknameLower", "pinHash", "createdAt"]
+    },
+    "DepartmentGroup": {
+      "title": "DepartmentGroup",
+      "description": "Department + Level group strictly scoped to exact matching students.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "groupKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 165
+        },
+        "name": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 165
+        },
+        "department": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "level": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "groupPhoto": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "lastMessageText": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "lastMessageType": {
+          "type": "string",
+          "enum": ["text", "voice", "photo", "video"]
+        },
+        "lastMessageSenderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastMessageSenderName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "lastMessageDurationSeconds": {
+          "type": "integer"
+        },
+        "lastMessageCreatedAt": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "integer"
+        }
+      },
+      "required": ["groupId", "groupKey", "name", "department", "level", "createdAt"]
+    },
+    "DepartmentGroupMember": {
+      "title": "DepartmentGroupMember",
+      "description": "Membership record linking a student strictly to their exact Department + Level group.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "groupId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 30
+        },
+        "department": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "level": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "profilePhoto": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "isOwner": {
+          "type": "boolean"
+        },
+        "notificationsMuted": {
+          "type": "boolean"
+        },
+        "lastSeenAt": {
+          "type": "integer"
+        },
+        "joinedAt": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "integer"
+        }
+      },
+      "required": ["userId", "groupId", "fullName", "nickname", "department", "level", "joinedAt"]
+    },
+    "DepartmentGroupMessage": {
+      "title": "DepartmentGroupMessage",
+      "description": "Chat message posted inside a specific Department + Level group.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "groupId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "groupKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 165
+        },
+        "senderId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128
+        },
+        "senderFullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "senderNickname": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 30
+        },
+        "senderDepartment": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "senderLevel": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "senderProfilePhoto": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "senderIsOwner": {
+          "type": "boolean"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["text", "voice", "photo", "video"]
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "mediaUrl": {
+          "type": "string",
+          "maxLength": 250000
+        },
+        "mediaUrls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 250000
+          }
+        },
+        "durationSeconds": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "groupId",
+        "groupKey",
+        "senderId",
+        "senderFullName",
+        "senderNickname",
+        "senderDepartment",
+        "senderLevel",
+        "type",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -90,6 +312,24 @@
         "$ref": "#/entities/UserAccount"
       },
       "description": "Student accounts collection supporting signup, nickname lookup, PIN verification, and PIN resets."
+    },
+    "/department_groups/{groupId}": {
+      "schema": {
+        "$ref": "#/entities/DepartmentGroup"
+      },
+      "description": "Exact Department + Level groups scoped strictly by department and level."
+    },
+    "/department_groups/{groupId}/members/{userId}": {
+      "schema": {
+        "$ref": "#/entities/DepartmentGroupMember"
+      },
+      "description": "Active members strictly belonging to the matching Department + Level group."
+    },
+    "/department_groups/{groupId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/DepartmentGroupMessage"
+      },
+      "description": "Group chat messages strictly scoped to members of that Department + Level group."
     }
   }
 }

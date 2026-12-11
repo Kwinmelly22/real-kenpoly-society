@@ -9,6 +9,7 @@ import {
   isValidNickname,
   isValidPin,
 } from '../constants/kenpoly';
+import { ensureUserInDepartmentGroupInFirestore } from '../lib/departmentGroups';
 import {
   checkNicknameExistsInFirestore,
   deleteUserFromFirestore,
@@ -325,12 +326,14 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
 
         createdFirebaseUser = null;
         savedFirestoreUid = null;
+        void ensureUserInDepartmentGroupInFirestore(backendUser).catch(() => {});
         onSuccess(data.token as string, backendUser);
         return;
       }
 
-      // Static Netlify deployment: Firestore account is saved and active — sign in directly!
+      // Static Netlify deployment: Firestore account is saved and active — enroll strictly in exact Department + Level group and sign in!
       const publicUser = firestoreRecordToPublicUser(firestoreRecord);
+      await ensureUserInDepartmentGroupInFirestore(publicUser).catch(() => {});
       const localToken = `fb_fs_${uid}_${Math.random().toString(36).slice(2, 12)}`;
       createdFirebaseUser = null;
       savedFirestoreUid = null;

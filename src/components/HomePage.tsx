@@ -847,6 +847,7 @@ export function HomePage({
       return (
         <ExplorePage
           currentUserId={user.id}
+          currentUser={user}
           token={token}
           onOpenGroupChat={() => pushSubView({ type: 'department-group-chat' })}
           onOpenSchoolUpdates={() => pushSubView({ type: 'school-updates' })}

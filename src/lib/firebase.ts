@@ -270,7 +270,7 @@ export async function saveUserToFirestore(
       pinHash: pinHash ?? existingData?.pinHash ?? (await hashPinForFirestore('000000')),
       isOwner: Boolean(existingData?.isOwner ?? userData.isOwner ?? false),
       departmentUnlocked: Boolean(
-        existingData?.departmentUnlocked ?? userData.departmentUnlocked ?? false,
+        userData.departmentUnlocked ?? existingData?.departmentUnlocked ?? false,
       ),
       theme: userData.theme ?? existingData?.theme ?? 'light',
       createdAt: existingData?.createdAt ?? userData.createdAt ?? now,
@@ -392,7 +392,14 @@ export async function updateUserProfileInFirestore(
   updates: Partial<
     Pick<
       FirestoreUserRecord,
-      'fullName' | 'department' | 'level' | 'bio' | 'profilePhoto' | 'theme' | 'lastLoginAt'
+      | 'fullName'
+      | 'department'
+      | 'level'
+      | 'departmentUnlocked'
+      | 'bio'
+      | 'profilePhoto'
+      | 'theme'
+      | 'lastLoginAt'
     >
   > & { newPin?: string },
 ): Promise<void> {
@@ -405,6 +412,9 @@ export async function updateUserProfileInFirestore(
     if (typeof updates.fullName === 'string') payload.fullName = updates.fullName.slice(0, 80);
     if (typeof updates.department === 'string') payload.department = updates.department.slice(0, 120);
     if (typeof updates.level === 'string') payload.level = updates.level.slice(0, 40);
+    if (typeof updates.departmentUnlocked === 'boolean') {
+      payload.departmentUnlocked = updates.departmentUnlocked;
+    }
     if (typeof updates.bio === 'string') payload.bio = updates.bio.slice(0, 500);
     if (updates.profilePhoto !== undefined) {
       payload.profilePhoto =

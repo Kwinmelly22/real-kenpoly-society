@@ -13,12 +13,22 @@ import {
   Sparkles,
   Users,
 } from 'lucide-react';
-import type { DepartmentGroupSummary, MarketplaceItem } from '../types';
-import { fetchWithTimeout, loadCachedGroup, saveCachedGroup } from '../utils/network';
+import {
+  ensureUserInDepartmentGroupInFirestore,
+  getDepartmentGroupSummaryFromFirestore,
+} from '../lib/departmentGroups';
+import type { DepartmentGroupSummary, MarketplaceItem, User } from '../types';
+import {
+  fetchWithTimeout,
+  isJsonResponse,
+  loadCachedGroup,
+  saveCachedGroup,
+} from '../utils/network';
 import { formatDuration, formatRelativeTime } from '../utils/time';
 
 interface ExplorePageProps {
   currentUserId: string;
+  currentUser: User;
   token: string;
   onOpenGroupChat: () => void;
   onOpenSchoolUpdates: () => void;
@@ -98,6 +108,7 @@ function formatGroupLastMessage(group: DepartmentGroupSummary): string {
 
 export function ExplorePage({
   currentUserId,
+  currentUser,
   token,
   onOpenGroupChat,
   onOpenSchoolUpdates,
@@ -114,10 +125,17 @@ export function ExplorePage({
 
   const loadGroup = useCallback(async () => {
     const cached = await loadCachedGroup(currentUserId).catch(() => null);
-    if (cached) {
+    const cacheMatchesExactGroup =
+      cached &&
+      cached.department === currentUser.department &&
+      cached.level === currentUser.level &&
+      cached.isMember === !currentUser.departmentUnlocked;
+
+    if (cacheMatchesExactGroup) {
       setGroup(cached);
       setGroupLoading(false);
     } else {
+      setGroup(null);
       setGroupLoading(true);
     }
     setGroupFailed(false);
@@ -127,21 +145,31 @@ export function ExplorePage({
         '/api/department-group',
         { headers: { Authorization: `Bearer ${token}` } },
         5000,
-      );
-      const data = await groupRes.json().catch(() => ({}));
-      if (!groupRes.ok || !data.group) {
-        setGroupFailed(true);
-        return;
+      ).catch(() => null);
+
+      if (isJsonResponse(groupRes) && groupRes!.ok) {
+        const data = await groupRes!.json().catch(() => ({}));
+        if (data.group) {
+          const nextGroup = data.group as DepartmentGroupSummary;
+          setGroup(nextGroup);
+          void saveCachedGroup(currentUserId, nextGroup);
+          void ensureUserInDepartmentGroupInFirestore(currentUser).catch(() => {});
+          return;
+        }
       }
-      const nextGroup = data.group as DepartmentGroupSummary;
-      setGroup(nextGroup);
-      void saveCachedGroup(currentUserId, nextGroup);
+
+      // Live Netlify static site (or non-JSON backend fallback): use Firestore exact Department + Level group
+      const firestoreGroup = await getDepartmentGroupSummaryFromFirestore(currentUser);
+      setGroup(firestoreGroup);
+      void saveCachedGroup(currentUserId, firestoreGroup);
     } catch {
-      setGroupFailed(true);
+      if (!cacheMatchesExactGroup) {
+        setGroupFailed(true);
+      }
     } finally {
       setGroupLoading(false);
     }
-  }, [currentUserId, token]);
+  }, [currentUser, currentUserId, token]);
 
   const loadSponsored = useCallback(async () => {
     try {
@@ -150,6 +178,7 @@ export function ExplorePage({
         { headers: { Authorization: `Bearer ${token}` } },
         5000,
       );
+      if (!isJsonResponse(sponsoredRes)) return;
       const spData = await sponsoredRes.json().catch(() => ({ items: [] }));
       if (sponsoredRes.ok) {
         setSponsoredItems(Array.isArray(spData.items) ? (spData.items as MarketplaceItem[]) : []);

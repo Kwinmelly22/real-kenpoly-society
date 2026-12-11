@@ -12,6 +12,7 @@ import {
   type LegalPageType,
 } from './components/SiteFooter';
 import { WelcomeScreen } from './components/WelcomeScreen';
+import { ensureUserInDepartmentGroupInFirestore } from './lib/departmentGroups';
 import {
   deleteUserFromFirestore,
   firestoreRecordToPublicUser,
@@ -111,6 +112,7 @@ export default function App() {
         setTheme(nextUser.theme);
       }
       void savePersistedSession(nextToken, nextUser);
+      void ensureUserInDepartmentGroupInFirestore(nextUser).catch(() => {});
       setScreen('home');
     };
 

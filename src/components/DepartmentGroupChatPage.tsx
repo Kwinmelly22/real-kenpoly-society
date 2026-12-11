@@ -1,11 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, CheckCheck, Clock, RefreshCw, Users } from 'lucide-react';
+import {
+  ensureUserInDepartmentGroupInFirestore,
+  getDepartmentGroupMessagesFromFirestore,
+  sendDepartmentGroupMessageInFirestore,
+  subscribeDepartmentGroupMessagesInFirestore,
+} from '../lib/departmentGroups';
 import type {
   DepartmentGroupMessage,
   DepartmentGroupSummary,
   User,
 } from '../types';
-import { fetchWithTimeout, loadCachedGroup, saveCachedGroup } from '../utils/network';
+import {
+  fetchWithTimeout,
+  isJsonResponse,
+  loadCachedGroup,
+  saveCachedGroup,
+} from '../utils/network';
 import { formatClockTime } from '../utils/time';
 import { uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
@@ -33,70 +44,114 @@ export function DepartmentGroupChatPage({
   const [error, setError] = useState('');
   const [viewerImages, setViewerImages] = useState<string[] | null>(null);
   const [viewerIndex, setViewerIndex] = useState(0);
+  const [firestoreMode, setFirestoreMode] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const prevCountRef = useRef<number>(0);
+  const firestoreModeRef = useRef(false);
 
   useEffect(() => {
     void loadCachedGroup(currentUser.id).then((cached) => {
-      if (cached) setGroup(cached);
+      if (
+        cached &&
+        cached.department === currentUser.department &&
+        cached.level === currentUser.level &&
+        cached.isMember === !currentUser.departmentUnlocked
+      ) {
+        setGroup(cached);
+      }
     });
-  }, [currentUser.id]);
+  }, [currentUser.department, currentUser.departmentUnlocked, currentUser.id, currentUser.level]);
 
   const loadMessages = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const res = await fetchWithTimeout(
-          '/api/department-group/messages',
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          },
-          5000,
-        );
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          if (!silent) {
-            setError(
-              typeof data.error === 'string'
-                ? data.error
-                : 'No group yet',
-            );
+        if (!firestoreModeRef.current) {
+          const res = await fetchWithTimeout(
+            '/api/department-group/messages',
+            {
+              headers: { Authorization: `Bearer ${token}` },
+            },
+            5000,
+          ).catch(() => null);
+
+          if (isJsonResponse(res)) {
+            const data = await res!.json().catch(() => ({}));
+            if (!res!.ok) {
+              if (!silent) {
+                setError(typeof data.error === 'string' ? data.error : 'No group yet');
+              }
+              return;
+            }
+            setError('');
+            if (data.group) {
+              const nextGroup = data.group as DepartmentGroupSummary;
+              setGroup(nextGroup);
+              void saveCachedGroup(currentUser.id, nextGroup);
+              void ensureUserInDepartmentGroupInFirestore(currentUser).catch(() => {});
+            }
+            const serverMessages = Array.isArray(data.messages)
+              ? (data.messages as DepartmentGroupMessage[])
+              : [];
+            setMessages((prev) => {
+              const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
+              return [...serverMessages, ...pendingLocal];
+            });
+            return;
           }
-          return;
         }
+
+        // Static Netlify site: load & sync directly via Firestore
+        firestoreModeRef.current = true;
+        setFirestoreMode(true);
+        const fsData = await getDepartmentGroupMessagesFromFirestore(currentUser);
         setError('');
-        if (data.group) {
-          const nextGroup = data.group as DepartmentGroupSummary;
-          setGroup(nextGroup);
-          void saveCachedGroup(currentUser.id, nextGroup);
-        }
-        const serverMessages = Array.isArray(data.messages)
-          ? (data.messages as DepartmentGroupMessage[])
-          : [];
+        setGroup(fsData.group);
+        void saveCachedGroup(currentUser.id, fsData.group);
         setMessages((prev) => {
           const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
-          return [...serverMessages, ...pendingLocal];
+          return [...fsData.messages, ...pendingLocal];
         });
       } catch (err) {
         if (!silent) {
-          setError(err instanceof Error ? err.message : 'Network error. Could not load group chat.');
+          setError(
+            err instanceof Error ? err.message : 'Network error. Could not load group chat.',
+          );
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [token, currentUser.id],
+    [currentUser, token],
   );
 
   useEffect(() => {
     void loadMessages(false);
+  }, [loadMessages]);
+
+  useEffect(() => {
+    if (firestoreMode) {
+      return subscribeDepartmentGroupMessagesInFirestore(
+        currentUser,
+        (fsMessages) => {
+          setMessages((prev) => {
+            const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
+            return [...fsMessages, ...pendingLocal];
+          });
+        },
+        (err) => {
+          setError((prev) => prev || err.message);
+        },
+      );
+    }
+
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       void loadMessages(true);
     }, 3500);
     return () => window.clearInterval(interval);
-  }, [loadMessages]);
+  }, [currentUser, firestoreMode, loadMessages]);
 
   useEffect(() => {
     if (messages.length !== prevCountRef.current) {
@@ -132,32 +187,49 @@ export function DepartmentGroupChatPage({
     setError('');
 
     try {
-      const res = await fetchWithTimeout(
-        '/api/department-group/messages',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
+      if (!firestoreModeRef.current) {
+        const res = await fetchWithTimeout(
+          '/api/department-group/messages',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ type: 'text', content: text }),
           },
-          body: JSON.stringify({ type: 'text', content: text }),
-        },
-        5000,
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.message) {
-        setMessages((prev) => prev.filter((m) => m.id !== tempId));
-        setError(typeof data.error === 'string' ? data.error : 'Could not send message.');
-        return;
+          5000,
+        ).catch(() => null);
+
+        if (isJsonResponse(res)) {
+          const data = await res!.json().catch(() => ({}));
+          if (!res!.ok || !data.message) {
+            setMessages((prev) => prev.filter((m) => m.id !== tempId));
+            setError(typeof data.error === 'string' ? data.error : 'Could not send message.');
+            return;
+          }
+          const saved: DepartmentGroupMessage = {
+            ...(data.message as DepartmentGroupMessage),
+            deliveryStatus: 'delivered',
+          };
+          setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
+          return;
+        }
+        firestoreModeRef.current = true;
+        setFirestoreMode(true);
       }
-      const saved: DepartmentGroupMessage = {
-        ...(data.message as DepartmentGroupMessage),
-        deliveryStatus: 'delivered',
-      };
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
-    } catch {
+
+      const savedFs = await sendDepartmentGroupMessageInFirestore({
+        user: currentUser,
+        type: 'text',
+        content: text,
+      });
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...savedFs, deliveryStatus: 'delivered' } : m)),
+      );
+    } catch (err) {
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
-      setError('Network error. Could not send message.');
+      setError(err instanceof Error ? err.message : 'Network error. Could not send message.');
     }
   }
 
@@ -196,45 +268,68 @@ export function DepartmentGroupChatPage({
     setError('');
 
     try {
-      const formData = new FormData();
-      formData.append('type', params.type);
-      if (params.caption) formData.append('content', params.caption);
-      if (typeof params.durationSeconds === 'number') {
-        if (params.type === 'video') {
-          formData.append('videoDurationSeconds', String(params.durationSeconds));
-        } else {
-          formData.append('durationSeconds', String(params.durationSeconds));
+      if (!firestoreModeRef.current) {
+        const formData = new FormData();
+        formData.append('type', params.type);
+        if (params.caption) formData.append('content', params.caption);
+        if (typeof params.durationSeconds === 'number') {
+          if (params.type === 'video') {
+            formData.append('videoDurationSeconds', String(params.durationSeconds));
+          } else {
+            formData.append('durationSeconds', String(params.durationSeconds));
+          }
         }
+        params.files.forEach((file, idx) => {
+          formData.append('media', file, params.filenames[idx] || `media-${idx}`);
+        });
+
+        const { ok, data } = await uploadFormDataWithProgress<{
+          message?: DepartmentGroupMessage;
+          error?: string;
+        }>({
+          url: '/api/department-group/messages',
+          token,
+          formData,
+          onProgress: params.onProgress,
+        });
+
+        if (ok && data.message) {
+          localPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+          const saved: DepartmentGroupMessage = {
+            ...data.message,
+            deliveryStatus: 'delivered',
+          };
+          setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
+          return;
+        }
+        if (typeof data?.error === 'string' && data.error) {
+          localPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+          setError(data.error);
+          return;
+        }
+        firestoreModeRef.current = true;
+        setFirestoreMode(true);
       }
-      params.files.forEach((file, idx) => {
-        formData.append('media', file, params.filenames[idx] || `media-${idx}`);
-      });
 
-      const { ok, data } = await uploadFormDataWithProgress<{
-        message?: DepartmentGroupMessage;
-        error?: string;
-      }>({
-        url: '/api/department-group/messages',
-        token,
-        formData,
-        onProgress: params.onProgress,
+      params.onProgress?.(40);
+      const savedFs = await sendDepartmentGroupMessageInFirestore({
+        user: currentUser,
+        type: params.type,
+        content: params.caption,
+        files: params.files,
+        filenames: params.filenames,
+        durationSeconds: params.durationSeconds,
       });
-
+      params.onProgress?.(100);
       localPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
-      if (!ok || !data.message) {
-        setMessages((prev) => prev.filter((m) => m.id !== tempId));
-        setError(typeof data.error === 'string' ? data.error : 'Could not send media.');
-        return;
-      }
-      const saved: DepartmentGroupMessage = {
-        ...data.message,
-        deliveryStatus: 'delivered',
-      };
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
-    } catch {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...savedFs, deliveryStatus: 'delivered' } : m)),
+      );
+    } catch (err) {
       localPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
-      setError('Network error. Could not send media.');
+      setError(err instanceof Error ? err.message : 'Network error. Could not send media.');
     }
   }
 
