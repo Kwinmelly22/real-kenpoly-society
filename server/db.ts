@@ -478,6 +478,14 @@ db.exec(`
     FOREIGN KEY (requester_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS contact_messages (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS server_keys (
     name TEXT PRIMARY KEY,
     secret TEXT NOT NULL

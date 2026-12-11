@@ -9,15 +9,19 @@ import {
   Database,
   Eye,
   EyeOff,
+  Info,
   LogOut,
+  Mail,
   Moon,
   RefreshCw,
+  ShieldCheck,
   Sun,
   Trash2,
   UserCog,
 } from 'lucide-react';
 import { SUPABASE_FULL_SETUP_SQL } from '../lib/supabase';
 import type { ThemeMode } from '../types';
+import type { LegalPageType } from './SiteFooter';
 import {
   fetchWithTimeout,
   getCachedSupabaseHealthSync,
@@ -34,6 +38,7 @@ interface SettingsPageProps {
   onToggleTheme: (nextTheme: ThemeMode) => void;
   onOpenBlockedUsers: () => void;
   onOpenOwnerDashboard?: () => void;
+  onOpenLegalPage: (page: LegalPageType) => void;
   onLogOut: () => void;
   onAccountDeleted: () => void;
 }
@@ -47,6 +52,7 @@ export function SettingsPage({
   onToggleTheme,
   onOpenBlockedUsers,
   onOpenOwnerDashboard,
+  onOpenLegalPage,
   onLogOut,
   onAccountDeleted,
 }: SettingsPageProps) {
@@ -397,6 +403,45 @@ export function SettingsPage({
             <ChevronRight size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
           </button>
         )}
+
+        {/* Community & Legal Links (About Us, Contact Us, Privacy Policy) */}
+        <button
+          type="button"
+          onClick={() => onOpenLegalPage('about')}
+          className="w-full min-h-[60px] px-5 py-3 flex items-center justify-between gap-3 hover:bg-[#FAF8FF] dark:hover:bg-[#1F192E] transition-colors cursor-pointer text-left"
+        >
+          <div className="flex items-center gap-3">
+            <Info size={20} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+            <span className="text-sm font-semibold text-[#111111] dark:text-white">About Us</span>
+          </div>
+          <ChevronRight size={18} className="text-[#5B4B75] dark:text-[#B8AECB]" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onOpenLegalPage('contact')}
+          className="w-full min-h-[60px] px-5 py-3 flex items-center justify-between gap-3 hover:bg-[#FAF8FF] dark:hover:bg-[#1F192E] transition-colors cursor-pointer text-left"
+        >
+          <div className="flex items-center gap-3">
+            <Mail size={20} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+            <span className="text-sm font-semibold text-[#111111] dark:text-white">Contact Us</span>
+          </div>
+          <ChevronRight size={18} className="text-[#5B4B75] dark:text-[#B8AECB]" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onOpenLegalPage('privacy')}
+          className="w-full min-h-[60px] px-5 py-3 flex items-center justify-between gap-3 hover:bg-[#FAF8FF] dark:hover:bg-[#1F192E] transition-colors cursor-pointer text-left"
+        >
+          <div className="flex items-center gap-3">
+            <ShieldCheck size={20} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+            <span className="text-sm font-semibold text-[#111111] dark:text-white">
+              Privacy Policy
+            </span>
+          </div>
+          <ChevronRight size={18} className="text-[#5B4B75] dark:text-[#B8AECB]" />
+        </button>
 
         {/* 4. Log Out */}
         <button

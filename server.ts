@@ -1231,6 +1231,38 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // Public Contact Us form endpoint
+  app.post('/api/contact', (req, res) => {
+    const body = req.body ?? {};
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const email = typeof body.email === 'string' ? body.email.trim() : '';
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+
+    if (name.length < 2 || name.length > 100) {
+      res.status(400).json({ error: 'Please enter your name.' });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 160) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (message.length < 5 || message.length > 3000) {
+      res.status(400).json({ error: 'Please enter your message (at least 5 characters).' });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    db.prepare(
+      'INSERT INTO contact_messages (id, name, email, message, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(id, name, email, message, Date.now());
+
+    res.status(201).json({
+      ok: true,
+      id,
+      message: 'Message sent! Thank you for contacting Real Kenpoly Society.',
+    });
+  });
+
   app.get('/api/supabase/health', requireAuth, async (_req, res) => {
     const health = await checkSupabaseSchemaHealth();
     res.json(health);

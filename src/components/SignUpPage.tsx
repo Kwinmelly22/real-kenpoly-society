@@ -22,13 +22,15 @@ import type { User } from '../types';
 import { compressImageFile } from '../utils/imageCompress';
 import { fetchWithTimeout } from '../utils/network';
 import { BrandMark } from './BrandMark';
+import { SiteFooter, type LegalPageType } from './SiteFooter';
 
 interface SignUpPageProps {
   onSuccess: (token: string, user: User) => void;
   onGoToSignIn: () => void;
+  onOpenLegalPage?: (page: LegalPageType) => void;
 }
 
-export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
+export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpPageProps) {
   const [fullName, setFullName] = useState('');
   const [nickname, setNickname] = useState('');
   const [department, setDepartment] = useState('');
@@ -552,6 +554,8 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
             Sign In
           </button>
         </p>
+
+        {onOpenLegalPage && <SiteFooter compact onOpenLegalPage={onOpenLegalPage} />}
       </div>
     </div>
   );

@@ -2,8 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { deleteUser, onAuthStateChanged, signOut } from 'firebase/auth';
 import { BrandMark } from './components/BrandMark';
 import { HomePage } from './components/HomePage';
+import { LegalInfoPage } from './components/LegalInfoPage';
 import { SignInPage } from './components/SignInPage';
 import { SignUpPage } from './components/SignUpPage';
+import {
+  SiteFooter,
+  getLegalPageFromPath,
+  getPathForLegalPage,
+  type LegalPageType,
+} from './components/SiteFooter';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import {
   deleteUserFromFirestore,
@@ -35,12 +42,39 @@ function readInitialTheme(): ThemeMode {
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>('signup');
+  const [publicLegalPage, setPublicLegalPage] = useState<LegalPageType | null>(() =>
+    getLegalPageFromPath(window.location.pathname),
+  );
   const [checkingSession, setCheckingSession] = useState(true);
   const [signInNotice, setSignInNotice] = useState('');
   const [token, setToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const isAuthenticatedRef = useRef(false);
+
+  const openPublicLegalPage = useCallback((page: LegalPageType) => {
+    setPublicLegalPage(page);
+    const nextPath = getPathForLegalPage(page);
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState(null, '', nextPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const closePublicLegalPage = useCallback(() => {
+    setPublicLegalPage(null);
+    if (getLegalPageFromPath(window.location.pathname)) {
+      window.history.pushState(null, '', '/');
+    }
+  }, []);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setPublicLegalPage(getLegalPageFromPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -195,7 +229,7 @@ export default function App() {
           }
         });
       } catch {
-        // If Firebase API key secret isn't set yet, gracefully fall back to persisted session check
+        // If Firebase init fails, gracefully fall back to persisted session check
         await restoreSessionFromBackendOrFirebase(null);
       }
     })();
@@ -247,6 +281,7 @@ export default function App() {
       setTheme(user.theme);
     }
     setSignInNotice('');
+    setPublicLegalPage(null);
     void savePersistedSession(nextToken, user);
     setScreen('welcome');
   }, []);
@@ -259,6 +294,7 @@ export default function App() {
       setTheme(user.theme);
     }
     setSignInNotice('');
+    setPublicLegalPage(null);
     void savePersistedSession(nextToken, user);
     setScreen('welcome');
   }, []);
@@ -283,7 +319,11 @@ export default function App() {
     setToken(null);
     setCurrentUser(null);
     setSignInNotice('');
+    setPublicLegalPage(null);
     setScreen('signin');
+    if (getLegalPageFromPath(window.location.pathname)) {
+      window.history.pushState(null, '', '/');
+    }
     await clearPersistedSession().catch(() => {});
     try {
       const { auth } = await initFirebase();
@@ -311,7 +351,11 @@ export default function App() {
     setToken(null);
     setCurrentUser(null);
     setSignInNotice('');
+    setPublicLegalPage(null);
     setScreen('signup');
+    if (getLegalPageFromPath(window.location.pathname)) {
+      window.history.pushState(null, '', '/');
+    }
     await clearPersistedSession().catch(() => {});
     try {
       const { auth } = await initFirebase();
@@ -326,6 +370,23 @@ export default function App() {
       // Ignore Firebase delete cleanup error
     }
   }, []);
+
+  // Public standalone About Us / Contact Us / Privacy Policy access (for crawlers & logged-out visitors)
+  if (publicLegalPage && screen !== 'home') {
+    return (
+      <div className="min-h-screen bg-[#FAF8FF] dark:bg-[#0D0B14] py-6 px-4 sm:px-6 lg:px-8">
+        <div className="w-full max-w-2xl mx-auto">
+          <LegalInfoPage
+            page={publicLegalPage}
+            standalone
+            onBack={closePublicLegalPage}
+            onSelectPage={openPublicLegalPage}
+          />
+          <SiteFooter activePage={publicLegalPage} onOpenLegalPage={openPublicLegalPage} />
+        </div>
+      </div>
+    );
+  }
 
   if (checkingSession) {
     return (
@@ -346,6 +407,7 @@ export default function App() {
           setSignInNotice('');
           setScreen('signin');
         }}
+        onOpenLegalPage={openPublicLegalPage}
       />
     );
   }
@@ -359,6 +421,7 @@ export default function App() {
           setSignInNotice('');
           setScreen('signup');
         }}
+        onOpenLegalPage={openPublicLegalPage}
       />
     );
   }
@@ -378,6 +441,7 @@ export default function App() {
         user={currentUser}
         token={token}
         theme={theme}
+        initialLegalPage={publicLegalPage}
         onToggleTheme={handleToggleTheme}
         onUserUpdated={handleUserUpdated}
         onSignOut={handleSignOut}
@@ -390,6 +454,7 @@ export default function App() {
     <SignInPage
       onSuccess={handleSignInSuccess}
       onGoToSignUp={() => setScreen('signup')}
+      onOpenLegalPage={openPublicLegalPage}
     />
   );
 }

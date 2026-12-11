@@ -51,6 +51,13 @@ import { ProfilePage } from './ProfilePage';
 import { RealGistPage } from './RealGistPage';
 import { SchoolUpdatesPage } from './SchoolUpdatesPage';
 import { SettingsPage } from './SettingsPage';
+import { LegalInfoPage } from './LegalInfoPage';
+import {
+  SiteFooter,
+  getLegalPageFromPath,
+  getPathForLegalPage,
+  type LegalPageType,
+} from './SiteFooter';
 import { StatusBar } from './StatusBar';
 import { StatusViewerModal } from './StatusViewerModal';
 
@@ -73,6 +80,7 @@ type SubView =
   | { type: 'artist-meet'; artistId?: string | null }
   | { type: 'notifications' }
   | { type: 'post'; postId: string }
+  | { type: 'legal'; page: LegalPageType }
   | null;
 
 interface HomePageProps {
@@ -83,6 +91,7 @@ interface HomePageProps {
   onUserUpdated: (updated: User) => void;
   onSignOut: () => void;
   onAccountDeleted: () => void;
+  initialLegalPage?: LegalPageType | null;
 }
 
 export function HomePage({
@@ -93,9 +102,12 @@ export function HomePage({
   onUserUpdated,
   onSignOut,
   onAccountDeleted,
+  initialLegalPage = null,
 }: HomePageProps) {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
-  const [subViewStack, setSubViewStack] = useState<Exclude<SubView, null>[]>([]);
+  const [subViewStack, setSubViewStack] = useState<Exclude<SubView, null>[]>(() =>
+    initialLegalPage ? [{ type: 'legal', page: initialLegalPage }] : [],
+  );
   const [posts, setPosts] = useState<Post[]>([]);
   const [sponsoredMarkets, setSponsoredMarkets] = useState<MarketplaceItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -367,27 +379,91 @@ export function HomePage({
     };
   }, [searchQuery, token]);
 
+  const openLegalPage = useCallback((page: LegalPageType, replace = false) => {
+    const targetPath = getPathForLegalPage(page);
+    if (window.location.pathname !== targetPath) {
+      if (replace) {
+        window.history.replaceState(null, '', targetPath);
+      } else {
+        window.history.pushState(null, '', targetPath);
+      }
+    }
+    setSubViewStack((prev) => {
+      const top = prev[prev.length - 1];
+      if (top?.type === 'legal') {
+        if (top.page === page) return prev;
+        return [...prev.slice(0, -1), { type: 'legal', page }];
+      }
+      return [...prev, { type: 'legal', page }];
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const legalFromUrl = getLegalPageFromPath(window.location.pathname);
+      if (legalFromUrl) {
+        setSubViewStack((prev) => {
+          const top = prev[prev.length - 1];
+          if (top?.type === 'legal') {
+            if (top.page === legalFromUrl) return prev;
+            return [...prev.slice(0, -1), { type: 'legal', page: legalFromUrl }];
+          }
+          return [...prev, { type: 'legal', page: legalFromUrl }];
+        });
+      } else {
+        setSubViewStack((prev) => prev.filter((item) => item.type !== 'legal'));
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  function resetLegalUrlIfNeeded() {
+    if (getLegalPageFromPath(window.location.pathname) !== null) {
+      window.history.pushState(null, '', '/');
+    }
+  }
+
   function selectTab(tab: NavTab) {
+    resetLegalUrlIfNeeded();
     setActiveTab(tab);
     setSubViewStack([]);
   }
 
   function pushSubView(view: Exclude<SubView, null>) {
+    if (view.type !== 'legal') {
+      resetLegalUrlIfNeeded();
+    }
     setSubViewStack((prev) => [...prev, view]);
   }
 
   function openMessagesPage() {
     if (currentSubView?.type === 'chat' && currentSubView.partner === null) return;
+    resetLegalUrlIfNeeded();
     setSubViewStack([{ type: 'chat', partner: null }]);
   }
 
   function openNotificationsPage() {
     if (currentSubView?.type === 'notifications') return;
+    resetLegalUrlIfNeeded();
     setSubViewStack([{ type: 'notifications' }]);
   }
 
   function popSubView() {
-    setSubViewStack((prev) => prev.slice(0, -1));
+    setSubViewStack((prev) => {
+      const next = prev.slice(0, -1);
+      const nextTop = next[next.length - 1];
+      if (nextTop?.type === 'legal') {
+        const targetPath = getPathForLegalPage(nextTop.page);
+        if (window.location.pathname !== targetPath) {
+          window.history.replaceState(null, '', targetPath);
+        }
+      } else if (getLegalPageFromPath(window.location.pathname) !== null) {
+        window.history.pushState(null, '', '/');
+      }
+      return next;
+    });
   }
 
   function openUserProfile(targetUserId: string) {
@@ -529,8 +605,19 @@ export function HomePage({
             onToggleTheme={onToggleTheme}
             onOpenBlockedUsers={() => pushSubView({ type: 'blocked-users' })}
             onOpenOwnerDashboard={() => pushSubView({ type: 'owner-dashboard' })}
+            onOpenLegalPage={(page) => openLegalPage(page)}
             onLogOut={onSignOut}
             onAccountDeleted={onAccountDeleted}
+          />
+        );
+      }
+
+      if (currentSubView.type === 'legal') {
+        return (
+          <LegalInfoPage
+            page={currentSubView.page}
+            onBack={popSubView}
+            onSelectPage={(page) => openLegalPage(page, true)}
           />
         );
       }
@@ -1209,6 +1296,10 @@ export function HomePage({
         {/* Center Main Content */}
         <main className="w-full max-w-[560px] mx-auto pb-24 lg:pb-10 lg:py-6">
           {renderMainContent()}
+          <SiteFooter
+            activePage={currentSubView?.type === 'legal' ? currentSubView.page : null}
+            onOpenLegalPage={(page) => openLegalPage(page)}
+          />
         </main>
 
         {/* Desktop Right Account Panel */}

@@ -21,14 +21,21 @@ import { supabase } from '../lib/supabase';
 import type { User } from '../types';
 import { fetchWithTimeout, withTimeout } from '../utils/network';
 import { BrandMark } from './BrandMark';
+import { SiteFooter, type LegalPageType } from './SiteFooter';
 
 interface SignInPageProps {
   notice?: string;
   onSuccess: (token: string, user: User) => void;
   onGoToSignUp: () => void;
+  onOpenLegalPage?: (page: LegalPageType) => void;
 }
 
-export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps) {
+export function SignInPage({
+  notice,
+  onSuccess,
+  onGoToSignUp,
+  onOpenLegalPage,
+}: SignInPageProps) {
   const [nickname, setNickname] = useState('');
   const [pin, setPin] = useState('');
   const [showPin, setShowPin] = useState(false);
@@ -528,6 +535,8 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
             Create Account
           </button>
         </p>
+
+        {onOpenLegalPage && <SiteFooter compact onOpenLegalPage={onOpenLegalPage} />}
       </div>
     </div>
   );
