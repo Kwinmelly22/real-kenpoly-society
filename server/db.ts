@@ -537,6 +537,10 @@ if (!userColSet.has('theme')) {
 if (!userColSet.has('last_seen_at')) {
   db.exec('ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0');
 }
+if (!userColSet.has('firebase_uid')) {
+  db.exec('ALTER TABLE users ADD COLUMN firebase_uid TEXT');
+}
+db.exec('CREATE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid)');
 
 // Ensure posts, comments, messages, and group_messages have media_urls column
 const postColumns = db.prepare('PRAGMA table_info(posts)').all() as Array<{ name: string }>;

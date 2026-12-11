@@ -1,12 +1,23 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { ArrowLeft, Check, Copy, Eye, EyeOff } from 'lucide-react';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  updatePassword,
+  updateProfile,
+} from 'firebase/auth';
+import { ArrowLeft, Eye, EyeOff } from 'lucide-react';
 import { isValidPin } from '../constants/kenpoly';
 import {
-  SUPABASE_PROFILES_SETUP_SQL,
-  findProfileByNickname,
-  isSupabaseTableMissingError,
-  supabase,
-} from '../lib/supabase';
+  checkNicknameExistsInFirestore,
+  getUserFromFirestore,
+  initFirebase,
+  legacyPinToFirebasePassword,
+  nicknameToAuthEmail,
+  pinToFirebasePassword,
+  saveUserToFirestore,
+  setInteractiveAuthInProgress,
+} from '../lib/firebase';
+import { supabase } from '../lib/supabase';
 import type { User } from '../types';
 import { fetchWithTimeout, withTimeout } from '../utils/network';
 import { BrandMark } from './BrandMark';
@@ -24,10 +35,8 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
   const [error, setError] = useState('');
   const [localNotice, setLocalNotice] = useState(notice || '');
   const [submitting, setSubmitting] = useState(false);
-  const [showSqlSetup, setShowSqlSetup] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
 
-  // Forgot PIN? Reset state
+  // Forgot PIN? Reset state (Nickname + PIN only, no email)
   const [resetMode, setResetMode] = useState(false);
   const [resetNickname, setResetNickname] = useState('');
   const [newPin, setNewPin] = useState('');
@@ -40,70 +49,189 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
     setLocalNotice(notice || '');
   }, [notice]);
 
-  async function handleCopySql() {
-    try {
-      await navigator.clipboard.writeText(SUPABASE_PROFILES_SETUP_SQL);
-      setCopiedSql(true);
-      window.setTimeout(() => setCopiedSql(false), 2000);
-    } catch {
-      // Clipboard blocked
-    }
-  }
-
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
     setLocalNotice('');
-    setShowSqlSetup(false);
 
     const trimmedNick = nickname.trim();
     if (!trimmedNick) {
-      setError('Nickname not found, create account');
+      setError('Account no exist, please Create Account first');
       return;
     }
 
     if (!isValidPin(pin)) {
-      setError('Wrong PIN for this nickname');
+      setError('PIN must be at least 6 digits.');
       return;
     }
 
     setSubmitting(true);
+    setInteractiveAuthInProgress(true);
     try {
-      // 1. Check nickname case-insensitively against Supabase profiles table (5s timeout)
-      const lookup = await findProfileByNickname(trimmedNick);
-      if (lookup.tableMissing) {
-        setShowSqlSetup(true);
-        setError('Please create the "profiles" table in Supabase SQL Editor first.');
-        return;
+      const { auth } = await initFirebase();
+      const syntheticEmail = nicknameToAuthEmail(trimmedNick);
+      const firebasePassword = pinToFirebasePassword(pin);
+
+      let fbUser: import('firebase/auth').User | null = null;
+      try {
+        const cred = await signInWithEmailAndPassword(auth, syntheticEmail, firebasePassword);
+        fbUser = cred.user;
+      } catch (fbErr) {
+        const code = (fbErr as { code?: string })?.code || '';
+
+        if (code === 'auth/user-not-found') {
+          setError('Account no exist, please Create Account first');
+          return;
+        }
+
+        // Silent compatibility fallback if account was created with legacy prefix
+        if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+          try {
+            const legacyPrefixedCred = await signInWithEmailAndPassword(
+              auth,
+              syntheticEmail,
+              legacyPinToFirebasePassword(pin),
+            );
+            fbUser = legacyPrefixedCred.user;
+            await updatePassword(fbUser, firebasePassword).catch(() => {});
+          } catch {
+            // Continue checking legacy DB / existence
+          }
+        }
+
+        if (!fbUser) {
+          if (code === 'auth/wrong-password') {
+            setError('Wrong PIN for this nickname');
+            return;
+          }
+
+          if (code === 'auth/invalid-credential') {
+            const [legacyRes, existsInFirestore, backendCheck] = await Promise.all([
+              fetchWithTimeout(
+                '/api/auth/verify-legacy-credentials',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ nickname: trimmedNick, pin }),
+                },
+                6000,
+              ).catch(() => null),
+              checkNicknameExistsInFirestore(trimmedNick),
+              fetchWithTimeout(
+                `/api/auth/check-nickname?nickname=${encodeURIComponent(trimmedNick)}`,
+                {},
+                5000,
+              )
+                .then((r) => r.json().catch(() => ({ exists: false })))
+                .catch(() => ({ exists: false })),
+            ]);
+
+            if (legacyRes) {
+              const legacyData = (await legacyRes.json().catch(() => ({}))) as {
+                status?: string;
+                error?: string;
+                user?: {
+                  fullName?: string;
+                  nickname?: string;
+                  department?: string;
+                  level?: string;
+                  profilePhoto?: string | null;
+                };
+              };
+
+              if (!legacyRes.ok) {
+                setError(legacyData.error || 'Too many failed attempts. Please wait a moment.');
+                return;
+              }
+
+              if (legacyData.status === 'legacy_match' && legacyData.user) {
+                const createdCred = await createUserWithEmailAndPassword(
+                  auth,
+                  syntheticEmail,
+                  firebasePassword,
+                );
+                fbUser = createdCred.user;
+                const canonicalNick = legacyData.user.nickname || trimmedNick;
+                await updateProfile(fbUser, { displayName: canonicalNick }).catch(() => {});
+                await saveUserToFirestore(fbUser.uid, {
+                  uid: fbUser.uid,
+                  nickname: canonicalNick,
+                  nicknameLower: canonicalNick.toLowerCase(),
+                  fullName: legacyData.user.fullName || canonicalNick,
+                  department: legacyData.user.department || '',
+                  level: legacyData.user.level || '',
+                  profilePhoto: legacyData.user.profilePhoto ?? null,
+                });
+              } else if (
+                legacyData.status === 'wrong_pin' ||
+                legacyData.status === 'already_migrated' ||
+                existsInFirestore ||
+                Boolean((backendCheck as { exists?: boolean }).exists)
+              ) {
+                setError('Wrong PIN for this nickname');
+                return;
+              } else {
+                setError('Account no exist, please Create Account first');
+                return;
+              }
+            } else if (
+              existsInFirestore ||
+              Boolean((backendCheck as { exists?: boolean }).exists)
+            ) {
+              setError('Wrong PIN for this nickname');
+              return;
+            } else {
+              setError('Account no exist, please Create Account first');
+              return;
+            }
+          } else {
+            throw fbErr;
+          }
+        }
       }
-      if (lookup.errorMessage) {
-        setError(lookup.errorMessage);
-        return;
-      }
-      if (!lookup.profile) {
-        setError('Nickname not found, create account');
-        return;
-      }
-      if (String(lookup.profile.pin) !== pin) {
-        setError('Wrong PIN for this nickname');
+
+      if (!fbUser) {
+        setError('Could not sign in. Please try again.');
         return;
       }
 
-      // 2. Create persistent HttpOnly session cookie + hydrate local DB user
+      const [idToken, fsProfile] = await Promise.all([
+        fbUser.getIdToken(),
+        getUserFromFirestore(fbUser.uid),
+      ]);
+
+      // Ensure Firestore "users" document exists on login as well
+      if (!fsProfile) {
+        await saveUserToFirestore(fbUser.uid, {
+          uid: fbUser.uid,
+          nickname: trimmedNick,
+          nicknameLower: trimmedNick.toLowerCase(),
+        });
+      }
+
       const res = await fetchWithTimeout(
-        '/api/auth/supabase-session',
+        '/api/auth/firebase-session',
         {
           method: 'POST',
           credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ nickname: trimmedNick, pin }),
+          body: JSON.stringify({
+            idToken,
+            firebaseUid: fbUser.uid,
+            email: fbUser.email,
+            nickname: fsProfile?.nickname || trimmedNick,
+            fullName: fsProfile?.fullName,
+            department: fsProfile?.department,
+            level: fsProfile?.level,
+            profilePhoto: fsProfile?.profilePhoto,
+            pin,
+          }),
         },
-        5000,
+        8000,
       );
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.token || !data.user) {
-        if (data.tableMissing) setShowSqlSetup(true);
         setError(
           typeof data.error === 'string' ? data.error : 'Could not sign in. Please try again.',
         );
@@ -114,6 +242,7 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
+      setInteractiveAuthInProgress(false);
       setSubmitting(false);
     }
   }
@@ -121,15 +250,14 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
   async function handleResetPinSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
-    setShowSqlSetup(false);
 
     const trimmedNick = resetNickname.trim();
     if (!trimmedNick) {
-      setError('Nickname not found, create account');
+      setError('Account no exist, please Create Account first');
       return;
     }
     if (!isValidPin(newPin)) {
-      setError('New PIN must be exactly 4 digits.');
+      setError('New PIN must be at least 6 digits.');
       return;
     }
     if (newPin !== confirmNewPin) {
@@ -139,39 +267,16 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
 
     setResetBusy(true);
     try {
-      // 1. Find user case-insensitively in Supabase profiles
-      const lookup = await findProfileByNickname(trimmedNick);
-      if (lookup.tableMissing) {
-        setShowSqlSetup(true);
-        setError('Please create the "profiles" table in Supabase SQL Editor first.');
-        return;
-      }
-      if (lookup.errorMessage) {
-        setError(lookup.errorMessage);
-        return;
-      }
-      if (!lookup.profile) {
-        setError('Nickname not found, create account');
-        return;
-      }
-
-      // 2. Update PIN in Supabase profiles
       const { error: updateErr } = await withTimeout(
-        supabase.from('profiles').update({ pin: newPin }).eq('id', lookup.profile.id),
+        supabase.from('profiles').update({ pin: newPin }).ilike('nickname', trimmedNick),
         5000,
       );
 
       if (updateErr) {
-        if (isSupabaseTableMissingError(updateErr)) {
-          setShowSqlSetup(true);
-          setError('Please create the "profiles" table in Supabase SQL Editor first.');
-          return;
-        }
-        setError(updateErr.message || 'Could not update PIN in Supabase.');
+        setError(updateErr.message || 'Could not update PIN.');
         return;
       }
 
-      // 3. Sync PIN hash in backend DB if present
       await fetchWithTimeout(
         '/api/auth/reset-pin',
         {
@@ -182,12 +287,12 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
         5000,
       ).catch(() => {});
 
-      setNickname(lookup.profile.nickname);
+      setNickname(trimmedNick);
       setPin('');
       setNewPin('');
       setConfirmNewPin('');
       setResetMode(false);
-      setLocalNotice('PIN updated successfully. Sign in with your new PIN.');
+      setLocalNotice('PIN updated. Sign in with your Nickname and PIN.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
@@ -206,7 +311,7 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
             Real Kenpoly Society
           </h1>
           <p className="text-sm text-[#5B4B75] dark:text-[#B8AECB] mt-1">
-            {resetMode ? 'Reset Your 4-Digit PIN' : 'Welcome Back'}
+            {resetMode ? 'Reset Your PIN' : 'Welcome Back'}
           </p>
         </div>
 
@@ -225,27 +330,6 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
             className="mb-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#F5F3FF] dark:bg-[#231B36] px-4 py-3 text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD]"
           >
             {error}
-          </div>
-        )}
-
-        {showSqlSetup && (
-          <div className="mb-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-bold text-[#2E1065] dark:text-white">
-                Run in Supabase SQL Editor:
-              </p>
-              <button
-                type="button"
-                onClick={handleCopySql}
-                className="min-h-[32px] px-2.5 rounded-lg bg-[#6D28D9] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-              >
-                {copiedSql ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedSql ? 'Copied' : 'Copy SQL'}</span>
-              </button>
-            </div>
-            <pre className="text-[10px] leading-snug text-[#4B4458] dark:text-[#D0C7E2] overflow-x-auto whitespace-pre-wrap">
-              {SUPABASE_PROFILES_SETUP_SQL}
-            </pre>
           </div>
         )}
 
@@ -272,20 +356,20 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
 
             <div>
               <label htmlFor="reset-new-pin" className="block text-sm font-semibold text-[#2E1065] dark:text-white mb-1.5">
-                New PIN (4 digits)
+                New PIN (min 6 digits)
               </label>
               <div className="relative">
                 <input
                   id="reset-new-pin"
                   type={showNewPin ? 'text' : 'password'}
                   inputMode="numeric"
-                  maxLength={4}
+                  maxLength={12}
                   required
                   autoComplete="new-password"
-                  placeholder="Enter new 4-digit PIN"
+                  placeholder="Min 6 digits"
                   value={newPin}
                   onChange={(e) => {
-                    setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    setNewPin(e.target.value.replace(/\D/g, '').slice(0, 12));
                     setError('');
                   }}
                   className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 py-2.5 text-sm text-[#1E1035] dark:text-white tracking-widest placeholder:tracking-normal placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
@@ -310,13 +394,13 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
                   id="reset-confirm-pin"
                   type={showConfirmNewPin ? 'text' : 'password'}
                   inputMode="numeric"
-                  maxLength={4}
+                  maxLength={12}
                   required
                   autoComplete="new-password"
-                  placeholder="Re-enter new 4-digit PIN"
+                  placeholder="Re-enter new PIN"
                   value={confirmNewPin}
                   onChange={(e) => {
-                    setConfirmNewPin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    setConfirmNewPin(e.target.value.replace(/\D/g, '').slice(0, 12));
                     setError('');
                   }}
                   className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 py-2.5 text-sm text-[#1E1035] dark:text-white tracking-widest placeholder:tracking-normal placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
@@ -354,7 +438,7 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
           </form>
         ) : (
           <form onSubmit={handleSubmit} noValidate className="space-y-4">
-            {/* Nickname */}
+            {/* Nickname ONLY (no email field) */}
             <div>
               <label htmlFor="signin-nickname" className="block text-sm font-semibold text-[#2E1065] dark:text-white mb-1.5">
                 Nickname
@@ -384,13 +468,13 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
                   id="signin-pin"
                   type={showPin ? 'text' : 'password'}
                   inputMode="numeric"
-                  maxLength={4}
+                  maxLength={12}
                   required
                   autoComplete="current-password"
-                  placeholder="4-digit PIN"
+                  placeholder="Enter PIN (min 6 digits)"
                   value={pin}
                   onChange={(e) => {
-                    const digitsOnly = e.target.value.replace(/\D/g, '').slice(0, 4);
+                    const digitsOnly = e.target.value.replace(/\D/g, '').slice(0, 12);
                     setPin(digitsOnly);
                     setError('');
                   }}
@@ -414,7 +498,6 @@ export function SignInPage({ notice, onSuccess, onGoToSignUp }: SignInPageProps)
                     setConfirmNewPin('');
                     setError('');
                     setLocalNotice('');
-                    setShowSqlSetup(false);
                     setResetMode(true);
                   }}
                   className="min-h-[36px] px-1 text-xs font-semibold text-[#6D28D9] dark:text-[#C4B5FD] hover:text-[#4C1D95] underline underline-offset-2 cursor-pointer"

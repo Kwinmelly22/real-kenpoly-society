@@ -218,8 +218,8 @@ export function SettingsPage({
   async function handleVerifyDeletePin(e: FormEvent) {
     e.preventDefault();
     setDeleteError('');
-    if (!/^\d{4}$/.test(deletePin)) {
-      setDeleteError('Please enter your 4-digit PIN.');
+    if (!/^\d{6,12}$/.test(deletePin)) {
+      setDeleteError('Please enter your PIN (min 6 digits).');
       return;
     }
 
@@ -535,7 +535,7 @@ export function SettingsPage({
           >
             <h2 className="font-display text-lg font-bold text-red-600">Delete Account</h2>
             <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">
-              Enter your 4-digit PIN to continue.
+              Enter your PIN to continue.
             </p>
 
             {deleteError && (
@@ -551,12 +551,12 @@ export function SettingsPage({
               <input
                 type={showDeletePin ? 'text' : 'password'}
                 inputMode="numeric"
-                maxLength={4}
+                maxLength={12}
                 required
-                placeholder="Enter 4-digit PIN"
+                placeholder="Enter PIN (min 6 digits)"
                 value={deletePin}
                 onChange={(e) => {
-                  setDeletePin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                  setDeletePin(e.target.value.replace(/\D/g, '').slice(0, 12));
                   setDeleteError('');
                 }}
                 className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 py-2.5 text-sm text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-red-600"

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { updatePassword, updateProfile } from 'firebase/auth';
 import { ArrowLeft, Camera, Crown, Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import {
   KENPOLY_DEPARTMENTS,
@@ -6,6 +7,11 @@ import {
   isValidNickname,
   isValidPin,
 } from '../constants/kenpoly';
+import {
+  initFirebase,
+  pinToFirebasePassword,
+  saveUserToFirestore,
+} from '../lib/firebase';
 import type { User } from '../types';
 import { fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
@@ -140,7 +146,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
     const wantsPinChange = Boolean(oldPin || newPin || confirmNewPin);
     if (wantsPinChange) {
       if (!isValidPin(oldPin) || !isValidPin(newPin) || !isValidPin(confirmNewPin)) {
-        setError('All PIN fields must be 4 digits when changing your PIN.');
+        setError('All PIN fields must be at least 6 digits when changing your PIN.');
         return;
       }
       if (newPin !== confirmNewPin) {
@@ -185,6 +191,33 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           setError(msg);
         }
         return;
+      }
+
+      // Sync updated profile metadata & PIN to Firebase Auth + Firestore if signed in
+      try {
+        const { auth } = await initFirebase();
+        const fbUser = auth.currentUser;
+        if (fbUser) {
+          const savedUser = data.user as User;
+          if (savedUser.nickname !== fbUser.displayName) {
+            await updateProfile(fbUser, { displayName: savedUser.nickname }).catch(() => {});
+          }
+          if (wantsPinChange && newPin) {
+            await updatePassword(fbUser, pinToFirebasePassword(newPin)).catch(() => {});
+          }
+          void saveUserToFirestore(fbUser.uid, {
+            uid: fbUser.uid,
+            nickname: savedUser.nickname,
+            nicknameLower: savedUser.nickname.toLowerCase(),
+            fullName: savedUser.fullName,
+            department: savedUser.department,
+            level: savedUser.level,
+            profilePhoto: savedUser.profilePhoto,
+            bio: savedUser.bio,
+          });
+        }
+      } catch {
+        // Non-blocking Firebase profile sync
       }
 
       onSaved(data.user as User);
@@ -358,10 +391,10 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
                 id="edit-old-pin"
                 type={showOldPin ? 'text' : 'password'}
                 inputMode="numeric"
-                maxLength={4}
-                placeholder="Enter current 4-digit PIN"
+                maxLength={12}
+                placeholder="Enter current PIN"
                 value={oldPin}
-                onChange={(e) => setOldPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                onChange={(e) => setOldPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
                 className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-sm text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
               <button
@@ -384,10 +417,10 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
                 id="edit-new-pin"
                 type={showNewPin ? 'text' : 'password'}
                 inputMode="numeric"
-                maxLength={4}
-                placeholder="Enter new 4-digit PIN"
+                maxLength={12}
+                placeholder="Enter new PIN (min 6 digits)"
                 value={newPin}
-                onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
                 className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-sm text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
               <button
@@ -410,10 +443,10 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
                 id="edit-confirm-pin"
                 type={showConfirmNewPin ? 'text' : 'password'}
                 inputMode="numeric"
-                maxLength={4}
-                placeholder="Re-enter new 4-digit PIN"
+                maxLength={12}
+                placeholder="Re-enter new PIN"
                 value={confirmNewPin}
-                onChange={(e) => setConfirmNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                onChange={(e) => setConfirmNewPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
                 className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-sm text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
               <button

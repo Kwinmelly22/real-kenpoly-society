@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { deleteUser, onAuthStateChanged, signOut } from 'firebase/auth';
 import { BrandMark } from './components/BrandMark';
 import { HomePage } from './components/HomePage';
 import { SignInPage } from './components/SignInPage';
 import { SignUpPage } from './components/SignUpPage';
 import { WelcomeScreen } from './components/WelcomeScreen';
-import { supabase, verifyCrushAndAnonymousSupabase } from './lib/supabase';
+import {
+  deleteUserFromFirestore,
+  getUserFromFirestore,
+  initFirebase,
+  isInteractiveAuthInProgress,
+} from './lib/firebase';
+import { verifyCrushAndAnonymousSupabase } from './lib/supabase';
 import type { ThemeMode, User } from './types';
 import {
   clearPersistedSession,
@@ -33,6 +40,7 @@ export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const isAuthenticatedRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -48,88 +56,153 @@ export default function App() {
     void verifyCrushAndAnonymousSupabase();
   }, []);
 
-  // Keep user logged in forever across refresh, closing browser, or server restarts until explicit logout
+  // Keep user logged in forever via Firebase onAuthStateChanged + persisted backend session until explicit logout
   useEffect(() => {
     let active = true;
+    let unsubscribeFirebase: (() => void) | null = null;
+    let initialResolved = false;
 
-    const { data: authSubscription } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (session?.access_token && active) {
-        void supabase.auth.getSession().catch(() => null);
+    const applyAuthenticatedSession = (nextToken: string, nextUser: User) => {
+      if (!active) return;
+      isAuthenticatedRef.current = true;
+      setToken(nextToken);
+      setCurrentUser(nextUser);
+      if (nextUser.theme === 'dark' || nextUser.theme === 'light') {
+        setTheme(nextUser.theme);
       }
-    });
+      void savePersistedSession(nextToken, nextUser);
+      setScreen('home');
+    };
 
-    (async () => {
+    const restoreSessionFromBackendOrFirebase = async (
+      fbUser: import('firebase/auth').User | null,
+    ) => {
       let saved: Awaited<ReturnType<typeof loadPersistedSession>> = null;
       try {
-        const [, persisted] = await Promise.all([
-          supabase.auth.getSession().catch(() => null),
-          loadPersistedSession().catch(() => null),
-        ]);
-        saved = persisted;
+        saved = await loadPersistedSession().catch(() => null);
 
-        const res = await fetchWithTimeout(
-          '/api/auth/me',
-          {
-            credentials: 'include',
-            headers: saved?.token ? { Authorization: `Bearer ${saved.token}` } : undefined,
-          },
-          5000,
-        );
+        if (saved?.token) {
+          const meRes = await fetchWithTimeout(
+            '/api/auth/me',
+            {
+              credentials: 'include',
+              headers: { Authorization: `Bearer ${saved.token}` },
+            },
+            5000,
+          ).catch(() => null);
 
-        if (res.ok) {
-          const data = await res.json().catch(() => ({}));
-          if (active && data.user && data.token) {
-            const nextToken = data.token as string;
-            const nextUser = data.user as User;
-            setToken(nextToken);
-            setCurrentUser(nextUser);
-            if (nextUser.theme === 'dark' || nextUser.theme === 'light') {
-              setTheme(nextUser.theme);
+          if (meRes && meRes.ok) {
+            const data = await meRes.json().catch(() => ({}));
+            if (active && data.user && data.token) {
+              applyAuthenticatedSession(data.token as string, data.user as User);
+              return;
             }
-            void savePersistedSession(nextToken, nextUser);
-            setScreen('home');
+          }
+
+          if (meRes && meRes.status === 401 && !fbUser) {
+            await clearPersistedSession().catch(() => {});
             return;
           }
         }
 
-        if (res.status === 401 && saved) {
-          // Session was explicitly logged out or account deleted
-          await clearPersistedSession().catch(() => {});
-          return;
+        // If Firebase user is logged in (onAuthStateChanged), seamlessly restore/create backend session!
+        if (fbUser) {
+          try {
+            const [idToken, fsProfile] = await Promise.all([
+              fbUser.getIdToken(),
+              getUserFromFirestore(fbUser.uid),
+            ]);
+            const emailNick = fbUser.email?.includes('@') ? fbUser.email.split('@')[0] : '';
+            const derivedNick = fsProfile?.nickname || fbUser.displayName || emailNick;
+            if (derivedNick) {
+              const fbRes = await fetchWithTimeout(
+                '/api/auth/firebase-session',
+                {
+                  method: 'POST',
+                  credentials: 'include',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    idToken,
+                    firebaseUid: fbUser.uid,
+                    email: fbUser.email,
+                    nickname: derivedNick,
+                    fullName: fsProfile?.fullName,
+                    department: fsProfile?.department,
+                    level: fsProfile?.level,
+                    profilePhoto: fsProfile?.profilePhoto,
+                  }),
+                },
+                8000,
+              );
+              const fbData = await fbRes.json().catch(() => ({}));
+              if (active && fbRes.ok && fbData.token && fbData.user) {
+                applyAuthenticatedSession(fbData.token as string, fbData.user as User);
+                return;
+              }
+            }
+          } catch {
+            // Fall through to saved offline cache if network is unreachable
+          }
         }
 
-        if (active && saved?.token && saved?.user) {
-          setToken(saved.token);
-          setCurrentUser(saved.user);
-          if (saved.user.theme === 'dark' || saved.user.theme === 'light') {
-            setTheme(saved.user.theme);
+        if (!fbUser) {
+          // Check cookie session as final fallback for pre-Firebase legacy sessions
+          const cookieRes = await fetchWithTimeout(
+            '/api/auth/me',
+            { credentials: 'include' },
+            5000,
+          ).catch(() => null);
+          if (cookieRes && cookieRes.ok) {
+            const data = await cookieRes.json().catch(() => ({}));
+            if (active && data.user && data.token) {
+              applyAuthenticatedSession(data.token as string, data.user as User);
+              return;
+            }
           }
-          setScreen('home');
+        }
+
+        if (active && saved?.token && saved?.user && fbUser) {
+          applyAuthenticatedSession(saved.token, saved.user);
         }
       } catch {
-        // Offline or 5s timeout: restore IndexedDB persistent session cleanly so user stays logged in
-        if (active && saved?.token && saved?.user) {
-          setToken(saved.token);
-          setCurrentUser(saved.user);
-          if (saved.user.theme === 'dark' || saved.user.theme === 'light') {
-            setTheme(saved.user.theme);
-          }
-          setScreen('home');
+        if (active && saved?.token && saved?.user && fbUser) {
+          applyAuthenticatedSession(saved.token, saved.user);
         }
       } finally {
-        if (active) setCheckingSession(false);
+        if (active) {
+          initialResolved = true;
+          setCheckingSession(false);
+        }
+      }
+    };
+
+    (async () => {
+      try {
+        const { auth } = await initFirebase();
+        if (!active) return;
+
+        unsubscribeFirebase = onAuthStateChanged(auth, (fbUser) => {
+          if (!active) return;
+          if (!initialResolved) {
+            void restoreSessionFromBackendOrFirebase(fbUser);
+            return;
+          }
+          // Avoid racing SignUpPage / SignInPage while avatar upload or legacy exchange is in flight
+          if (isInteractiveAuthInProgress()) return;
+
+          if (fbUser && !isAuthenticatedRef.current) {
+            void restoreSessionFromBackendOrFirebase(fbUser);
+          }
+        });
+      } catch {
+        // If Firebase API key secret isn't set yet, gracefully fall back to persisted session check
+        await restoreSessionFromBackendOrFirebase(null);
       }
     })();
 
-    const handleOnline = () => {
-      void supabase.auth.getSession().catch(() => null);
-    };
-    window.addEventListener('online', handleOnline);
-
     return () => {
       active = false;
-      authSubscription?.subscription?.unsubscribe();
-      window.removeEventListener('online', handleOnline);
+      if (unsubscribeFirebase) unsubscribeFirebase();
     };
   }, []);
 
@@ -167,6 +240,7 @@ export default function App() {
   );
 
   const handleSignUpSuccess = useCallback((nextToken: string, user: User) => {
+    isAuthenticatedRef.current = true;
     setToken(nextToken);
     setCurrentUser(user);
     if (user.theme === 'dark' || user.theme === 'light') {
@@ -178,6 +252,7 @@ export default function App() {
   }, []);
 
   const handleSignInSuccess = useCallback((nextToken: string, user: User) => {
+    isAuthenticatedRef.current = true;
     setToken(nextToken);
     setCurrentUser(user);
     if (user.theme === 'dark' || user.theme === 'light') {
@@ -204,12 +279,18 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     const activeToken = token;
+    isAuthenticatedRef.current = false;
     setToken(null);
     setCurrentUser(null);
     setSignInNotice('');
     setScreen('signin');
     await clearPersistedSession().catch(() => {});
-    await supabase.auth.signOut().catch(() => {});
+    try {
+      const { auth } = await initFirebase();
+      await signOut(auth);
+    } catch {
+      // Ignore Firebase signout error if unconfigured
+    }
     try {
       await fetchWithTimeout(
         '/api/auth/signout',
@@ -225,13 +306,25 @@ export default function App() {
     }
   }, [token]);
 
-  const handleAccountDeleted = useCallback(() => {
+  const handleAccountDeleted = useCallback(async () => {
+    isAuthenticatedRef.current = false;
     setToken(null);
     setCurrentUser(null);
     setSignInNotice('');
     setScreen('signup');
-    void clearPersistedSession().catch(() => {});
-    void supabase.auth.signOut().catch(() => {});
+    await clearPersistedSession().catch(() => {});
+    try {
+      const { auth } = await initFirebase();
+      if (auth.currentUser) {
+        const uid = auth.currentUser.uid;
+        await deleteUserFromFirestore(uid).catch(() => {});
+        await deleteUser(auth.currentUser).catch(async () => {
+          await signOut(auth).catch(() => {});
+        });
+      }
+    } catch {
+      // Ignore Firebase delete cleanup error
+    }
   }, []);
 
   if (checkingSession) {

@@ -1,5 +1,6 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { Camera, Check, Copy, Eye, EyeOff, X } from 'lucide-react';
+import { createUserWithEmailAndPassword, deleteUser, updateProfile } from 'firebase/auth';
+import { Camera, Eye, EyeOff, X } from 'lucide-react';
 import {
   KENPOLY_DEPARTMENTS,
   KENPOLY_LEVELS,
@@ -9,9 +10,14 @@ import {
   isValidPin,
 } from '../constants/kenpoly';
 import {
-  SUPABASE_PROFILES_SETUP_SQL,
-  findProfileByNickname,
-} from '../lib/supabase';
+  checkNicknameExistsInFirestore,
+  deleteUserFromFirestore,
+  initFirebase,
+  nicknameToAuthEmail,
+  pinToFirebasePassword,
+  saveUserToFirestore,
+  setInteractiveAuthInProgress,
+} from '../lib/firebase';
 import type { User } from '../types';
 import { compressImageFile } from '../utils/imageCompress';
 import { fetchWithTimeout } from '../utils/network';
@@ -41,8 +47,6 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
   const [pinMatchError, setPinMatchError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
-  const [showSqlSetup, setShowSqlSetup] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
 
   function handleNicknameChange(val: string) {
     setNickname(val);
@@ -55,7 +59,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
   }
 
   function handlePinChange(val: string) {
-    const digitsOnly = val.replace(/\D/g, '').slice(0, 4);
+    const digitsOnly = val.replace(/\D/g, '').slice(0, 12);
     setPin(digitsOnly);
     setError('');
     if (confirmPin && digitsOnly !== confirmPin) {
@@ -66,7 +70,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
   }
 
   function handleConfirmPinChange(val: string) {
-    const digitsOnly = val.replace(/\D/g, '').slice(0, 4);
+    const digitsOnly = val.replace(/\D/g, '').slice(0, 12);
     setConfirmPin(digitsOnly);
     setError('');
     if (digitsOnly && digitsOnly !== pin) {
@@ -106,23 +110,12 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
     }
   }
 
-  async function handleCopySql() {
-    try {
-      await navigator.clipboard.writeText(SUPABASE_PROFILES_SETUP_SQL);
-      setCopiedSql(true);
-      window.setTimeout(() => setCopiedSql(false), 2000);
-    } catch {
-      // Clipboard blocked
-    }
-  }
-
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (submittingRef.current) return;
     setError('');
     setNicknameError('');
     setPinMatchError('');
-    setShowSqlSetup(false);
 
     const trimmedName = fullName.trim();
     const trimmedNick = nickname.trim();
@@ -158,7 +151,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
     }
 
     if (!isValidPin(pin)) {
-      setError('PIN must be exactly 4 digits.');
+      setError('PIN must be at least 6 digits.');
       return;
     }
 
@@ -169,20 +162,67 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
 
     submittingRef.current = true;
     setSubmitting(true);
+    setInteractiveAuthInProgress(true);
+
+    let createdFirebaseUser: import('firebase/auth').User | null = null;
     try {
-      // 1. Check Supabase profiles table case-insensitively (5s timeout, non-blocking fallback if table exists)
-      const lookup = await findProfileByNickname(trimmedNick);
-      if (lookup.tableMissing) {
-        setShowSqlSetup(true);
-        setError('Please create the "profiles" table in Supabase SQL Editor first.');
-        return;
-      }
-      if (lookup.profile) {
-        setNicknameError('Nickname already taken');
+      // 1. Check nickname uniqueness against Firestore "users" & backend
+      const [existsInFirestore, backendCheck] = await Promise.all([
+        checkNicknameExistsInFirestore(trimmedNick),
+        fetchWithTimeout(
+          `/api/auth/check-nickname?nickname=${encodeURIComponent(trimmedNick)}`,
+          {},
+          5000,
+        )
+          .then((r) => r.json().catch(() => ({ exists: false })))
+          .catch(() => ({ exists: false })),
+      ]);
+
+      if (existsInFirestore || Boolean((backendCheck as { exists?: boolean }).exists)) {
+        setNicknameError('Nickname don already exist');
         return;
       }
 
-      // 2. Create account atomically on backend + upload avatar to Supabase 'avatars' bucket + upsert Supabase profiles + issue persistent session
+      // 2. Initialize Firebase and create Auth account with nickname.toLowerCase() + "@realkenpoly.app" and PIN as password
+      const { auth } = await initFirebase();
+      const syntheticEmail = nicknameToAuthEmail(trimmedNick);
+      const firebasePassword = pinToFirebasePassword(pin);
+
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, syntheticEmail, firebasePassword);
+        createdFirebaseUser = cred.user;
+      } catch (fbErr) {
+        const code = (fbErr as { code?: string })?.code || '';
+        const realMessage = fbErr instanceof Error ? fbErr.message : String(fbErr);
+        if (code === 'auth/email-already-in-use') {
+          setNicknameError('Nickname don already exist');
+          setError(realMessage);
+          return;
+        }
+        setError(realMessage);
+        return;
+      }
+
+      await updateProfile(createdFirebaseUser, { displayName: trimmedNick }).catch(() => {});
+
+      // 3. Save nickname & student details in Firestore collection "users"
+      await saveUserToFirestore(
+        createdFirebaseUser.uid,
+        {
+          uid: createdFirebaseUser.uid,
+          nickname: trimmedNick,
+          nicknameLower: trimmedNick.toLowerCase(),
+          fullName: trimmedName,
+          department,
+          level,
+          createdAt: Date.now(),
+        },
+        { throwOnError: true },
+      );
+
+      const idToken = await createdFirebaseUser.getIdToken();
+
+      // 4. Create account on app backend (preserves avatar upload, groups, chat, marketplace & all features)
       const profileId =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
@@ -190,6 +230,8 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
 
       const formData = new FormData();
       formData.append('id', profileId);
+      formData.append('firebaseUid', createdFirebaseUser.uid);
+      formData.append('idToken', idToken);
       formData.append('fullName', trimmedName);
       formData.append('nickname', trimmedNick);
       formData.append('department', department);
@@ -213,9 +255,17 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.token || !data.user) {
+        const rollbackUser = createdFirebaseUser;
+        createdFirebaseUser = null;
+        await deleteUserFromFirestore(rollbackUser.uid).catch(() => {});
+        await deleteUser(rollbackUser).catch(() => {});
+
         const msg = typeof data.error === 'string' ? data.error : 'Could not complete sign up.';
-        if (res.status === 409 || msg.toLowerCase().includes('nickname')) {
-          setNicknameError('Nickname already taken');
+        if (
+          res.status === 409 ||
+          msg.toLowerCase().includes('nickname')
+        ) {
+          setNicknameError('Nickname don already exist');
         } else if (msg.toLowerCase().includes('match')) {
           setPinMatchError(msg);
         } else {
@@ -224,10 +274,31 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
         return;
       }
 
+      // Sync final profilePhoto URL to Firestore "users" document
+      if ((data.user as User).profilePhoto) {
+        void saveUserToFirestore(createdFirebaseUser.uid, {
+          uid: createdFirebaseUser.uid,
+          nickname: trimmedNick,
+          nicknameLower: trimmedNick.toLowerCase(),
+          fullName: trimmedName,
+          department,
+          level,
+          profilePhoto: (data.user as User).profilePhoto,
+        });
+      }
+
+      createdFirebaseUser = null;
       onSuccess(data.token as string, data.user as User);
     } catch (err) {
+      if (createdFirebaseUser) {
+        const rollbackUser = createdFirebaseUser;
+        createdFirebaseUser = null;
+        await deleteUserFromFirestore(rollbackUser.uid).catch(() => {});
+        await deleteUser(rollbackUser).catch(() => {});
+      }
       setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
+      setInteractiveAuthInProgress(false);
       submittingRef.current = false;
       setSubmitting(false);
     }
@@ -252,27 +323,6 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
             className="mb-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#F5F3FF] dark:bg-[#231B36] px-4 py-3 text-sm font-medium text-[#5B21B6] dark:text-[#C4B5FD]"
           >
             {error}
-          </div>
-        )}
-
-        {showSqlSetup && (
-          <div className="mb-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-bold text-[#2E1065] dark:text-white">
-                Run in Supabase SQL Editor:
-              </p>
-              <button
-                type="button"
-                onClick={handleCopySql}
-                className="min-h-[32px] px-2.5 rounded-lg bg-[#6D28D9] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-              >
-                {copiedSql ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedSql ? 'Copied' : 'Copy SQL'}</span>
-              </button>
-            </div>
-            <pre className="text-[10px] leading-snug text-[#4B4458] dark:text-[#D0C7E2] overflow-x-auto whitespace-pre-wrap">
-              {SUPABASE_PROFILES_SETUP_SQL}
-            </pre>
           </div>
         )}
 
@@ -374,17 +424,17 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
           {/* 5. PIN */}
           <div>
             <label htmlFor="signup-pin" className="block text-sm font-semibold text-[#2E1065] dark:text-white mb-1.5">
-              PIN (4 digits)
+              PIN (min 6 digits)
             </label>
             <div className="relative">
               <input
                 id="signup-pin"
                 type={showPin ? 'text' : 'password'}
                 inputMode="numeric"
-                maxLength={4}
+                maxLength={12}
                 required
                 autoComplete="new-password"
-                placeholder="4-digit PIN"
+                placeholder="Min 6 digits"
                 value={pin}
                 onChange={(e) => handlePinChange(e.target.value)}
                 className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 py-2.5 text-sm text-[#1E1035] dark:text-white tracking-widest placeholder:tracking-normal placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
@@ -410,10 +460,10 @@ export function SignUpPage({ onSuccess, onGoToSignIn }: SignUpPageProps) {
                 id="signup-confirm-pin"
                 type={showConfirmPin ? 'text' : 'password'}
                 inputMode="numeric"
-                maxLength={4}
+                maxLength={12}
                 required
                 autoComplete="new-password"
-                placeholder="Re-enter 4-digit PIN"
+                placeholder="Re-enter PIN"
                 value={confirmPin}
                 onChange={(e) => handleConfirmPinChange(e.target.value)}
                 className={`w-full min-h-[46px] rounded-xl border pl-3.5 pr-12 py-2.5 text-sm text-[#1E1035] dark:text-white tracking-widest placeholder:tracking-normal placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:border-transparent ${

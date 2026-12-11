@@ -327,7 +327,7 @@ export async function upsertSqliteUserFromSupabaseProfile(p: Record<string, unkn
       : KENPOLY_DEPARTMENTS[0];
   const level =
     typeof p.level === 'string' && isValidLevel(p.level) ? p.level : KENPOLY_LEVELS[0];
-  const pinStr = typeof p.pin === 'string' && /^\d{4}$/.test(p.pin) ? p.pin : '0000';
+  const pinStr = typeof p.pin === 'string' && /^\d{6,12}$/.test(p.pin) ? p.pin : '000000';
   const pinHash = hashPin(pinStr);
   const profilePhoto =
     typeof p.profile_picture_url === 'string' && p.profile_picture_url

@@ -81,6 +81,59 @@ const MAX_POST_PHOTOS = 5;
 const MAX_EXTRA_CHANNEL_ADMINS = 6;
 const SESSION_COOKIE_NAME = 'kenpoly_session';
 
+const FIREBASE_PUBLIC_CONFIG = {
+  authDomain: 'realkenpolysociety-1a505.firebaseapp.com',
+  projectId: 'realkenpolysociety-1a505',
+  storageBucket: 'realkenpolysociety-1a505.firebasestorage.app',
+  messagingSenderId: '439609739504',
+  appId: '1:439609739504:web:0af007a46dd68ec2179a35',
+  measurementId: 'G-T1WGH4Y1PT',
+} as const;
+
+function getFirebaseApiKey(): string {
+  const key = process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '';
+  return typeof key === 'string' ? key.trim() : '';
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<{
+  uid: string;
+  email: string;
+  displayName: string;
+}> {
+  const apiKey = getFirebaseApiKey();
+  if (!apiKey) {
+    throw new Error('FIREBASE_API_KEY is not configured on the server.');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+        signal: controller.signal,
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      users?: Array<{ localId?: string; email?: string; displayName?: string }>;
+      error?: { message?: string };
+    };
+    if (!res.ok || !Array.isArray(data.users) || !data.users[0]?.localId) {
+      throw new Error(data.error?.message || 'Invalid Firebase session.');
+    }
+    const fbUser = data.users[0];
+    return {
+      uid: fbUser.localId!,
+      email: typeof fbUser.email === 'string' ? fbUser.email : '',
+      displayName: typeof fbUser.displayName === 'string' ? fbUser.displayName : '',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface SupabaseProfileRow {
   id: string;
   full_name?: string | null;
@@ -1183,6 +1236,137 @@ async function startServer() {
     res.json(health);
   });
 
+  // Serve public Firebase web config + runtime Secret FIREBASE_API_KEY (never hardcoded)
+  app.get('/api/firebase-config', (_req, res) => {
+    const apiKey = getFirebaseApiKey();
+    res.json({
+      apiKey,
+      ...FIREBASE_PUBLIC_CONFIG,
+      configured: Boolean(apiKey),
+    });
+  });
+
+  // Check if a nickname already exists across SQLite or Supabase
+  app.get('/api/auth/check-nickname', async (req, res) => {
+    const raw = typeof req.query.nickname === 'string' ? req.query.nickname.trim() : '';
+    const targetLower = raw.toLowerCase();
+    if (!targetLower) {
+      res.json({ exists: false });
+      return;
+    }
+
+    const existingLocal = db
+      .prepare('SELECT id FROM users WHERE nickname_lower = ?')
+      .get(targetLower) as { id: string } | undefined;
+    if (existingLocal) {
+      res.json({ exists: true });
+      return;
+    }
+
+    try {
+      const sbLookup = await fetchSupabaseProfileByNickname(raw);
+      if (sbLookup.profile) {
+        res.json({ exists: true });
+        return;
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+
+    res.json({ exists: false });
+  });
+
+  // Verify pre-Firebase legacy users so existing accounts transparently migrate onto Firebase Auth on sign-in
+  app.post('/api/auth/verify-legacy-credentials', async (req, res) => {
+    const body = req.body ?? {};
+    const nickname = typeof body.nickname === 'string' ? body.nickname.trim() : '';
+    const pin = typeof body.pin === 'string' ? body.pin : '';
+
+    if (!nickname || !isValidPin(pin)) {
+      res.json({ status: 'not_found' });
+      return;
+    }
+
+    const nicknameLower = nickname.toLowerCase();
+    const rateKey = `${req.ip}:${nicknameLower}`;
+    if (!checkSignInRateLimit(rateKey)) {
+      res.status(429).json({ error: 'Too many failed attempts. Please wait a few minutes and try again.' });
+      return;
+    }
+
+    const localRow = db
+      .prepare(
+        `SELECT id, full_name, nickname, department, level, pin_hash, firebase_uid, profile_photo
+         FROM users WHERE nickname_lower = ?`,
+      )
+      .get(nicknameLower) as
+      | {
+          id: string;
+          full_name: string;
+          nickname: string;
+          department: string;
+          level: string;
+          pin_hash: string;
+          firebase_uid: string | null;
+          profile_photo: string | null;
+        }
+      | undefined;
+
+    if (localRow) {
+      if (localRow.firebase_uid) {
+        recordFailedSignIn(rateKey);
+        res.json({ status: 'already_migrated' });
+        return;
+      }
+      if (!verifyPin(pin, localRow.pin_hash)) {
+        recordFailedSignIn(rateKey);
+        res.json({ status: 'wrong_pin' });
+        return;
+      }
+      clearFailedSignIn(rateKey);
+      res.json({
+        status: 'legacy_match',
+        user: {
+          id: localRow.id,
+          fullName: localRow.full_name,
+          nickname: localRow.nickname,
+          department: localRow.department,
+          level: localRow.level,
+          profilePhoto: localRow.profile_photo,
+        },
+      });
+      return;
+    }
+
+    try {
+      const sbLookup = await fetchSupabaseProfileByNickname(nickname);
+      if (sbLookup.profile) {
+        if (String(sbLookup.profile.pin) !== pin) {
+          recordFailedSignIn(rateKey);
+          res.json({ status: 'wrong_pin' });
+          return;
+        }
+        clearFailedSignIn(rateKey);
+        res.json({
+          status: 'legacy_match',
+          user: {
+            id: sbLookup.profile.id,
+            fullName: sbLookup.profile.full_name || sbLookup.profile.nickname,
+            nickname: sbLookup.profile.nickname,
+            department: sbLookup.profile.department,
+            level: sbLookup.profile.level,
+            profilePhoto: sbLookup.profile.profile_picture_url || null,
+          },
+        });
+        return;
+      }
+    } catch {
+      // Ignore Supabase network failures here
+    }
+
+    res.json({ status: 'not_found' });
+  });
+
   // Safe static serving for user-uploaded avatars, posts, and chat media
   app.get('/uploads/:filename', (req, res) => {
     const filename = req.params.filename;
@@ -1242,7 +1426,7 @@ async function startServer() {
 
     if (!isValidPin(pin)) {
       removeUploadedFile(req.file);
-      res.status(400).json({ error: 'PIN must be exactly 4 digits.' });
+      res.status(400).json({ error: 'PIN must be at least 6 digits.' });
       return;
     }
 
@@ -1259,7 +1443,7 @@ async function startServer() {
 
     if (existingLocal) {
       removeUploadedFile(req.file);
-      res.status(409).json({ error: 'Nickname already taken' });
+      res.status(409).json({ error: 'Nickname don already exist' });
       return;
     }
 
@@ -1268,11 +1452,27 @@ async function startServer() {
       const sbLookup = await fetchSupabaseProfileByNickname(nicknameRaw);
       if (sbLookup.profile) {
         removeUploadedFile(req.file);
-        res.status(409).json({ error: 'Nickname already taken' });
+        res.status(409).json({ error: 'Nickname don already exist' });
         return;
       }
     } catch {
       // Continue with local check if offline
+    }
+
+    let verifiedFirebaseUid: string | null =
+      typeof body.firebaseUid === 'string' && body.firebaseUid.trim().length > 0
+        ? body.firebaseUid.trim().slice(0, 128)
+        : null;
+    const rawIdToken = typeof body.idToken === 'string' ? body.idToken.trim() : '';
+    if (rawIdToken && getFirebaseApiKey()) {
+      try {
+        const verified = await verifyFirebaseIdToken(rawIdToken);
+        verifiedFirebaseUid = verified.uid;
+      } catch {
+        removeUploadedFile(req.file);
+        res.status(401).json({ error: 'Could not verify Firebase signup session.' });
+        return;
+      }
     }
 
     // First registered real account is designated app owner with automatic protected bio
@@ -1290,8 +1490,8 @@ async function startServer() {
 
     try {
       db.prepare(
-        `INSERT INTO users (id, full_name, nickname, nickname_lower, department, level, bio, is_owner, department_unlocked, theme, pin_hash, profile_photo, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'light', ?, ?, ?)`,
+        `INSERT INTO users (id, full_name, nickname, nickname_lower, department, level, bio, is_owner, department_unlocked, theme, pin_hash, profile_photo, firebase_uid, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'light', ?, ?, ?, ?)`,
       ).run(
         userId,
         fullName,
@@ -1303,6 +1503,7 @@ async function startServer() {
         isOwner,
         pinHash,
         profilePhotoUrl,
+        verifiedFirebaseUid,
         createdAt,
       );
 
@@ -1326,7 +1527,7 @@ async function startServer() {
       });
     } catch {
       removeUploadedFile(req.file);
-      res.status(409).json({ error: 'Nickname already taken' });
+      res.status(409).json({ error: 'Nickname don already exist' });
       return;
     }
 
@@ -1410,7 +1611,7 @@ async function startServer() {
     const pin = typeof body.pin === 'string' ? body.pin : '';
 
     if (!nickname || !pin) {
-      res.status(400).json({ error: 'Nickname and 4-digit PIN are required.' });
+      res.status(400).json({ error: 'Nickname and PIN (min 6 digits) are required.' });
       return;
     }
 
@@ -1446,7 +1647,7 @@ async function startServer() {
 
     if (!row) {
       recordFailedSignIn(rateKey);
-      res.status(401).json({ error: 'Nickname not found, create account' });
+      res.status(401).json({ error: 'Account no exist, please Create Account first' });
       return;
     }
 
@@ -1474,7 +1675,7 @@ async function startServer() {
     const fullNameOverride = typeof body.fullName === 'string' ? body.fullName.trim() : '';
 
     if (!nickname || !isValidPin(pin)) {
-      res.status(400).json({ error: 'Nickname and 4-digit PIN are required.' });
+      res.status(400).json({ error: 'Nickname and PIN (min 6 digits) are required.' });
       return;
     }
 
@@ -1638,6 +1839,207 @@ async function startServer() {
     });
   });
 
+  // Firebase-Verified Session Exchange (links Firebase UID & restores lifetime session)
+  app.post('/api/auth/firebase-session', async (req, res) => {
+    const body = req.body ?? {};
+    const idToken = typeof body.idToken === 'string' ? body.idToken.trim() : '';
+    const nicknameBody = typeof body.nickname === 'string' ? body.nickname.trim() : '';
+    const fullNameBody = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+    const deptBody = body.department;
+    const levelBody = body.level;
+    const pinBody = typeof body.pin === 'string' ? body.pin : '';
+    const photoBody = typeof body.profilePhoto === 'string' && body.profilePhoto.trim() ? body.profilePhoto.trim() : null;
+
+    if (!idToken) {
+      res.status(401).json({ error: 'Missing Firebase authentication token.' });
+      return;
+    }
+
+    if (!getFirebaseApiKey()) {
+      res.status(503).json({
+        error: 'Firebase API key is not configured on the server. Add FIREBASE_API_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+
+    let verified: { uid: string; email: string; displayName: string };
+    try {
+      verified = await verifyFirebaseIdToken(idToken);
+    } catch (err) {
+      res.status(401).json({
+        error: err instanceof Error ? err.message : 'Invalid or expired Firebase session.',
+      });
+      return;
+    }
+
+    const emailNick = verified.email.includes('@') ? verified.email.split('@')[0].trim() : '';
+    const rawNickname = nicknameBody || verified.displayName.trim() || emailNick;
+    if (!rawNickname) {
+      res.status(400).json({ error: 'Could not determine nickname from Firebase account.' });
+      return;
+    }
+    const nicknameLower = rawNickname.toLowerCase();
+
+    type DbUserRow = {
+      id: string;
+      full_name: string;
+      nickname: string;
+      department: string;
+      level: string;
+      bio: string;
+      is_owner: number;
+      department_unlocked: number;
+      theme: string;
+      pin_hash: string;
+      profile_photo: string | null;
+      firebase_uid: string | null;
+      created_at: number;
+    };
+
+    let row = db
+      .prepare(
+        `SELECT id, full_name, nickname, department, level, bio, is_owner, department_unlocked, theme, pin_hash, profile_photo, firebase_uid, created_at
+         FROM users WHERE firebase_uid = ? OR nickname_lower = ? LIMIT 1`,
+      )
+      .get(verified.uid, nicknameLower) as DbUserRow | undefined;
+
+    if (!row) {
+      // Check Supabase profiles to preserve prior account if SQLite was cleared
+      try {
+        const sbLookup = await fetchSupabaseProfileByNickname(rawNickname);
+        if (sbLookup.profile) {
+          const sb = sbLookup.profile;
+          const validDept = isValidDepartment(sb.department) ? sb.department : KENPOLY_DEPARTMENTS[0];
+          const validLevel = isValidLevel(sb.level) ? sb.level : KENPOLY_LEVELS[0];
+          const countRow = db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number };
+          const isOwner = Boolean(sb.is_owner) || countRow.count === 0 ? 1 : 0;
+          const initialBio = isOwner ? OWNER_BIO : typeof sb.bio === 'string' ? sb.bio : '';
+          const displayName =
+            typeof sb.full_name === 'string' && sb.full_name.trim().length >= 2
+              ? sb.full_name.trim()
+              : fullNameBody.length >= 2
+                ? fullNameBody
+                : sb.nickname;
+          const sbPhoto =
+            typeof sb.profile_picture_url === 'string' && sb.profile_picture_url
+              ? sb.profile_picture_url
+              : photoBody;
+          const parsedCreated = Date.parse(sb.created_at);
+          const createdAt = Number.isFinite(parsedCreated) && parsedCreated > 0 ? parsedCreated : Date.now();
+          const pinToHash = isValidPin(pinBody) ? pinBody : String(sb.pin || '000000');
+
+          db.prepare(
+            `INSERT INTO users (id, full_name, nickname, nickname_lower, department, level, bio, is_owner, department_unlocked, theme, pin_hash, profile_photo, firebase_uid, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            sb.id,
+            displayName,
+            sb.nickname.trim(),
+            sb.nickname.trim().toLowerCase(),
+            validDept,
+            validLevel,
+            initialBio,
+            isOwner,
+            sb.department_unlocked ? 1 : 0,
+            sb.theme === 'dark' ? 'dark' : 'light',
+            hashPin(pinToHash),
+            sbPhoto,
+            verified.uid,
+            createdAt,
+          );
+
+          if (!sb.department_unlocked) {
+            db.prepare(
+              'INSERT OR IGNORE INTO department_group_members (user_id, department, level, joined_at) VALUES (?, ?, ?, ?)',
+            ).run(sb.id, validDept, validLevel, createdAt);
+          }
+
+          row = db
+            .prepare(
+              `SELECT id, full_name, nickname, department, level, bio, is_owner, department_unlocked, theme, pin_hash, profile_photo, firebase_uid, created_at
+               FROM users WHERE id = ?`,
+            )
+            .get(sb.id) as DbUserRow | undefined;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+
+    if (!row) {
+      // Create new local user backed by Firebase Auth + Firestore metadata
+      const userId = crypto.randomUUID();
+      const countRow = db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number };
+      const isOwner = countRow.count === 0 ? 1 : 0;
+      const initialBio = isOwner ? OWNER_BIO : '';
+      const validDept = isValidDepartment(deptBody) ? deptBody : KENPOLY_DEPARTMENTS[0];
+      const validLevel = isValidLevel(levelBody) ? levelBody : KENPOLY_LEVELS[0];
+      const displayName =
+        fullNameBody.length >= 2 && fullNameBody.length <= 80 ? fullNameBody : rawNickname;
+      const pinToHash = isValidPin(pinBody) ? pinBody : crypto.randomInt(100000, 999999).toString();
+      const createdAt = Date.now();
+
+      db.prepare(
+        `INSERT INTO users (id, full_name, nickname, nickname_lower, department, level, bio, is_owner, department_unlocked, theme, pin_hash, profile_photo, firebase_uid, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'light', ?, ?, ?, ?)`,
+      ).run(
+        userId,
+        displayName,
+        rawNickname,
+        nicknameLower,
+        validDept,
+        validLevel,
+        initialBio,
+        isOwner,
+        hashPin(pinToHash),
+        photoBody,
+        verified.uid,
+        createdAt,
+      );
+
+      db.prepare(
+        'INSERT OR IGNORE INTO department_group_members (user_id, department, level, joined_at) VALUES (?, ?, ?, ?)',
+      ).run(userId, validDept, validLevel, createdAt);
+      db.prepare('UPDATE department_groups SET member_count = member_count + 1 WHERE department = ?').run(
+        validDept,
+      );
+      db.prepare(
+        'UPDATE department_level_groups SET member_count = member_count + 1 WHERE group_key = ?',
+      ).run(makeGroupKey(validDept, validLevel));
+
+      row = db
+        .prepare(
+          `SELECT id, full_name, nickname, department, level, bio, is_owner, department_unlocked, theme, pin_hash, profile_photo, firebase_uid, created_at
+           FROM users WHERE id = ?`,
+        )
+        .get(userId) as DbUserRow | undefined;
+    } else if (!row.firebase_uid || (isValidPin(pinBody) && !verifyPin(pinBody, row.pin_hash))) {
+      const nextPinHash = isValidPin(pinBody) ? hashPin(pinBody) : row.pin_hash;
+      db.prepare('UPDATE users SET firebase_uid = ?, pin_hash = ? WHERE id = ?').run(
+        verified.uid,
+        nextPinHash,
+        row.id,
+      );
+      row = { ...row, firebase_uid: verified.uid, pin_hash: nextPinHash };
+    }
+
+    if (!row) {
+      res.status(500).json({ error: 'Could not prepare user session.' });
+      return;
+    }
+
+    void syncProfileToSupabase(row.id);
+    void syncGroupMembershipToSupabase(row.id);
+
+    const token = createPersistentSession(row.id);
+    setSessionCookie(req, res, token);
+
+    res.json({
+      token,
+      user: formatPublicUserRow(row),
+    });
+  });
+
   // Sync Reset PIN after Supabase update
   app.post('/api/auth/reset-pin', async (req, res) => {
     const body = req.body ?? {};
@@ -1645,7 +2047,7 @@ async function startServer() {
     const newPin = typeof body.newPin === 'string' ? body.newPin : '';
 
     if (!nickname || !isValidPin(newPin)) {
-      res.status(400).json({ error: 'Nickname and 4-digit PIN are required.' });
+      res.status(400).json({ error: 'Nickname and PIN (min 6 digits) are required.' });
       return;
     }
 
@@ -1655,7 +2057,7 @@ async function startServer() {
       return;
     }
     if (!lookup.profile) {
-      res.status(404).json({ error: 'Nickname not found, create account' });
+      res.status(404).json({ error: 'Account no exist, please Create Account first' });
       return;
     }
     if (String(lookup.profile.pin) !== newPin) {
@@ -2341,7 +2743,7 @@ async function startServer() {
         }
         if (!isValidPin(newPin)) {
           removeUploadedFile(req.file);
-          res.status(400).json({ error: 'New PIN must be exactly 4 digits.' });
+          res.status(400).json({ error: 'New PIN must be at least 6 digits.' });
           return;
         }
         if (newPin !== confirmNewPin) {

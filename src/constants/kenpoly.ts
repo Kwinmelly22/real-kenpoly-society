@@ -47,7 +47,7 @@ export function isValidLevel(value: unknown): value is KenpolyLevel {
 }
 
 export function isValidPin(value: unknown): value is string {
-  return typeof value === 'string' && /^\d{4}$/.test(value);
+  return typeof value === 'string' && /^\d{6,12}$/.test(value);
 }
 
 export function isValidNickname(value: unknown): value is string {
