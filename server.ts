@@ -82,6 +82,7 @@ const MAX_EXTRA_CHANNEL_ADMINS = 6;
 const SESSION_COOKIE_NAME = 'kenpoly_session';
 
 const FIREBASE_PUBLIC_CONFIG = {
+  apiKey: 'AIzaSyCRO1fpC_ncCq39srwxpJemmE6MT_ZLiG8',
   authDomain: 'realkenpolysociety-1a505.firebaseapp.com',
   projectId: 'realkenpolysociety-1a505',
   storageBucket: 'realkenpolysociety-1a505.firebasestorage.app',
@@ -91,8 +92,7 @@ const FIREBASE_PUBLIC_CONFIG = {
 } as const;
 
 function getFirebaseApiKey(): string {
-  const key = process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '';
-  return typeof key === 'string' ? key.trim() : '';
+  return FIREBASE_PUBLIC_CONFIG.apiKey;
 }
 
 async function verifyFirebaseIdToken(idToken: string): Promise<{
@@ -1236,13 +1236,11 @@ async function startServer() {
     res.json(health);
   });
 
-  // Serve public Firebase web config + runtime Secret FIREBASE_API_KEY (never hardcoded)
+  // Serve public Firebase web config
   app.get('/api/firebase-config', (_req, res) => {
-    const apiKey = getFirebaseApiKey();
     res.json({
-      apiKey,
       ...FIREBASE_PUBLIC_CONFIG,
-      configured: Boolean(apiKey),
+      configured: true,
     });
   });
 

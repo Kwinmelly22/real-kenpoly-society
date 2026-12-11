@@ -18,9 +18,10 @@ import {
   where,
   type Firestore,
 } from 'firebase/firestore';
-import { fetchWithTimeout, withTimeout } from '../utils/network';
+import { withTimeout } from '../utils/network';
 
-const FIREBASE_PUBLIC_CONFIG = {
+const FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyCRO1fpC_ncCq39srwxpJemmE6MT_ZLiG8',
   authDomain: 'realkenpolysociety-1a505.firebaseapp.com',
   projectId: 'realkenpolysociety-1a505',
   storageBucket: 'realkenpolysociety-1a505.firebasestorage.app',
@@ -61,44 +62,13 @@ export function legacyPinToFirebasePassword(pin: string): string {
   return `rks_pin_${pin}`;
 }
 
-async function resolveFirebaseApiKey(): Promise<string> {
-  const clientEnvKey =
-    typeof import.meta !== 'undefined' &&
-    import.meta.env &&
-    typeof import.meta.env.VITE_FIREBASE_API_KEY === 'string'
-      ? import.meta.env.VITE_FIREBASE_API_KEY.trim()
-      : '';
-
-  if (clientEnvKey) {
-    return clientEnvKey;
-  }
-
-  const res = await fetchWithTimeout('/api/firebase-config', {}, 5000);
-  if (!res.ok) {
-    throw new Error('Could not load Firebase configuration from server.');
-  }
-  const data = (await res.json().catch(() => ({}))) as { apiKey?: unknown };
-  const serverKey = typeof data.apiKey === 'string' ? data.apiKey.trim() : '';
-  if (!serverKey) {
-    throw new Error(
-      'Firebase API key is not configured. Add FIREBASE_API_KEY in Settings > Secrets and reload.',
-    );
-  }
-  return serverKey;
-}
-
 export async function initFirebase(): Promise<FirebaseServices> {
   if (cachedServicesPromise) {
     return cachedServicesPromise;
   }
 
   cachedServicesPromise = (async () => {
-    const apiKey = await resolveFirebaseApiKey();
-    const firebaseConfig = {
-      apiKey,
-      ...FIREBASE_PUBLIC_CONFIG,
-    };
-    const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+    const app = getApps().length > 0 ? getApp() : initializeApp(FIREBASE_CONFIG);
     const auth = getAuth(app);
     await setPersistence(auth, browserLocalPersistence).catch(() => {});
     const firestore = getFirestore(app);
