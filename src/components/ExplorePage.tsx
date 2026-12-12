@@ -13,14 +13,9 @@ import {
   Sparkles,
   Users,
 } from 'lucide-react';
-import {
-  ensureUserInDepartmentGroupInFirestore,
-  getDepartmentGroupSummaryFromFirestore,
-} from '../lib/departmentGroups';
 import type { DepartmentGroupSummary, MarketplaceItem, User } from '../types';
 import {
   fetchWithTimeout,
-  isJsonResponse,
   loadCachedGroup,
   saveCachedGroup,
 } from '../utils/network';
@@ -144,24 +139,18 @@ export function ExplorePage({
       const groupRes = await fetchWithTimeout(
         '/api/department-group',
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
-      ).catch(() => null);
-
-      if (isJsonResponse(groupRes) && groupRes!.ok) {
-        const data = await groupRes!.json().catch(() => ({}));
-        if (data.group) {
-          const nextGroup = data.group as DepartmentGroupSummary;
-          setGroup(nextGroup);
-          void saveCachedGroup(currentUserId, nextGroup);
-          void ensureUserInDepartmentGroupInFirestore(currentUser).catch(() => {});
-          return;
-        }
+        8000,
+      );
+      const data = await groupRes.json().catch(() => ({}));
+      if (groupRes.ok && data.group) {
+        const nextGroup = data.group as DepartmentGroupSummary;
+        setGroup(nextGroup);
+        void saveCachedGroup(currentUserId, nextGroup);
+        return;
       }
-
-      // Live Netlify static site (or non-JSON backend fallback): use Firestore exact Department + Level group
-      const firestoreGroup = await getDepartmentGroupSummaryFromFirestore(currentUser);
-      setGroup(firestoreGroup);
-      void saveCachedGroup(currentUserId, firestoreGroup);
+      if (!cacheMatchesExactGroup) {
+        setGroupFailed(true);
+      }
     } catch {
       if (!cacheMatchesExactGroup) {
         setGroupFailed(true);
@@ -169,16 +158,15 @@ export function ExplorePage({
     } finally {
       setGroupLoading(false);
     }
-  }, [currentUser, currentUserId, token]);
+  }, [currentUser.department, currentUser.departmentUnlocked, currentUser.level, currentUserId, token]);
 
   const loadSponsored = useCallback(async () => {
     try {
       const sponsoredRes = await fetchWithTimeout(
         '/api/marketplace?sponsoredOnly=1',
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        6000,
       );
-      if (!isJsonResponse(sponsoredRes)) return;
       const spData = await sponsoredRes.json().catch(() => ({ items: [] }));
       if (sponsoredRes.ok) {
         setSponsoredItems(Array.isArray(spData.items) ? (spData.items as MarketplaceItem[]) : []);
@@ -285,7 +273,7 @@ export function ExplorePage({
         ) : !group ? (
           <div className="rounded-xl border border-zinc-200 dark:border-[#262332] bg-[#F7F7F9] dark:bg-[#1A1724] p-3.5 flex items-center justify-between gap-3">
             <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">
-              {groupFailed ? 'No group yet' : 'No group yet'}
+              {groupFailed ? 'Could not load your group' : 'No group yet'}
             </p>
             <button
               type="button"
@@ -349,7 +337,7 @@ export function ExplorePage({
         )}
       </section>
 
-      {/* 2. School Updates — Opens real WhatsApp Channel page (NO Coming Soon popup) */}
+      {/* 2. School Updates */}
       <button
         type="button"
         onClick={onOpenSchoolUpdates}

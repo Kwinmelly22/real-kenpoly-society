@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Ban,
   Crown,
-  LogOut,
   MessageCircle,
   RefreshCw,
   Settings as SettingsIcon,
@@ -30,7 +29,6 @@ interface ProfilePageProps {
   refreshKey?: number;
   onBack: () => void;
   onOpenSettings: () => void;
-  onLogOut?: () => void;
   onOpenChat: (user: {
     id: string;
     fullName: string;
@@ -53,7 +51,6 @@ export function ProfilePage({
   refreshKey = 0,
   onBack,
   onOpenSettings,
-  onLogOut,
   onOpenChat,
   onOpenProfile,
   onOpenPhoto,
@@ -87,7 +84,6 @@ export function ProfilePage({
   const [followBusy, setFollowBusy] = useState(false);
   const [blockBusy, setBlockBusy] = useState(false);
   const [confirmBlockOpen, setConfirmBlockOpen] = useState(false);
-  const [confirmLogoutOpen, setConfirmLogoutOpen] = useState(false);
   const [followModalMode, setFollowModalMode] = useState<'followers' | 'following' | null>(null);
 
   const loadProfile = useCallback(async () => {
@@ -325,27 +321,14 @@ export function ProfilePage({
           )}
 
           {isOwnProfile && (
-            <div className="flex items-center gap-1">
-              {onLogOut && (
-                <button
-                  type="button"
-                  onClick={() => setConfirmLogoutOpen(true)}
-                  aria-label="Log Out"
-                  className="min-h-[42px] px-3 rounded-xl border border-zinc-200 dark:border-[#2E2A3B] text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <LogOut size={15} />
-                  <span>Log Out</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                aria-label="Settings"
-                className="min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36] transition-colors cursor-pointer"
-              >
-                <SettingsIcon size={24} />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="Settings"
+              className="min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36] transition-colors cursor-pointer"
+            >
+              <SettingsIcon size={24} />
+            </button>
           )}
         </div>
 
@@ -555,43 +538,6 @@ export function ProfilePage({
                 className="flex-1 min-h-[44px] rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"
               >
                 {blockBusy ? 'Blocking...' : 'Block'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Log Out confirmation modal */}
-      {confirmLogoutOpen && onLogOut && (
-        <div
-          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-sm bg-white dark:bg-[#14121B] rounded-3xl border border-zinc-200 dark:border-[#262332] p-6 space-y-4 shadow-2xl">
-            <h2 className="font-display text-lg font-bold text-zinc-900 dark:text-white">
-              Log Out
-            </h2>
-            <p className="text-sm text-zinc-500 dark:text-zinc-400">
-              Are you sure you want to log out? Your posts and profile stay saved in Supabase.
-            </p>
-            <div className="flex items-center gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setConfirmLogoutOpen(false)}
-                className="flex-1 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] text-sm font-semibold text-zinc-800 dark:text-white cursor-pointer"
-              >
-                No
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmLogoutOpen(false);
-                  onLogOut();
-                }}
-                className="flex-1 min-h-[44px] rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold cursor-pointer"
-              >
-                Yes
               </button>
             </div>
           </div>

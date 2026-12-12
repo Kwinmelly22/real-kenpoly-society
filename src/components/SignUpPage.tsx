@@ -1,5 +1,4 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { createUserWithEmailAndPassword, deleteUser, updateProfile } from 'firebase/auth';
 import { Camera, Eye, EyeOff, X } from 'lucide-react';
 import {
   KENPOLY_DEPARTMENTS,
@@ -9,23 +8,9 @@ import {
   isValidNickname,
   isValidPin,
 } from '../constants/kenpoly';
-import { ensureUserInDepartmentGroupInFirestore } from '../lib/departmentGroups';
-import {
-  checkNicknameExistsInFirestore,
-  deleteUserFromFirestore,
-  firestoreRecordToPublicUser,
-  generateFirestoreUserId,
-  hashPinForFirestore,
-  initFirebase,
-  nicknameToAuthEmail,
-  pinToFirebasePassword,
-  saveUserToFirestore,
-  setInteractiveAuthInProgress,
-  type FirestoreUserRecord,
-} from '../lib/firebase';
 import type { User } from '../types';
 import { compressImageFile } from '../utils/imageCompress';
-import { fetchWithTimeout, fileToDataUrl, isJsonResponse } from '../utils/network';
+import { fetchWithTimeout } from '../utils/network';
 import { BrandMark } from './BrandMark';
 import { SiteFooter, type LegalPageType } from './SiteFooter';
 
@@ -169,109 +154,31 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
 
     submittingRef.current = true;
     setSubmitting(true);
-    setInteractiveAuthInProgress(true);
 
-    let createdFirebaseUser: import('firebase/auth').User | null = null;
-    let savedFirestoreUid: string | null = null;
     try {
-      // 1. Check nickname uniqueness in Firestore "users" (and Express backend if JSON API is running)
-      const [existsInFirestore, backendCheckRes] = await Promise.all([
-        checkNicknameExistsInFirestore(trimmedNick),
-        fetchWithTimeout(
-          `/api/auth/check-nickname?nickname=${encodeURIComponent(trimmedNick)}`,
-          {},
-          4500,
-        ).catch(() => null),
-      ]);
-
-      let existsOnBackend = false;
-      if (isJsonResponse(backendCheckRes)) {
-        const backendCheckData = (await backendCheckRes!.json().catch(() => ({}))) as {
-          exists?: boolean;
-        };
-        existsOnBackend = Boolean(backendCheckData.exists);
+      const checkRes = await fetchWithTimeout(
+        `/api/auth/check-nickname?nickname=${encodeURIComponent(trimmedNick)}`,
+        {},
+        8000,
+      );
+      const checkData = (await checkRes.json().catch(() => ({}))) as {
+        exists?: boolean;
+        error?: string;
+      };
+      if (!checkRes.ok) {
+        setError(checkData.error || 'Could not reach Supabase. Please try again.');
+        return;
       }
-
-      if (existsInFirestore || existsOnBackend) {
+      if (checkData.exists) {
         setNicknameError('Nickname don already exist');
         return;
       }
 
-      // 2. Initialize Firebase and create Auth account when Email/Password is enabled; fall back cleanly to Firestore UID otherwise
-      const { auth } = await initFirebase();
-      const syntheticEmail = nicknameToAuthEmail(trimmedNick);
-      const firebasePassword = pinToFirebasePassword(pin);
-
-      let uid = generateFirestoreUserId();
-      let idToken = '';
-
-      try {
-        const cred = await createUserWithEmailAndPassword(auth, syntheticEmail, firebasePassword);
-        createdFirebaseUser = cred.user;
-        uid = createdFirebaseUser.uid;
-        await updateProfile(createdFirebaseUser, { displayName: trimmedNick }).catch(() => {});
-        idToken = await createdFirebaseUser.getIdToken().catch(() => '');
-      } catch (fbErr) {
-        const code = (fbErr as { code?: string })?.code || '';
-        const realMessage = fbErr instanceof Error ? fbErr.message : String(fbErr);
-        if (code === 'auth/email-already-in-use') {
-          setNicknameError('Nickname don already exist');
-          setError(realMessage);
-          return;
-        }
-        if (
-          code !== 'auth/operation-not-allowed' &&
-          code !== 'auth/admin-restricted-operation'
-        ) {
-          setError(realMessage);
-          return;
-        }
-      }
-
-      // Compress optional avatar so it uploads fast & fits cleanly in Firestore when running standalone (Netlify)
       const compressedAvatar = photoFile
         ? await compressImageFile(photoFile, { maxDimension: 640 })
         : null;
-      const compactAvatarForFirestore = compressedAvatar
-        ? await fileToDataUrl(
-            await compressImageFile(compressedAvatar, { maxDimension: 240, quality: 0.72 }),
-          )
-        : null;
-
-      // 3. Save user record directly to Firestore "users" collection (with salted SHA-256 PIN hash)
-      const now = Date.now();
-      const pinHash = await hashPinForFirestore(pin);
-      const firestoreRecord: FirestoreUserRecord = {
-        uid,
-        nickname: trimmedNick,
-        nicknameLower: trimmedNick.toLowerCase(),
-        fullName: trimmedName,
-        department,
-        level,
-        profilePhoto: compactAvatarForFirestore,
-        bio: '',
-        pinHash,
-        isOwner: false,
-        departmentUnlocked: false,
-        theme: 'light',
-        createdAt: now,
-        updatedAt: now,
-        lastLoginAt: now,
-      };
-
-      await saveUserToFirestore(uid, firestoreRecord, { throwOnError: true });
-      savedFirestoreUid = uid;
-
-      // 4. Optional backend sync (works in Express preview; skipped cleanly on static Netlify where /api/* returns HTML)
-      const profileId =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(16).slice(2, 14)}`;
 
       const formData = new FormData();
-      formData.append('id', profileId);
-      formData.append('firebaseUid', uid);
-      if (idToken) formData.append('idToken', idToken);
       formData.append('fullName', trimmedName);
       formData.append('nickname', trimmedNick);
       formData.append('department', department);
@@ -286,70 +193,27 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
         '/api/auth/signup',
         {
           method: 'POST',
-          credentials: 'include',
           body: formData,
         },
-        10000,
-      ).catch(() => null);
-
-      if (isJsonResponse(res)) {
-        const data = await res!.json().catch(() => ({}));
-        if (!res!.ok || !data.token || !data.user) {
-          const rollbackUser = createdFirebaseUser;
-          createdFirebaseUser = null;
-          if (savedFirestoreUid) {
-            await deleteUserFromFirestore(savedFirestoreUid).catch(() => {});
-          }
-          if (rollbackUser) {
-            await deleteUser(rollbackUser).catch(() => {});
-          }
-
-          const msg = typeof data.error === 'string' ? data.error : 'Could not complete sign up.';
-          if (res!.status === 409 || msg.toLowerCase().includes('nickname')) {
-            setNicknameError('Nickname don already exist');
-          } else if (msg.toLowerCase().includes('match')) {
-            setPinMatchError(msg);
-          } else {
-            setError(msg);
-          }
-          return;
+        20000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.token || !data.user) {
+        const msg = typeof data.error === 'string' ? data.error : 'Could not complete sign up.';
+        if (res.status === 409 || msg.toLowerCase().includes('nickname')) {
+          setNicknameError('Nickname don already exist');
+        } else if (msg.toLowerCase().includes('match')) {
+          setPinMatchError(msg);
+        } else {
+          setError(msg);
         }
-
-        const backendUser = data.user as User;
-        if (backendUser.profilePhoto) {
-          void saveUserToFirestore(uid, {
-            ...firestoreRecord,
-            profilePhoto: backendUser.profilePhoto,
-            isOwner: backendUser.isOwner,
-          });
-        }
-
-        createdFirebaseUser = null;
-        savedFirestoreUid = null;
-        void ensureUserInDepartmentGroupInFirestore(backendUser).catch(() => {});
-        onSuccess(data.token as string, backendUser);
         return;
       }
 
-      // Static Netlify deployment: Firestore account is saved and active — enroll strictly in exact Department + Level group and sign in!
-      const publicUser = firestoreRecordToPublicUser(firestoreRecord);
-      await ensureUserInDepartmentGroupInFirestore(publicUser).catch(() => {});
-      const localToken = `fb_fs_${uid}_${Math.random().toString(36).slice(2, 12)}`;
-      createdFirebaseUser = null;
-      savedFirestoreUid = null;
-      onSuccess(localToken, publicUser);
+      onSuccess(data.token as string, data.user as User);
     } catch (err) {
-      if (savedFirestoreUid) {
-        await deleteUserFromFirestore(savedFirestoreUid).catch(() => {});
-      }
-      if (createdFirebaseUser) {
-        const rollbackUser = createdFirebaseUser;
-        createdFirebaseUser = null;
-        await deleteUser(rollbackUser).catch(() => {});
-      }
       setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
-      setInteractiveAuthInProgress(false);
       submittingRef.current = false;
       setSubmitting(false);
     }
@@ -362,9 +226,6 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
           <div className="flex justify-center mb-3">
             <BrandMark />
           </div>
-          <h1 className="font-display text-2xl font-bold text-[#2E1065] dark:text-white tracking-tight">
-            Real Kenpoly Society
-          </h1>
           <p className="text-sm text-[#5B4B75] dark:text-[#B8AECB] mt-1">Join Kenpoly Community</p>
         </div>
 

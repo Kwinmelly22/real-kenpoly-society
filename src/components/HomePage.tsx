@@ -4,12 +4,12 @@ import {
   Compass,
   Crown,
   Home as HomeIcon,
-  LogOut,
   MapPin,
   MessageCircle,
   PlusSquare,
   RefreshCw,
   Search,
+  Settings as SettingsIcon,
   ShoppingBag,
   Sparkles,
   User as UserIcon,
@@ -232,12 +232,14 @@ export function HomePage({
 
     const handleLeave = () => {
       try {
-        fetch('/api/analytics/leave', {
-          method: 'POST',
-          credentials: 'include',
-          keepalive: true,
-          headers: { Authorization: `Bearer ${token}` },
-        }).catch(() => {});
+        fetchWithTimeout(
+          '/api/analytics/leave',
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          3000,
+        ).catch(() => {});
       } catch {
         // Ignore leave beacon failure
       }
@@ -585,7 +587,6 @@ export function HomePage({
             refreshKey={profileRefreshKey}
             onBack={popSubView}
             onOpenSettings={() => pushSubView({ type: 'settings' })}
-            onLogOut={onSignOut}
             onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
             onOpenProfile={openUserProfile}
             onOpenPhoto={setPhotoTarget}
@@ -834,7 +835,6 @@ export function HomePage({
           refreshKey={profileRefreshKey}
           onBack={() => selectTab('home')}
           onOpenSettings={() => pushSubView({ type: 'settings' })}
-          onLogOut={onSignOut}
           onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
           onOpenProfile={openUserProfile}
           onOpenPhoto={setPhotoTarget}
@@ -1289,7 +1289,7 @@ export function HomePage({
             onClick={() => pushSubView({ type: 'settings' })}
             className="w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-[#1B1726] transition-colors cursor-pointer"
           >
-            <LogOut size={18} />
+            <SettingsIcon size={18} />
             <span>Settings</span>
           </button>
         </aside>

@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { updatePassword, updateProfile } from 'firebase/auth';
 import { ArrowLeft, Camera, Crown, Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import {
   KENPOLY_DEPARTMENTS,
@@ -7,23 +6,9 @@ import {
   isValidNickname,
   isValidPin,
 } from '../constants/kenpoly';
-import {
-  ensureUserInDepartmentGroupInFirestore,
-  exitDepartmentGroupInFirestore,
-  getDepartmentGroupSummaryFromFirestore,
-  removeMemberFromDepartmentGroupInFirestore,
-} from '../lib/departmentGroups';
-import {
-  getUserFromFirestore,
-  initFirebase,
-  pinToFirebasePassword,
-  saveUserToFirestore,
-  updateUserProfileInFirestore,
-  verifyPinForFirestore,
-} from '../lib/firebase';
 import type { User } from '../types';
 import { compressImageFile } from '../utils/imageCompress';
-import { fetchWithTimeout, fileToDataUrl, isJsonResponse } from '../utils/network';
+import { fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 
 interface EditProfilePageProps {
@@ -63,16 +48,11 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
     fetchWithTimeout(
       '/api/auth/me',
       { headers: { Authorization: `Bearer ${token}` } },
-      5000,
+      8000,
     )
-      .then(async (res) => {
-        if (isJsonResponse(res)) {
-          return res.json() as Promise<{ departmentMemberCount?: number; user?: User }>;
-        }
-        const summary = await getDepartmentGroupSummaryFromFirestore(user);
-        return { departmentMemberCount: summary.memberCount };
-      })
+      .then((res) => (res.ok ? (res.json() as Promise<{ departmentMemberCount?: number; user?: User }>) : null))
       .then((data) => {
+        if (!data) return;
         if (typeof data.departmentMemberCount === 'number') {
           setDeptMemberCount(data.departmentMemberCount);
         }
@@ -81,7 +61,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         }
       })
       .catch(() => {});
-  }, [token, user]);
+  }, [token]);
 
   useEffect(() => {
     return () => {
@@ -116,31 +96,21 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
-      ).catch(() => null);
-
-      if (isJsonResponse(res)) {
-        const data = await res!.json().catch(() => ({}));
-        if (res!.ok && data.user) {
-          await exitDepartmentGroupInFirestore(user).catch(() => {});
-          setDepartmentUnlocked(true);
-          setDeptMemberCount(
-            typeof data.departmentMemberCount === 'number' ? data.departmentMemberCount : 0,
-          );
-          onSaved(data.user as User);
-          setConfirmExitOpen(false);
-        } else {
-          setError('Could not exit current department.');
-        }
-        return;
+        8000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.user) {
+        setDepartmentUnlocked(true);
+        setDeptMemberCount(
+          typeof data.departmentMemberCount === 'number' ? data.departmentMemberCount : 0,
+        );
+        onSaved(data.user as User);
+        setConfirmExitOpen(false);
+      } else {
+        setError(
+          typeof data.error === 'string' ? data.error : 'Could not exit current department.',
+        );
       }
-
-      // Static Netlify fallback: exit current department group in Firestore
-      const updatedUser = await exitDepartmentGroupInFirestore(user);
-      setDepartmentUnlocked(true);
-      setDeptMemberCount(0);
-      onSaved(updatedUser);
-      setConfirmExitOpen(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error. Please try again.');
     } finally {
@@ -185,7 +155,11 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
 
     setSaving(true);
     try {
-      const cleanBio = user.isOwner ? 'Owner of Kenpoly Society' : bio.trim();
+      const cleanBio = user.isOwner ? user.bio || 'Founder, owner and developer of Real Kenpoly Society.' : bio.trim();
+      const compressedPhoto = photoFile
+        ? await compressImageFile(photoFile, { maxDimension: 640 })
+        : null;
+
       const formData = new FormData();
       formData.append('fullName', trimmedName);
       formData.append('nickname', trimmedNick);
@@ -197,8 +171,8 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         formData.append('newPin', newPin);
         formData.append('confirmNewPin', confirmNewPin);
       }
-      if (photoFile) {
-        formData.append('profilePhoto', photoFile);
+      if (compressedPhoto) {
+        formData.append('profilePhoto', compressedPhoto);
       }
 
       const res = await fetchWithTimeout(
@@ -208,104 +182,20 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         },
-        10000,
-      ).catch(() => null);
-
-      let savedUser: User | null = null;
-      if (isJsonResponse(res)) {
-        const data = await res!.json().catch(() => ({}));
-        if (!res!.ok || !data.user) {
-          const msg = typeof data.error === 'string' ? data.error : 'Could not update profile.';
-          if (res!.status === 409 || msg.toLowerCase().includes('nickname')) {
-            setNicknameError(msg);
-          } else {
-            setError(msg);
-          }
-          return;
+        15000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.user) {
+        const msg = typeof data.error === 'string' ? data.error : 'Could not update profile.';
+        if (res.status === 409 || msg.toLowerCase().includes('nickname')) {
+          setNicknameError(msg);
+        } else {
+          setError(msg);
         }
-        savedUser = data.user as User;
-      } else {
-        // Static Netlify fallback: verify department unlock & optional PIN change, then update Firestore directly
-        const isChangingDeptOrLevel =
-          department !== user.department || level !== user.level;
-        if (isChangingDeptOrLevel && !departmentUnlocked) {
-          setError('You must exit your current department and level before changing them.');
-          return;
-        }
-        if (wantsPinChange) {
-          const fsUser = await getUserFromFirestore(user.id);
-          if (fsUser?.pinHash) {
-            const okOldPin = await verifyPinForFirestore(oldPin, fsUser.pinHash);
-            if (!okOldPin) {
-              setError('Old PIN is incorrect.');
-              return;
-            }
-          }
-        }
-        const compactPhoto = photoFile
-          ? await fileToDataUrl(
-              await compressImageFile(photoFile, { maxDimension: 240, quality: 0.72 }),
-            )
-          : user.profilePhoto;
-        savedUser = {
-          ...user,
-          fullName: trimmedName,
-          department,
-          level,
-          departmentUnlocked: false,
-          bio: cleanBio,
-          profilePhoto: compactPhoto ?? user.profilePhoto,
-        };
+        return;
       }
 
-      // Sync updated profile metadata, PIN & exact Department + Level group to Firebase Auth + Firestore
-      try {
-        const { auth } = await initFirebase();
-        const fbUser = auth.currentUser;
-        const targetUid = fbUser?.uid || savedUser.id;
-        if (fbUser) {
-          if (savedUser.nickname !== fbUser.displayName) {
-            await updateProfile(fbUser, { displayName: savedUser.nickname }).catch(() => {});
-          }
-          if (wantsPinChange && newPin) {
-            await updatePassword(fbUser, pinToFirebasePassword(newPin)).catch(() => {});
-          }
-        }
-        await updateUserProfileInFirestore(targetUid, {
-          fullName: savedUser.fullName,
-          department: savedUser.department,
-          level: savedUser.level,
-          departmentUnlocked: false,
-          profilePhoto: savedUser.profilePhoto,
-          bio: savedUser.bio,
-          newPin: wantsPinChange && newPin ? newPin : undefined,
-        });
-        if (fbUser && fbUser.uid !== savedUser.id) {
-          void saveUserToFirestore(fbUser.uid, {
-            uid: fbUser.uid,
-            nickname: savedUser.nickname,
-            nicknameLower: savedUser.nickname.toLowerCase(),
-            fullName: savedUser.fullName,
-            department: savedUser.department,
-            level: savedUser.level,
-            departmentUnlocked: false,
-            profilePhoto: savedUser.profilePhoto,
-            bio: savedUser.bio,
-          });
-        }
-        if (user.department !== savedUser.department || user.level !== savedUser.level) {
-          await removeMemberFromDepartmentGroupInFirestore(
-            user.id,
-            user.department,
-            user.level,
-          );
-        }
-        await ensureUserInDepartmentGroupInFirestore(savedUser).catch(() => {});
-      } catch {
-        // Non-blocking Firebase profile sync
-      }
-
-      onSaved(savedUser);
+      onSaved(data.user as User);
       onBack();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error. Please try again.');
@@ -448,7 +338,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           {user.isOwner ? (
             <div className="rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1E1633] px-3.5 py-3 flex items-center gap-2 text-sm font-semibold text-[#111111] dark:text-white">
               <Crown size={17} className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0" />
-              <span>Owner of Kenpoly Society</span>
+              <span>{user.bio || 'Founder, owner and developer of Real Kenpoly Society.'}</span>
             </div>
           ) : (
             <textarea

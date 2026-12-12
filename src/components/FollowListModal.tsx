@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import type { UserSummary } from '../types';
+import { fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 
 interface FollowListModalProps {
@@ -25,7 +26,7 @@ export function FollowListModal({
     if (!mode) return;
     let cancelled = false;
     setLoading(true);
-    fetch(`/api/users/${encodeURIComponent(userId)}/${mode}`, {
+    fetchWithTimeout(`/api/users/${encodeURIComponent(userId)}/${mode}`, {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => res.json())

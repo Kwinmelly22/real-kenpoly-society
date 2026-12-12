@@ -1,3 +1,5 @@
+import { handleSupabaseApiRequest } from '../lib/supabaseApi';
+
 export const MIN_VIDEO_DURATION_SECONDS = 1;
 export const MAX_VIDEO_DURATION_SECONDS = 30;
 export const MAX_VIDEO_FILE_BYTES = 35 * 1024 * 1024;
@@ -117,13 +119,39 @@ export interface UploadProgressResponse<T = Record<string, unknown>> {
   data: T;
 }
 
-export function uploadFormDataWithProgress<T = Record<string, unknown>>(params: {
+export async function uploadFormDataWithProgress<T = Record<string, unknown>>(params: {
   url: string;
   token: string;
   formData: FormData;
   onProgress?: (percent: number) => void;
 }): Promise<UploadProgressResponse<T>> {
   const { url, token, formData, onProgress } = params;
+
+  if (url.startsWith('/api/')) {
+    let pct = 12;
+    onProgress?.(pct);
+    const interval = window.setInterval(() => {
+      pct = Math.min(88, pct + 11);
+      onProgress?.(pct);
+    }, 350);
+
+    try {
+      const res = await handleSupabaseApiRequest(url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData,
+      });
+      onProgress?.(100);
+      const parsed = await res.json().catch(() => ({}));
+      return {
+        ok: res.ok,
+        status: res.status,
+        data: parsed as T,
+      };
+    } finally {
+      window.clearInterval(interval);
+    }
+  }
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();

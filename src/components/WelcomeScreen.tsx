@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { motion } from 'motion/react';
+import { KENPOLY_CREST_URL } from './BrandMark';
 
 interface WelcomeScreenProps {
   fullName: string;
@@ -23,14 +24,18 @@ export function WelcomeScreen({ fullName, onComplete }: WelcomeScreenProps) {
         className="max-w-lg mx-auto"
       >
         <div
-          className="w-16 h-16 rounded-2xl bg-white text-[#5B21B6] flex items-center justify-center mx-auto mb-6 shadow-lg"
+          className="w-16 h-16 rounded-2xl bg-white flex items-center justify-center mx-auto mb-3 overflow-hidden shadow-lg"
           aria-hidden="true"
         >
-          <svg viewBox="0 0 24 24" className="w-9 h-9" fill="none" stroke="currentColor" strokeWidth="2.1">
-            <path d="M12 3L3 7.5L12 12L21 7.5L12 3Z" strokeLinecap="round" strokeLinejoin="round" />
-            <path d="M6 10.5V16.5C6 18.2 8.7 20 12 20C15.3 20 18 18.2 18 16.5V10.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
+          <img
+            src={KENPOLY_CREST_URL}
+            alt="Ken Saro-Wiwa Polytechnic crest"
+            className="w-full h-full object-cover object-top scale-[1.52] origin-[50%_10%]"
+          />
         </div>
+        <p className="text-[11px] font-extrabold tracking-[0.08em] uppercase text-[#EDE9FE] mb-4">
+          KEN SARO-WIWA POLYTECHNIC
+        </p>
         <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-balance">
           Welcome to Kenpoly
         </h1>

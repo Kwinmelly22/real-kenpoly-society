@@ -235,7 +235,7 @@ export function PostCard({
     setEditBusy(true);
     setEditError('');
     try {
-      const res = await fetch(`/api/posts/${encodeURIComponent(post.id)}`, {
+      const res = await fetchWithTimeout(`/api/posts/${encodeURIComponent(post.id)}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -262,7 +262,7 @@ export function PostCard({
     if (!canSeeMenu || deleteBusy) return;
     setDeleteBusy(true);
     try {
-      const res = await fetch(`/api/posts/${encodeURIComponent(post.id)}`, {
+      const res = await fetchWithTimeout(`/api/posts/${encodeURIComponent(post.id)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });

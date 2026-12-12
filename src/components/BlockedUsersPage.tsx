@@ -48,7 +48,7 @@ export function BlockedUsersPage({
     if (unblockingId) return;
     setUnblockingId(user.id);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(user.id)}/block`, {
+      const res = await fetchWithTimeout(`/api/users/${encodeURIComponent(user.id)}/block`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });

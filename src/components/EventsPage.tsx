@@ -281,7 +281,7 @@ export function EventsPage({
 
   async function handleRsvp(eventId: string, status: EventRsvpStatus) {
     try {
-      const res = await fetch(`/api/events/${encodeURIComponent(eventId)}/rsvp`, {
+      const res = await fetchWithTimeout(`/api/events/${encodeURIComponent(eventId)}/rsvp`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -324,7 +324,7 @@ export function EventsPage({
     setSendingComment(true);
     setCommentError('');
     try {
-      const res = await fetch(`/api/events/${encodeURIComponent(selectedEvent.id)}/comments`, {
+      const res = await fetchWithTimeout(`/api/events/${encodeURIComponent(selectedEvent.id)}/comments`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -360,7 +360,7 @@ export function EventsPage({
     if (!selectedEvent || deletingEvent) return;
     setDeletingEvent(true);
     try {
-      const res = await fetch(`/api/events/${encodeURIComponent(selectedEvent.id)}`, {
+      const res = await fetchWithTimeout(`/api/events/${encodeURIComponent(selectedEvent.id)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });

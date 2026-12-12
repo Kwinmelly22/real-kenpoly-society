@@ -13,13 +13,6 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import {
-  exitDepartmentGroupInFirestore,
-  getDepartmentGroupInfoFromFirestore,
-  searchDepartmentGroupInFirestore,
-  toggleDepartmentGroupMuteInFirestore,
-  updateDepartmentGroupInfoInFirestore,
-} from '../lib/departmentGroups';
 import type {
   DepartmentGroupInfo,
   DepartmentGroupMember,
@@ -29,7 +22,7 @@ import type {
 } from '../types';
 import { formatRelativeTime } from '../utils/time';
 import { compressImageFile } from '../utils/imageCompress';
-import { fetchWithTimeout, isJsonResponse } from '../utils/network';
+import { fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 import { FullscreenMediaModal, PostVideoPlayer } from './MediaViewer';
 
@@ -94,61 +87,44 @@ export function DepartmentGroupInfoPage({
   const [confirmExitOpen, setConfirmExitOpen] = useState(false);
   const [exiting, setExiting] = useState(false);
 
-  const firestoreModeRef = useRef(false);
-
   const loadInfo = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        if (!firestoreModeRef.current) {
-          const res = await fetchWithTimeout(
-            '/api/department-group/info',
-            {
-              headers: { Authorization: `Bearer ${token}` },
-            },
-            5000,
-          ).catch(() => null);
-
-          if (isJsonResponse(res)) {
-            const data = await res!.json().catch(() => ({}));
-            if (!res!.ok || !data.group) {
-              if (!silent) {
-                setError(
-                  typeof data.error === 'string'
-                    ? data.error
-                    : 'Could not load Group Info.',
-                );
-              }
-              return;
-            }
-            setError('');
-            const nextGroup = data.group as DepartmentGroupInfo;
-            setGroup(nextGroup);
-            setDescDraft(nextGroup.description);
-            setMembers(
-              Array.isArray(data.members)
-                ? (data.members as DepartmentGroupMember[]).filter(
-                    (m) =>
-                      m.department === nextGroup.department && m.level === nextGroup.level,
-                  )
-                : [],
+        const res = await fetchWithTimeout(
+          '/api/department-group/info',
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          8000,
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.group) {
+          if (!silent) {
+            setError(
+              typeof data.error === 'string'
+                ? data.error
+                : 'Could not load Group Info.',
             );
-            setSharedMedia(
-              Array.isArray(data.sharedMedia)
-                ? (data.sharedMedia as DepartmentGroupSharedMedia[])
-                : [],
-            );
-            return;
           }
+          return;
         }
-
-        firestoreModeRef.current = true;
-        const fsInfo = await getDepartmentGroupInfoFromFirestore(currentUser);
         setError('');
-        setGroup(fsInfo.group);
-        setDescDraft(fsInfo.group.description);
-        setMembers(fsInfo.members);
-        setSharedMedia(fsInfo.sharedMedia);
+        const nextGroup = data.group as DepartmentGroupInfo;
+        setGroup(nextGroup);
+        setDescDraft(nextGroup.description);
+        setMembers(
+          Array.isArray(data.members)
+            ? (data.members as DepartmentGroupMember[]).filter(
+                (m) => m.department === nextGroup.department && m.level === nextGroup.level,
+              )
+            : [],
+        );
+        setSharedMedia(
+          Array.isArray(data.sharedMedia)
+            ? (data.sharedMedia as DepartmentGroupSharedMedia[])
+            : [],
+        );
       } catch (err) {
         if (!silent) {
           setError(
@@ -159,7 +135,7 @@ export function DepartmentGroupInfoPage({
         if (!silent) setLoading(false);
       }
     },
-    [currentUser, token],
+    [token],
   );
 
   useEffect(() => {
@@ -186,30 +162,19 @@ export function DepartmentGroupInfoPage({
     setSearching(true);
     const timer = window.setTimeout(async () => {
       try {
-        if (!firestoreModeRef.current) {
-          const res = await fetch(
-            `/api/department-group/search?q=${encodeURIComponent(trimmed)}`,
-            { headers: { Authorization: `Bearer ${token}` } },
-          ).catch(() => null);
-          if (isJsonResponse(res)) {
-            const data = await res!.json().catch(() => ({}));
-            if (!cancelled) {
-              setSearchMessages(
-                Array.isArray(data.messages) ? (data.messages as SearchMessageHit[]) : [],
-              );
-              setSearchMembers(
-                Array.isArray(data.members) ? (data.members as UserSummary[]) : [],
-              );
-            }
-            return;
-          }
-          firestoreModeRef.current = true;
-        }
-
-        const fsSearch = await searchDepartmentGroupInFirestore(currentUser, trimmed);
+        const res = await fetchWithTimeout(
+          `/api/department-group/search?q=${encodeURIComponent(trimmed)}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          6000,
+        );
+        const data = await res.json().catch(() => ({}));
         if (!cancelled) {
-          setSearchMessages(fsSearch.messages);
-          setSearchMembers(fsSearch.members);
+          setSearchMessages(
+            Array.isArray(data.messages) ? (data.messages as SearchMessageHit[]) : [],
+          );
+          setSearchMembers(
+            Array.isArray(data.members) ? (data.members as UserSummary[]) : [],
+          );
         }
       } catch {
         if (!cancelled) {
@@ -225,45 +190,36 @@ export function DepartmentGroupInfoPage({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [currentUser, searchOpen, searchQuery, token]);
+  }, [searchOpen, searchQuery, token]);
 
   async function handleToggleMute() {
     if (!group || muteBusy) return;
     setMuteBusy(true);
     const nextMuted = !group.notificationsMuted;
     try {
-      if (!firestoreModeRef.current) {
-        const res = await fetch('/api/department-group/mute', {
+      const res = await fetchWithTimeout(
+        '/api/department-group/mute',
+        {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({ muted: nextMuted }),
-        }).catch(() => null);
-
-        if (isJsonResponse(res)) {
-          const data = await res!.json().catch(() => ({}));
-          if (res!.ok && typeof data.notificationsMuted === 'boolean') {
-            setGroup((prev) =>
-              prev ? { ...prev, notificationsMuted: data.notificationsMuted } : null,
-            );
-            onShareToast(
-              data.notificationsMuted
-                ? 'Group notifications muted.'
-                : 'Group notifications unmuted.',
-            );
-            return;
-          }
-        }
-        firestoreModeRef.current = true;
-      }
-
-      const savedMuted = await toggleDepartmentGroupMuteInFirestore(currentUser, nextMuted);
-      setGroup((prev) => (prev ? { ...prev, notificationsMuted: savedMuted } : null));
-      onShareToast(
-        savedMuted ? 'Group notifications muted.' : 'Group notifications unmuted.',
+        },
+        6000,
       );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.notificationsMuted === 'boolean') {
+        setGroup((prev) =>
+          prev ? { ...prev, notificationsMuted: data.notificationsMuted } : null,
+        );
+        onShareToast(
+          data.notificationsMuted
+            ? 'Group notifications muted.'
+            : 'Group notifications unmuted.',
+        );
+      }
     } finally {
       setMuteBusy(false);
     }
@@ -274,40 +230,28 @@ export function DepartmentGroupInfoPage({
     if (!group || savingInfo) return;
     setSavingInfo(true);
     try {
-      if (!firestoreModeRef.current) {
-        const res = await fetch('/api/department-group/info', {
+      const res = await fetchWithTimeout(
+        '/api/department-group/info',
+        {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({ description: descDraft.trim() }),
-        }).catch(() => null);
-
-        if (isJsonResponse(res)) {
-          const data = await res!.json().catch(() => ({}));
-          if (res!.ok && typeof data.description === 'string') {
-            setGroup((prev) => (prev ? { ...prev, description: data.description } : null));
-            setEditingDesc(false);
-            onShareToast('Group description updated.');
-          } else {
-            onShareToast(
-              typeof data.error === 'string' ? data.error : 'Could not update description.',
-            );
-          }
-          return;
-        }
-        firestoreModeRef.current = true;
-      }
-
-      const updated = await updateDepartmentGroupInfoInFirestore(currentUser, {
-        description: descDraft.trim(),
-      });
-      setGroup((prev) =>
-        prev ? { ...prev, description: updated.description ?? prev.description } : null,
+        },
+        8000,
       );
-      setEditingDesc(false);
-      onShareToast('Group description updated.');
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.description === 'string') {
+        setGroup((prev) => (prev ? { ...prev, description: data.description } : null));
+        setEditingDesc(false);
+        onShareToast('Group description updated.');
+      } else {
+        onShareToast(
+          typeof data.error === 'string' ? data.error : 'Could not update description.',
+        );
+      }
     } catch (err) {
       onShareToast(
         err instanceof Error ? err.message : 'Could not update description.',
@@ -325,43 +269,28 @@ export function DepartmentGroupInfoPage({
     setSavingInfo(true);
     try {
       const compressedIcon = await compressImageFile(file, { maxDimension: 640 });
-      if (!firestoreModeRef.current) {
-        const formData = new FormData();
-        formData.append('groupPhoto', compressedIcon);
-        const res = await fetchWithTimeout(
-          '/api/department-group/info',
-          {
-            method: 'PATCH',
-            headers: { Authorization: `Bearer ${token}` },
-            body: formData,
-          },
-          10000,
-        ).catch(() => null);
-
-        if (isJsonResponse(res)) {
-          const data = await res!.json().catch(() => ({}));
-          if (res!.ok) {
-            setGroup((prev) =>
-              prev ? { ...prev, groupPhoto: data.groupPhoto ?? prev.groupPhoto } : null,
-            );
-            onShareToast('Group photo updated.');
-          } else {
-            onShareToast(
-              typeof data.error === 'string' ? data.error : 'Could not update group photo.',
-            );
-          }
-          return;
-        }
-        firestoreModeRef.current = true;
-      }
-
-      const updated = await updateDepartmentGroupInfoInFirestore(currentUser, {
-        groupPhotoFile: compressedIcon,
-      });
-      setGroup((prev) =>
-        prev ? { ...prev, groupPhoto: updated.groupPhoto ?? prev.groupPhoto } : null,
+      const formData = new FormData();
+      formData.append('groupPhoto', compressedIcon);
+      const res = await fetchWithTimeout(
+        '/api/department-group/info',
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        },
+        15000,
       );
-      onShareToast('Group photo updated.');
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setGroup((prev) =>
+          prev ? { ...prev, groupPhoto: data.groupPhoto ?? prev.groupPhoto } : null,
+        );
+        onShareToast('Group photo updated.');
+      } else {
+        onShareToast(
+          typeof data.error === 'string' ? data.error : 'Could not update group photo.',
+        );
+      }
     } catch (err) {
       onShareToast(
         err instanceof Error ? err.message : 'Could not update group photo.',
@@ -375,31 +304,23 @@ export function DepartmentGroupInfoPage({
     if (exiting) return;
     setExiting(true);
     try {
-      if (!firestoreModeRef.current) {
-        const res = await fetch('/api/profile/exit-department', {
+      const res = await fetchWithTimeout(
+        '/api/profile/exit-department',
+        {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
-        }).catch(() => null);
-
-        if (isJsonResponse(res)) {
-          const data = await res!.json().catch(() => ({}));
-          if (res!.ok && data.user) {
-            await exitDepartmentGroupInFirestore(currentUser).catch(() => {});
-            setConfirmExitOpen(false);
-            onExitedGroup(data.user as User);
-          } else {
-            onShareToast(
-              typeof data.error === 'string' ? data.error : 'Could not exit group.',
-            );
-          }
-          return;
-        }
-        firestoreModeRef.current = true;
+        },
+        8000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.user) {
+        setConfirmExitOpen(false);
+        onExitedGroup(data.user as User);
+      } else {
+        onShareToast(
+          typeof data.error === 'string' ? data.error : 'Could not exit group.',
+        );
       }
-
-      const updatedUser = await exitDepartmentGroupInFirestore(currentUser);
-      setConfirmExitOpen(false);
-      onExitedGroup(updatedUser);
     } catch {
       onShareToast('Network error. Could not exit group.');
     } finally {
@@ -796,7 +717,7 @@ export function DepartmentGroupInfoPage({
         </div>
       </section>
 
-      {/* Group Members List (photo, Full Name, @Nickname, Department - Level, online status) */}
+      {/* Group Members List */}
       <section className="bg-white dark:bg-[#161221] border-y sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="font-display text-base font-bold text-[#111111] dark:text-white tabular-nums">

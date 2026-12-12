@@ -1,12 +1,50 @@
 import type { ArtistProfile, DepartmentGroupSummary, Post, User, UserProfile } from '../types';
+import { handleSupabaseApiRequest } from '../lib/supabaseApi';
 
-export const DEFAULT_FETCH_TIMEOUT_MS = 5000;
+export const DEFAULT_FETCH_TIMEOUT_MS = 10000;
+
+function isApiPath(input: RequestInfo | URL): boolean {
+  const raw =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.pathname
+        : input.url;
+  if (raw.startsWith('/api/')) return true;
+  try {
+    const u = new URL(raw, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    return u.pathname.startsWith('/api/');
+  } catch {
+    return false;
+  }
+}
 
 export async function fetchWithTimeout(
   input: RequestInfo | URL,
   init: RequestInit = {},
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
 ): Promise<Response> {
+  if (isApiPath(input)) {
+    const effectiveTimeout =
+      typeof FormData !== 'undefined' && init.body instanceof FormData
+        ? Math.max(timeoutMs, 30000)
+        : Math.max(timeoutMs, 10000);
+    let timer = 0;
+    try {
+      return await Promise.race([
+        handleSupabaseApiRequest(input, init),
+        new Promise<never>((_, reject) => {
+          timer = window.setTimeout(() => {
+            const secs = Math.max(1, Math.round(effectiveTimeout / 1000));
+            reject(new Error(`Request timed out after ${secs} seconds.`));
+          }, effectiveTimeout);
+        }),
+      ]);
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
   const controller = new AbortController();
   const existingSignal = init.signal;
   let timedOut = false;

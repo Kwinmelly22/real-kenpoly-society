@@ -1,0 +1,554 @@
+import {
+  KENPOLY_DEPARTMENTS,
+  KENPOLY_LEVELS,
+  isValidDepartment,
+  isValidLevel,
+} from '../../constants/kenpoly';
+import type {
+  AnonymousReactionEmoji,
+  NotificationType,
+  User,
+  UserSummary,
+} from '../../types';
+import {
+  generateUuid,
+  isAudioMime,
+  isImageMime,
+  isVideoMime,
+  sha256Hex,
+  supabase,
+} from '../supabase';
+
+export const OWNER_BIO =
+  'Founder, owner and developer of Real Kenpoly Society.';
+
+export const MAX_POST_PHOTOS = 5;
+export const MAX_EXTRA_CHANNEL_ADMINS = 6;
+export const ONLINE_WINDOW_MS = 2 * 60 * 1000;
+
+export const ALLOWED_ANONYMOUS_EMOJIS: readonly AnonymousReactionEmoji[] = [
+  '❤️',
+  '😂',
+  '😮',
+  '😢',
+  '🔥',
+  '👀',
+];
+
+export interface RawProfileRow {
+  id: string;
+  full_name?: string | null;
+  nickname: string;
+  pin?: string;
+  department: string;
+  level: string;
+  bio?: string | null;
+  profile_picture_url?: string | null;
+  is_owner?: boolean | null;
+  department_unlocked?: boolean | null;
+  theme?: string | null;
+  last_seen_at?: number | null;
+  created_at?: string | number | null;
+}
+
+export function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+export function errorResponse(message: string, status = 400): Response {
+  return jsonResponse({ error: message }, status);
+}
+
+export function parseCreatedAtMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    const num = Number(raw);
+    if (Number.isFinite(num) && num > 0) return num;
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return Date.now();
+}
+
+export function parseMediaUrls(mediaUrl: string | null | undefined, mediaUrlsRaw?: unknown): string[] {
+  if (Array.isArray(mediaUrlsRaw)) {
+    const clean = mediaUrlsRaw.filter((u): u is string => typeof u === 'string' && u.length > 0);
+    if (clean.length > 0) return clean;
+  } else if (typeof mediaUrlsRaw === 'string' && mediaUrlsRaw.trim()) {
+    try {
+      const parsed = JSON.parse(mediaUrlsRaw);
+      if (Array.isArray(parsed)) {
+        const clean = parsed.filter((u): u is string => typeof u === 'string' && u.length > 0);
+        if (clean.length > 0) return clean;
+      }
+    } catch {
+      // Fallback
+    }
+  }
+  return mediaUrl ? [mediaUrl] : [];
+}
+
+export function formatPublicUser(p: RawProfileRow): User {
+  const isOwner = Boolean(p.is_owner);
+  const nickname = String(p.nickname || '').trim();
+  const fullName =
+    typeof p.full_name === 'string' && p.full_name.trim().length >= 2
+      ? p.full_name.trim()
+      : nickname;
+  return {
+    id: String(p.id),
+    fullName,
+    nickname,
+    department: isValidDepartment(p.department) ? p.department : KENPOLY_DEPARTMENTS[0],
+    level: isValidLevel(p.level) ? p.level : KENPOLY_LEVELS[0],
+    bio: isOwner ? OWNER_BIO : typeof p.bio === 'string' ? p.bio : '',
+    isOwner,
+    departmentUnlocked: Boolean(p.department_unlocked),
+    theme: p.theme === 'dark' ? 'dark' : 'light',
+    profilePhoto: p.profile_picture_url ? String(p.profile_picture_url) : null,
+    createdAt: parseCreatedAtMs(p.created_at),
+  };
+}
+
+export function formatUserSummary(p: RawProfileRow): UserSummary {
+  const nickname = String(p.nickname || '').trim();
+  const fullName =
+    typeof p.full_name === 'string' && p.full_name.trim().length >= 2
+      ? p.full_name.trim()
+      : nickname;
+  return {
+    id: String(p.id),
+    fullName,
+    nickname,
+    department: isValidDepartment(p.department) ? p.department : KENPOLY_DEPARTMENTS[0],
+    level: isValidLevel(p.level) ? p.level : KENPOLY_LEVELS[0],
+    profilePhoto: p.profile_picture_url ? String(p.profile_picture_url) : null,
+    isOwner: Boolean(p.is_owner),
+  };
+}
+
+export function makeGroupKey(department: string, level: string): string {
+  return `${department}::${level}`;
+}
+
+export function makeGroupName(department: string, level: string): string {
+  return `${department} - ${level}`;
+}
+
+export function makeDefaultGroupDescription(department: string, level: string): string {
+  return `Official student group for ${department} (${level}) students at Ken Saro-Wiwa Polytechnic, Bori.`;
+}
+
+export function getWatDateKey(timestamp = Date.now()): string {
+  const watDate = new Date(timestamp + 60 * 60 * 1000);
+  return watDate.toISOString().slice(0, 10);
+}
+
+export function getWatStartOfTodayMs(timestamp = Date.now()): number {
+  const dateKey = getWatDateKey(timestamp);
+  const utcMidnight = Date.parse(`${dateKey}T00:00:00.000Z`);
+  return utcMidnight - 60 * 60 * 1000;
+}
+
+export function formatNaira(amount: number): string {
+  return `₦${Number(amount).toLocaleString('en-NG')}`;
+}
+
+export function formatBoostEndsLabel(expiresAt: number | null, now = Date.now()): string | null {
+  if (!expiresAt || expiresAt <= now) return null;
+  const remainingMs = expiresAt - now;
+  const days = Math.ceil(remainingMs / (24 * 60 * 60 * 1000));
+  if (days <= 1) {
+    const hours = Math.max(1, Math.ceil(remainingMs / (60 * 60 * 1000)));
+    if (hours < 24) {
+      return `Boost ends in ${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+    }
+    return 'Boost ends in 1 day';
+  }
+  return `Boost ends in ${days} days`;
+}
+
+export const BORI_MAP_BOUNDS = {
+  south: 4.645,
+  west: 7.328,
+  north: 4.7,
+  east: 7.402,
+};
+
+export function isInsideBoriMap(lat: number, lng: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= BORI_MAP_BOUNDS.south &&
+    lat <= BORI_MAP_BOUNDS.north &&
+    lng >= BORI_MAP_BOUNDS.west &&
+    lng <= BORI_MAP_BOUNDS.east
+  );
+}
+
+export async function parseRequestBody(init?: RequestInit): Promise<{
+  json: Record<string, unknown>;
+  formData: FormData | null;
+  isMultipart: boolean;
+}> {
+  const body = init?.body;
+  if (!body) {
+    return { json: {}, formData: null, isMultipart: false };
+  }
+  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+    const obj: Record<string, unknown> = {};
+    body.forEach((value, key) => {
+      if (typeof value === 'string') {
+        obj[key] = value;
+      }
+    });
+    return { json: obj, formData: body, isMultipart: true };
+  }
+  if (typeof body === 'string') {
+    try {
+      const parsed = JSON.parse(body);
+      return {
+        json: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
+        formData: null,
+        isMultipart: false,
+      };
+    } catch {
+      return { json: {}, formData: null, isMultipart: false };
+    }
+  }
+  return { json: {}, formData: null, isMultipart: false };
+}
+
+export function getFormFiles(formData: FormData | null, ...fieldNames: string[]): File[] {
+  if (!formData) return [];
+  const out: File[] = [];
+  for (const field of fieldNames) {
+    const entries = formData.getAll(field);
+    for (const entry of entries) {
+      if (entry instanceof File && entry.size > 0) {
+        out.push(entry);
+      } else if (
+        typeof entry === 'object' &&
+        entry !== null &&
+        'size' in entry &&
+        'type' in entry &&
+        typeof (entry as Blob).size === 'number' &&
+        (entry as Blob).size > 0
+      ) {
+        out.push(entry as File);
+      }
+    }
+  }
+  return out;
+}
+
+export function validatePostMediaSelection(
+  type: 'text' | 'photo' | 'video' | 'voice',
+  files: File[],
+): { ok: true; selectedFiles: File[] } | { ok: false; error: string } {
+  if (type === 'text') {
+    if (files.length > 0) {
+      return { ok: false, error: 'Text posts cannot contain uploaded media.' };
+    }
+    return { ok: true, selectedFiles: [] };
+  }
+
+  const imageFiles = files.filter((f) => isImageMime(f.type));
+  const videoFiles = files.filter((f) => isVideoMime(f.type));
+  const audioFiles = files.filter((f) => isAudioMime(f.type));
+
+  if (imageFiles.length > 0 && videoFiles.length > 0) {
+    return {
+      ok: false,
+      error: 'You cannot post photo and video together. Choose up to 5 photos OR 1 video.',
+    };
+  }
+  if (imageFiles.length > MAX_POST_PHOTOS) {
+    return { ok: false, error: 'You can only post up to 5 photos.' };
+  }
+  if (videoFiles.length > 1) {
+    return { ok: false, error: 'You can only post 1 video.' };
+  }
+
+  if (type === 'photo') {
+    if (videoFiles.length > 0 || audioFiles.length > 0) {
+      return {
+        ok: false,
+        error: 'You cannot post photo and video together. Choose up to 5 photos OR 1 video.',
+      };
+    }
+    if (imageFiles.length === 0 || imageFiles.length !== files.length) {
+      return { ok: false, error: 'Please select 1 to 5 valid photos.' };
+    }
+    return { ok: true, selectedFiles: imageFiles };
+  }
+
+  if (type === 'video') {
+    if (imageFiles.length > 0 || audioFiles.length > 0) {
+      return {
+        ok: false,
+        error: 'You cannot post photo and video together. Choose up to 5 photos OR 1 video.',
+      };
+    }
+    if (videoFiles.length === 0 || videoFiles.length !== files.length) {
+      return { ok: false, error: 'Please select 1 valid video (MP4, WebM, MOV).' };
+    }
+    return { ok: true, selectedFiles: [videoFiles[0]] };
+  }
+
+  if (audioFiles.length !== 1 || files.length !== 1) {
+    return { ok: false, error: 'Please record a valid voice note.' };
+  }
+  return { ok: true, selectedFiles: [audioFiles[0]] };
+}
+
+export function validateVideoDurationInput(rawDuration: unknown): { ok: true } | { ok: false; error: string } {
+  if (rawDuration === undefined || rawDuration === null || rawDuration === '') {
+    return { ok: true };
+  }
+  const dur = Number(rawDuration);
+  if (!Number.isFinite(dur) || dur <= 0) {
+    return { ok: true };
+  }
+  if (dur > 30.05) {
+    return { ok: false, error: 'Video too long. Max is 30 seconds' };
+  }
+  if (dur < 1) {
+    return { ok: false, error: 'Video too short. Minimum is 1 second.' };
+  }
+  return { ok: true };
+}
+
+export function extractBearerFromHeaders(headers?: HeadersInit): string | null {
+  if (!headers) return null;
+  let authVal = '';
+  if (headers instanceof Headers) {
+    authVal = headers.get('Authorization') || headers.get('authorization') || '';
+  } else if (Array.isArray(headers)) {
+    const pair = headers.find(([k]) => k.toLowerCase() === 'authorization');
+    authVal = pair?.[1] || '';
+  } else {
+    const rec = headers as Record<string, string>;
+    authVal = rec.Authorization || rec.authorization || '';
+  }
+  if (authVal.toLowerCase().startsWith('bearer ')) {
+    const token = authVal.slice(7).trim();
+    return token || null;
+  }
+  return null;
+}
+
+const lastSeenTouchMap = new Map<string, number>();
+
+export async function getAuthUserFromRequest(
+  headers?: HeadersInit,
+): Promise<{ user: User; profileRow: RawProfileRow; token: string } | null> {
+  let token = extractBearerFromHeaders(headers);
+  if (!token && typeof window !== 'undefined') {
+    try {
+      token = window.localStorage.getItem('kenpoly_session_token');
+    } catch {
+      token = null;
+    }
+  }
+  if (!token) return null;
+
+  const tokenHash = await sha256Hex(token);
+  const now = Date.now();
+  const { data: sess, error: sErr } = await supabase
+    .from('app_sessions')
+    .select('user_id, expires_at')
+    .eq('token_hash', tokenHash)
+    .gt('expires_at', now)
+    .maybeSingle();
+
+  if (sErr || !sess?.user_id) return null;
+
+  const { data: profile, error: pErr } = await supabase
+    .from('profiles')
+    .select('*')
+    .eq('id', sess.user_id)
+    .maybeSingle();
+
+  if (pErr || !profile) return null;
+
+  const profileRow = profile as RawProfileRow;
+  const lastTouch = lastSeenTouchMap.get(profileRow.id) || 0;
+  if (now - lastTouch > 15_000) {
+    lastSeenTouchMap.set(profileRow.id, now);
+    void supabase.from('profiles').update({ last_seen_at: now }).eq('id', profileRow.id);
+  }
+
+  return {
+    user: formatPublicUser(profileRow),
+    profileRow,
+    token,
+  };
+}
+
+export async function fetchProfilesMap(ids: string[]): Promise<Map<string, RawProfileRow>> {
+  const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.length > 0)));
+  const map = new Map<string, RawProfileRow>();
+  if (uniqueIds.length === 0) return map;
+
+  const chunkSize = 150;
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    const { data } = await supabase
+      .from('profiles')
+      .select('id, full_name, nickname, department, level, bio, profile_picture_url, is_owner, department_unlocked, theme, last_seen_at, created_at')
+      .in('id', chunk);
+    if (Array.isArray(data)) {
+      for (const row of data as RawProfileRow[]) {
+        map.set(String(row.id), row);
+      }
+    }
+  }
+  return map;
+}
+
+export async function getBlockedUserIdsFor(userId: string): Promise<Set<string>> {
+  const blocked = new Set<string>();
+  const { data } = await supabase
+    .from('blocks')
+    .select('blocker_id, blocked_id')
+    .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`);
+  if (Array.isArray(data)) {
+    for (const r of data as Array<{ blocker_id: string; blocked_id: string }>) {
+      if (r.blocker_id === userId) blocked.add(r.blocked_id);
+      if (r.blocked_id === userId) blocked.add(r.blocker_id);
+    }
+  }
+  return blocked;
+}
+
+export async function isBlockedEitherWay(a: string, b: string): Promise<boolean> {
+  if (a === b) return false;
+  const { data } = await supabase
+    .from('blocks')
+    .select('blocker_id')
+    .or(`and(blocker_id.eq.${a},blocked_id.eq.${b}),and(blocker_id.eq.${b},blocked_id.eq.${a})`)
+    .limit(1);
+  return Array.isArray(data) && data.length > 0;
+}
+
+export async function createNotification(params: {
+  userId: string;
+  actorId: string | null;
+  type: NotificationType;
+  entityId: string | null;
+  messageText: string;
+}): Promise<void> {
+  if (params.actorId && params.actorId === params.userId) return;
+  try {
+    await supabase.from('notifications').insert({
+      id: generateUuid(),
+      user_id: params.userId,
+      actor_id: params.actorId,
+      type: params.type,
+      entity_id: params.entityId,
+      message_text: params.messageText,
+      is_read: false,
+      created_at: Date.now(),
+    });
+  } catch {
+    // Non-blocking notification insert
+  }
+}
+
+export async function notifyMentionedUsers(params: {
+  text: string;
+  actorId: string;
+  postId: string;
+  messageText: string;
+  excludeUserIds?: string[];
+}): Promise<void> {
+  const matches = params.text.match(/@([a-zA-Z0-9_.-]{2,30})/g);
+  if (!matches || matches.length === 0) return;
+
+  const nickLowers = Array.from(new Set(matches.map((m) => m.slice(1).toLowerCase()))).slice(0, 10);
+  const excluded = new Set([params.actorId, ...(params.excludeUserIds || [])]);
+
+  const { data: profiles } = await supabase
+    .from('profiles')
+    .select('id, nickname')
+    .limit(500);
+  if (!Array.isArray(profiles)) return;
+
+  const blocked = await getBlockedUserIdsFor(params.actorId);
+  for (const p of profiles as Array<{ id: string; nickname: string }>) {
+    if (!nickLowers.includes(p.nickname.trim().toLowerCase())) continue;
+    if (excluded.has(p.id) || blocked.has(p.id)) continue;
+    await createNotification({
+      userId: p.id,
+      actorId: params.actorId,
+      type: 'mention',
+      entityId: params.postId,
+      messageText: params.messageText,
+    });
+  }
+}
+
+export async function notifyDepartmentMembersOnJoin(params: {
+  department: string;
+  level: string;
+  joiningUserId: string;
+}): Promise<void> {
+  const { data: members } = await supabase
+    .from('profiles')
+    .select('id')
+    .eq('department', params.department)
+    .eq('level', params.level)
+    .eq('department_unlocked', false)
+    .neq('id', params.joiningUserId)
+    .limit(200);
+
+  if (!Array.isArray(members) || members.length === 0) return;
+  const groupKey = makeGroupKey(params.department, params.level);
+  const groupName = makeGroupName(params.department, params.level);
+
+  await Promise.allSettled(
+    (members as Array<{ id: string }>).map((m) =>
+      createNotification({
+        userId: m.id,
+        actorId: params.joiningUserId,
+        type: 'dept_join',
+        entityId: groupKey,
+        messageText: `joined ${groupName}`,
+      }),
+    ),
+  );
+}
+
+// Resilient JSON store inside school_updates_channel for optional tables when not yet created in Supabase SQL Editor
+export async function getMetaStoreJson<T>(keyId: string, fallbackValue: T): Promise<T> {
+  try {
+    const { data } = await supabase
+      .from('school_updates_channel')
+      .select('description')
+      .eq('id', keyId)
+      .maybeSingle();
+    if (data && typeof data.description === 'string' && data.description.trim()) {
+      return JSON.parse(data.description) as T;
+    }
+  } catch {
+    // Fallback
+  }
+  return fallbackValue;
+}
+
+export async function setMetaStoreJson(keyId: string, nameLabel: string, value: unknown): Promise<void> {
+  await supabase.from('school_updates_channel').upsert(
+    {
+      id: keyId,
+      name: nameLabel,
+      description: JSON.stringify(value),
+      channel_photo: null,
+      updated_at: Date.now(),
+    },
+    { onConflict: 'id' },
+  );
+}

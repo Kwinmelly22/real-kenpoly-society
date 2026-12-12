@@ -322,7 +322,7 @@ export function CrushAnonymousPage({
 
   async function handleToggleCrushLike(postId: string) {
     try {
-      const res = await fetch(`/api/crush-posts/${encodeURIComponent(postId)}/like`, {
+      const res = await fetchWithTimeout(`/api/crush-posts/${encodeURIComponent(postId)}/like`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -351,7 +351,7 @@ export function CrushAnonymousPage({
 
     setCommentBusyId(postId);
     try {
-      const res = await fetch(`/api/crush-posts/${encodeURIComponent(postId)}/comments`, {
+      const res = await fetchWithTimeout(`/api/crush-posts/${encodeURIComponent(postId)}/comments`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -385,7 +385,7 @@ export function CrushAnonymousPage({
 
   async function handleDeleteCrushPost(postId: string) {
     try {
-      const res = await fetch(`/api/crush-posts/${encodeURIComponent(postId)}`, {
+      const res = await fetchWithTimeout(`/api/crush-posts/${encodeURIComponent(postId)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -406,7 +406,7 @@ export function CrushAnonymousPage({
     setAnonPosting(true);
     setAnonPostError('');
     try {
-      const res = await fetch('/api/anonymous-posts', {
+      const res = await fetchWithTimeout('/api/anonymous-posts', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -446,7 +446,7 @@ export function CrushAnonymousPage({
   async function handleAnonymousReact(postId: string, emoji: AnonymousReactionEmoji) {
     setActiveReactionPostId(null);
     try {
-      const res = await fetch(`/api/anonymous-posts/${encodeURIComponent(postId)}/react`, {
+      const res = await fetchWithTimeout(`/api/anonymous-posts/${encodeURIComponent(postId)}/react`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -478,7 +478,7 @@ export function CrushAnonymousPage({
     if (reportBusyId === postId) return;
     setReportBusyId(postId);
     try {
-      const res = await fetch(`/api/anonymous-posts/${encodeURIComponent(postId)}/report`, {
+      const res = await fetchWithTimeout(`/api/anonymous-posts/${encodeURIComponent(postId)}/report`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,

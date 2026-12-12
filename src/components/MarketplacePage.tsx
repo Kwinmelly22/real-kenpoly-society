@@ -460,7 +460,7 @@ export function MarketplacePage({
 
     setOrderBusy(true);
     try {
-      const res = await fetch(`/api/marketplace/${encodeURIComponent(item.id)}/order`, {
+      const res = await fetchWithTimeout(`/api/marketplace/${encodeURIComponent(item.id)}/order`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -500,7 +500,7 @@ export function MarketplacePage({
     if (orderBusy) return;
     setOrderBusy(true);
     try {
-      const res = await fetch(`/api/marketplace/orders/${encodeURIComponent(orderId)}/respond`, {
+      const res = await fetchWithTimeout(`/api/marketplace/orders/${encodeURIComponent(orderId)}/respond`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -531,7 +531,7 @@ export function MarketplacePage({
 
   async function handleMarkSold(item: MarketplaceItem) {
     try {
-      const res = await fetch(`/api/marketplace/${encodeURIComponent(item.id)}/sold`, {
+      const res = await fetchWithTimeout(`/api/marketplace/${encodeURIComponent(item.id)}/sold`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -574,7 +574,7 @@ export function MarketplacePage({
     }
     setEditBusy(true);
     try {
-      const res = await fetch(`/api/marketplace/${encodeURIComponent(editItem.id)}`, {
+      const res = await fetchWithTimeout(`/api/marketplace/${encodeURIComponent(editItem.id)}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -609,7 +609,7 @@ export function MarketplacePage({
     if (!deleteTarget || deleting) return;
     setDeleting(true);
     try {
-      const res = await fetch(`/api/marketplace/${encodeURIComponent(deleteTarget.id)}`, {
+      const res = await fetchWithTimeout(`/api/marketplace/${encodeURIComponent(deleteTarget.id)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -644,7 +644,7 @@ export function MarketplacePage({
     setBoostError('');
 
     try {
-      const res = await fetch(`/api/marketplace/${encodeURIComponent(boostTarget.id)}/boost-request`, {
+      const res = await fetchWithTimeout(`/api/marketplace/${encodeURIComponent(boostTarget.id)}/boost-request`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

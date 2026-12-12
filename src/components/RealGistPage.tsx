@@ -75,7 +75,7 @@ export function RealGistPage({
     setPosting(true);
     setPostError('');
     try {
-      const res = await fetch('/api/real-gist', {
+      const res = await fetchWithTimeout('/api/real-gist', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -99,7 +99,7 @@ export function RealGistPage({
 
   async function handleToggleLike(postId: string) {
     try {
-      const res = await fetch(`/api/real-gist/${encodeURIComponent(postId)}/like`, {
+      const res = await fetchWithTimeout(`/api/real-gist/${encodeURIComponent(postId)}/like`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -128,7 +128,7 @@ export function RealGistPage({
 
     setCommentBusyId(postId);
     try {
-      const res = await fetch(`/api/real-gist/${encodeURIComponent(postId)}/comments`, {
+      const res = await fetchWithTimeout(`/api/real-gist/${encodeURIComponent(postId)}/comments`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -162,7 +162,7 @@ export function RealGistPage({
 
   async function handleDeletePost(postId: string) {
     try {
-      const res = await fetch(`/api/real-gist/${encodeURIComponent(postId)}`, {
+      const res = await fetchWithTimeout(`/api/real-gist/${encodeURIComponent(postId)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });

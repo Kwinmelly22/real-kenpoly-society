@@ -329,8 +329,8 @@ export function BoriMapPage({
   const loadPlacesAndMarkets = useCallback(async () => {
     try {
       const [placesRes, marketRes] = await Promise.all([
-        fetch('/api/bori-map/places', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/marketplace', { headers: { Authorization: `Bearer ${token}` } }),
+        fetchWithTimeout('/api/bori-map/places', { headers: { Authorization: `Bearer ${token}` } }),
+        fetchWithTimeout('/api/marketplace', { headers: { Authorization: `Bearer ${token}` } }),
       ]);
 
       const placesData = await placesRes.json().catch(() => ({ places: [] }));
@@ -590,7 +590,7 @@ export function BoriMapPage({
     setNearbyOpen(true);
     setNearbyLoading(true);
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/bori-map/nearby?q=${encodeURIComponent(place.name)}`,
         { headers: { Authorization: `Bearer ${token}` } },
       );

@@ -211,6 +211,18 @@ export function SettingsPage({
     }
   }, [token, sbHealth.connected, sbHealth.missingTables.length, sbHealth.missingBuckets.length]);
 
+  useEffect(() => {
+    if (
+      !initialCachedSbHealth ||
+      !initialCachedSbHealth.connected ||
+      initialCachedSbHealth.missingTables.length > 0 ||
+      initialCachedSbHealth.missingBuckets.length > 0
+    ) {
+      void checkSupabaseHealth();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   async function handleCopyFullSql() {
     try {
       await navigator.clipboard.writeText(SUPABASE_FULL_SETUP_SQL);

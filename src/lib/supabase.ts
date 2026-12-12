@@ -1,5 +1,4 @@
 import { createClient } from '@supabase/supabase-js';
-import { withTimeout } from '../utils/network';
 
 const DEFAULT_SUPABASE_URL = 'https://pmztqxssbwuyclyptzns.supabase.co';
 const DEFAULT_SUPABASE_KEY = 'sb_publishable_jpyxHCYqX77YHNrYP5jurQ_h_a4WDGg';
@@ -20,12 +19,26 @@ function pickClientEnv(candidates: Array<string | undefined>, fallback: string):
   return fallback;
 }
 
-export const SUPABASE_URL = pickClientEnv([import.meta.env.VITE_SUPABASE_URL], DEFAULT_SUPABASE_URL);
+const metaEnv = (typeof import.meta !== 'undefined' && import.meta.env
+  ? import.meta.env
+  : {}) as Record<string, string | undefined>;
+
+export const SUPABASE_URL = pickClientEnv([metaEnv.VITE_SUPABASE_URL], DEFAULT_SUPABASE_URL);
 
 export const SUPABASE_PUBLISHABLE_KEY = pickClientEnv(
-  [import.meta.env.VITE_SUPABASE_ANON_KEY, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY],
+  [metaEnv.VITE_SUPABASE_ANON_KEY, metaEnv.VITE_SUPABASE_PUBLISHABLE_KEY],
   DEFAULT_SUPABASE_KEY,
 );
+
+export const SUPABASE_STORAGE_BUCKETS = [
+  'avatars',
+  'posts',
+  'statuses',
+  'marketplace',
+  'chat-media',
+] as const;
+
+export type SupabaseStorageBucket = (typeof SUPABASE_STORAGE_BUCKETS)[number];
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: {
@@ -45,7 +58,463 @@ export interface SupabaseProfile {
   level: string;
   bio?: string | null;
   profile_picture_url?: string | null;
+  is_owner?: boolean | null;
+  department_unlocked?: boolean | null;
+  theme?: string | null;
+  last_seen_at?: number | null;
   created_at: string;
+}
+
+export async function raceTimeout<T>(
+  promise: PromiseLike<T>,
+  timeoutMs = 8000,
+  timeoutMessage = 'Request timed out.',
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export function isSupabaseTableMissingError(
+  error: { code?: string; message?: string } | null | undefined,
+): boolean {
+  if (!error) return false;
+  return (
+    error.code === 'PGRST205' ||
+    error.code === '42P01' ||
+    Boolean(
+      error.message &&
+        (error.message.includes('Could not find the table') ||
+          error.message.includes('does not exist')),
+    )
+  );
+}
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+export async function findProfileByNickname(rawNickname: string): Promise<{
+  profile: SupabaseProfile | null;
+  tableMissing: boolean;
+  errorMessage: string | null;
+}> {
+  const cleanNick = rawNickname.trim();
+  const targetLower = cleanNick.toLowerCase();
+  if (!targetLower) {
+    return { profile: null, tableMissing: false, errorMessage: null };
+  }
+
+  try {
+    const { data, error } = await raceTimeout(
+      supabase
+        .from('profiles')
+        .select('*')
+        .ilike('nickname', escapeLikePattern(cleanNick))
+        .limit(10),
+      8000,
+      'Timed out connecting to Supabase.',
+    );
+
+    if (error) {
+      if (isSupabaseTableMissingError(error)) {
+        return {
+          profile: null,
+          tableMissing: true,
+          errorMessage: 'Supabase profiles table has not been created yet.',
+        };
+      }
+      return {
+        profile: null,
+        tableMissing: false,
+        errorMessage: error.message || 'Could not reach Supabase.',
+      };
+    }
+
+    const rows = Array.isArray(data) ? (data as SupabaseProfile[]) : [];
+    const exact = rows.find((r) => r.nickname.trim().toLowerCase() === targetLower) || null;
+    return { profile: exact, tableMissing: false, errorMessage: null };
+  } catch (err) {
+    return {
+      profile: null,
+      tableMissing: false,
+      errorMessage: err instanceof Error ? err.message : 'Timed out connecting to Supabase.',
+    };
+  }
+}
+
+function toHex(buffer: ArrayBuffer | Uint8Array): string {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim();
+  const len = Math.floor(clean.length / 2);
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function generateUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const h = toHex(bytes);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+export function generateSessionToken(): string {
+  const bytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(bytes);
+  return toHex(bytes);
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const encoded = new TextEncoder().encode(text);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
+  return toHex(digest);
+}
+
+const PIN_HASH_PREFIX = 'pbkdf2_sha256$';
+
+export async function hashPinWeb(pin: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(salt);
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(pin),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const derived = await globalThis.crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations: 100_000,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256,
+  );
+  return `${PIN_HASH_PREFIX}${toHex(salt)}$${toHex(derived)}`;
+}
+
+export async function verifyPinWeb(pin: string, storedValue: string): Promise<boolean> {
+  if (!pin || !storedValue) return false;
+  if (!storedValue.startsWith(PIN_HASH_PREFIX)) {
+    // Support legacy plain PIN rows in Supabase so existing users can always sign in
+    return timingSafeEqualStr(pin, String(storedValue).trim());
+  }
+  const rest = storedValue.slice(PIN_HASH_PREFIX.length);
+  const parts = rest.split('$');
+  if (parts.length !== 2) return false;
+  const [saltHex, expectedHashHex] = parts;
+  if (!saltHex || !expectedHashHex) return false;
+  try {
+    const saltBytes = hexToBytes(saltHex);
+    const keyMaterial = await globalThis.crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(pin),
+      'PBKDF2',
+      false,
+      ['deriveBits'],
+    );
+    const derived = await globalThis.crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: saltBytes as unknown as BufferSource,
+        iterations: 100_000,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      256,
+    );
+    return timingSafeEqualStr(toHex(derived), expectedHashHex);
+  } catch {
+    return false;
+  }
+}
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'audio/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/aac': 'm4a',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+};
+
+export function getBaseMime(mime: string | undefined): string {
+  if (!mime) return '';
+  return mime.split(';')[0].trim().toLowerCase();
+}
+
+export function isImageMime(mime: string | undefined): boolean {
+  const b = getBaseMime(mime);
+  return b === 'image/jpeg' || b === 'image/jpg' || b === 'image/png' || b === 'image/webp' || b === 'image/gif';
+}
+
+export function isVideoMime(mime: string | undefined): boolean {
+  const b = getBaseMime(mime);
+  return b === 'video/mp4' || b === 'video/webm' || b === 'video/quicktime';
+}
+
+export function isAudioMime(mime: string | undefined): boolean {
+  const b = getBaseMime(mime);
+  return (
+    b === 'audio/webm' ||
+    b === 'audio/ogg' ||
+    b === 'audio/mp4' ||
+    b === 'audio/x-m4a' ||
+    b === 'audio/aac' ||
+    b === 'audio/mpeg' ||
+    b === 'audio/mp3' ||
+    b === 'audio/wav' ||
+    b === 'audio/x-wav'
+  );
+}
+
+export async function uploadFileToSupabaseStorage(
+  bucket: SupabaseStorageBucket,
+  fileOrBlob: File | Blob,
+  explicitExt?: string,
+): Promise<string> {
+  const baseMime = getBaseMime(fileOrBlob.type);
+  const ext =
+    explicitExt ||
+    MIME_TO_EXT[baseMime] ||
+    (fileOrBlob instanceof File && fileOrBlob.name.includes('.')
+      ? fileOrBlob.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin'
+      : 'bin');
+
+  const objectName = `${generateUuid()}.${ext}`;
+  const contentType = baseMime || 'application/octet-stream';
+
+  const { error } = await raceTimeout(
+    supabase.storage.from(bucket).upload(objectName, fileOrBlob, {
+      contentType,
+      upsert: true,
+    }),
+    25000,
+    `Upload timed out (${bucket}).`,
+  );
+
+  if (error) {
+    throw new Error(`Upload failed (${bucket}): ${error.message}`);
+  }
+
+  const { data } = supabase.storage.from(bucket).getPublicUrl(objectName);
+  if (!data?.publicUrl) {
+    throw new Error('Could not resolve uploaded file URL.');
+  }
+  return data.publicUrl;
+}
+
+export async function uploadFilesToSupabaseStorage(
+  bucket: SupabaseStorageBucket,
+  files: Array<File | Blob>,
+): Promise<string[]> {
+  return Promise.all(files.map((f) => uploadFileToSupabaseStorage(bucket, f)));
+}
+
+export async function removeSupabaseStorageUrls(urls: Array<string | null | undefined>): Promise<void> {
+  const byBucket = new Map<string, string[]>();
+  const marker = '/storage/v1/object/public/';
+  for (const url of urls) {
+    if (!url || !url.includes(marker)) continue;
+    const idx = url.indexOf(marker);
+    const rest = url.slice(idx + marker.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) continue;
+    const bucket = rest.slice(0, slash);
+    const objectPath = decodeURIComponent(rest.slice(slash + 1).split('?')[0]);
+    if (!bucket || !objectPath) continue;
+    const list = byBucket.get(bucket) || [];
+    list.push(objectPath);
+    byBucket.set(bucket, list);
+  }
+
+  await Promise.allSettled(
+    Array.from(byBucket.entries()).map(([bucket, paths]) =>
+      raceTimeout(supabase.storage.from(bucket).remove(paths), 5000),
+    ),
+  );
+}
+
+const CORE_TABLES = [
+  'profiles',
+  'app_sessions',
+  'posts',
+  'post_likes',
+  'post_comments',
+  'statuses',
+  'status_views',
+  'follows',
+  'blocks',
+  'notifications',
+  'messages',
+  'department_level_groups',
+  'department_group_members',
+  'group_messages',
+  'marketplace_items',
+  'marketplace_orders',
+  'marketplace_boost_requests',
+  'school_updates_channel',
+  'school_updates_posts',
+  'events',
+  'event_rsvps',
+  'real_gist_posts',
+  'real_gist_likes',
+  'real_gist_comments',
+  'crush_posts',
+  'anonymous_posts',
+  'artist_profiles',
+  'artist_follows',
+  'artist_bookings',
+] as const;
+
+export interface SupabaseHealthStatus {
+  connected: boolean;
+  missingTables: string[];
+  missingBuckets: string[];
+  error?: string;
+}
+
+export async function checkSupabaseHealthDirect(): Promise<SupabaseHealthStatus> {
+  try {
+    const tableChecks = await raceTimeout(
+      Promise.all(
+        CORE_TABLES.map(async (table) => {
+          const { error } = await supabase.from(table).select('*', { head: true, count: 'exact' }).limit(1);
+          if (error) {
+            return { table, missing: isSupabaseTableMissingError(error), errorMsg: error.message };
+          }
+          return { table, missing: false, errorMsg: null };
+        }),
+      ),
+      10000,
+      'Timed out connecting to Supabase.',
+    );
+
+    const missingTables = tableChecks.filter((t) => t.missing).map((t) => t.table);
+
+    const bucketChecks = await raceTimeout(
+      Promise.all(
+        SUPABASE_STORAGE_BUCKETS.map(async (bucket) => {
+          try {
+            const resp = await fetch(`${SUPABASE_URL}/storage/v1/object/public/${bucket}/__health__`);
+            const text = await resp.text().catch(() => '');
+            const missing =
+              resp.status === 404 ||
+              text.toLowerCase().includes('bucket not found');
+            return { bucket, missing };
+          } catch {
+            return { bucket, missing: true };
+          }
+        }),
+      ),
+      10000,
+      'Timed out checking Supabase storage.',
+    );
+
+    const missingBuckets = bucketChecks.filter((b) => b.missing).map((b) => b.bucket);
+    return {
+      connected: true,
+      missingTables,
+      missingBuckets,
+    };
+  } catch (err) {
+    return {
+      connected: false,
+      missingTables: [],
+      missingBuckets: [],
+      error: err instanceof Error ? err.message : 'Could not reach Supabase.',
+    };
+  }
+}
+
+export interface SupabaseCrushAnonymousStatus {
+  connected: boolean;
+  tableMissing: boolean;
+  permissionDenied: boolean;
+  error: string | null;
+}
+
+export async function verifyCrushAndAnonymousSupabase(): Promise<SupabaseCrushAnonymousStatus> {
+  try {
+    const [crushRes, anonRes] = await raceTimeout(
+      Promise.all([
+        supabase.from('crush_posts').select('id', { head: true, count: 'exact' }).limit(1),
+        supabase.from('anonymous_posts').select('id', { head: true, count: 'exact' }).limit(1),
+      ]),
+      8000,
+      'Timed out connecting to Supabase.',
+    );
+
+    const err = crushRes.error || anonRes.error;
+    if (err) {
+      return {
+        connected: false,
+        tableMissing: isSupabaseTableMissingError(err),
+        permissionDenied: err.code === '42501',
+        error: err.message || 'Could not reach Supabase.',
+      };
+    }
+
+    return {
+      connected: true,
+      tableMissing: false,
+      permissionDenied: false,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      connected: false,
+      tableMissing: false,
+      permissionDenied: false,
+      error: err instanceof Error ? err.message : 'Could not reach Supabase.',
+    };
+  }
 }
 
 export const SUPABASE_PROFILES_SETUP_SQL = `CREATE TABLE IF NOT EXISTS public.profiles (
@@ -329,6 +798,17 @@ CREATE TABLE IF NOT EXISTS public.school_updates_channel (
   updated_at bigint NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS public.school_updates_followers (
+  user_id text PRIMARY KEY,
+  created_at bigint NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.school_updates_admins (
+  user_id text PRIMARY KEY,
+  added_by text NOT NULL,
+  created_at bigint NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS public.school_updates_posts (
   id text PRIMARY KEY,
   author_id text NOT NULL,
@@ -338,6 +818,14 @@ CREATE TABLE IF NOT EXISTS public.school_updates_posts (
   media_url text,
   media_urls jsonb NOT NULL DEFAULT '[]'::jsonb,
   created_at bigint NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.school_updates_reactions (
+  post_id text NOT NULL,
+  user_id text NOT NULL,
+  reaction text NOT NULL,
+  created_at bigint NOT NULL,
+  PRIMARY KEY (post_id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS public.events (
@@ -363,6 +851,14 @@ CREATE TABLE IF NOT EXISTS public.event_rsvps (
   PRIMARY KEY (event_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS public.event_comments (
+  id text PRIMARY KEY,
+  event_id text NOT NULL,
+  user_id text NOT NULL,
+  content text NOT NULL,
+  created_at bigint NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS public.real_gist_posts (
   id text PRIMARY KEY,
   user_id text NOT NULL,
@@ -385,7 +881,46 @@ CREATE TABLE IF NOT EXISTS public.real_gist_comments (
   created_at bigint NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS public.bori_places (
+  id text PRIMARY KEY,
+  creator_id text NOT NULL,
+  name text NOT NULL,
+  description text NOT NULL,
+  category text NOT NULL,
+  lat double precision NOT NULL,
+  lng double precision NOT NULL,
+  photo_urls jsonb NOT NULL DEFAULT '[]'::jsonb,
+  created_at bigint NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.app_visits (
+  id text PRIMARY KEY,
+  user_id text NOT NULL,
+  department text NOT NULL,
+  level text NOT NULL,
+  visit_date text NOT NULL,
+  created_at bigint NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.contact_messages (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  email text NOT NULL,
+  message text NOT NULL,
+  created_at bigint NOT NULL
+);
+
+${SUPABASE_CRUSH_ANONYMOUS_SETUP_SQL}
+
 ${SUPABASE_ARTIST_MEET_SETUP_SQL}
+
+ALTER TABLE public.school_updates_followers DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.school_updates_admins DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.school_updates_reactions DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.event_comments DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bori_places DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.app_visits DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.contact_messages DISABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated;
@@ -405,122 +940,3 @@ CREATE POLICY "Public storage read" ON storage.objects FOR SELECT USING (bucket_
 CREATE POLICY "Public storage write" ON storage.objects FOR INSERT WITH CHECK (bucket_id IN ('avatars', 'posts', 'statuses', 'marketplace', 'chat-media'));
 CREATE POLICY "Public storage update" ON storage.objects FOR UPDATE USING (bucket_id IN ('avatars', 'posts', 'statuses', 'marketplace', 'chat-media'));
 CREATE POLICY "Public storage delete" ON storage.objects FOR DELETE USING (bucket_id IN ('avatars', 'posts', 'statuses', 'marketplace', 'chat-media'));`;
-
-function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
-export function isSupabaseTableMissingError(
-  error: { code?: string; message?: string } | null | undefined,
-): boolean {
-  if (!error) return false;
-  return (
-    error.code === 'PGRST205' ||
-    error.code === '42P01' ||
-    Boolean(
-      error.message &&
-        (error.message.includes('Could not find the table') ||
-          error.message.includes('does not exist')),
-    )
-  );
-}
-
-export interface SupabaseCrushAnonymousStatus {
-  connected: boolean;
-  tableMissing: boolean;
-  permissionDenied: boolean;
-  error: string | null;
-}
-
-export async function verifyCrushAndAnonymousSupabase(): Promise<SupabaseCrushAnonymousStatus> {
-  try {
-    const [crushRes, anonRes] = await withTimeout(
-      Promise.all([
-        supabase.from('crush_posts').select('id').limit(1),
-        supabase.from('anonymous_posts').select('id').limit(1),
-      ]),
-      5000,
-    );
-
-    if (crushRes.error) {
-      console.warn('[Supabase] crush_posts SELECT failed:', crushRes.error);
-    }
-    if (anonRes.error) {
-      console.warn('[Supabase] anonymous_posts SELECT failed:', anonRes.error);
-    }
-
-    const firstError = crushRes.error || anonRes.error;
-    if (!firstError) {
-      return {
-        connected: true,
-        tableMissing: false,
-        permissionDenied: false,
-        error: null,
-      };
-    }
-
-    return {
-      connected: false,
-      tableMissing: isSupabaseTableMissingError(firstError),
-      permissionDenied: firstError.code === '42501',
-      error: firstError.message || 'Unknown Supabase error',
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Network error reaching Supabase';
-    console.warn('[Supabase] SELECT check failed:', err);
-    return {
-      connected: false,
-      tableMissing: false,
-      permissionDenied: false,
-      error: message,
-    };
-  }
-}
-
-export async function findProfileByNickname(rawNickname: string): Promise<{
-  profile: SupabaseProfile | null;
-  tableMissing: boolean;
-  errorMessage: string | null;
-}> {
-  const cleanNick = rawNickname.trim();
-  const targetLower = cleanNick.toLowerCase();
-  if (!targetLower) {
-    return { profile: null, tableMissing: false, errorMessage: null };
-  }
-
-  try {
-    const { data, error } = await withTimeout(
-      supabase
-        .from('profiles')
-        .select('id, nickname, pin, department, level, created_at')
-        .ilike('nickname', escapeLikePattern(cleanNick))
-        .limit(10),
-      5000,
-    );
-
-    if (error) {
-      if (isSupabaseTableMissingError(error)) {
-        return {
-          profile: null,
-          tableMissing: true,
-          errorMessage: 'Supabase profiles table has not been created yet.',
-        };
-      }
-      return {
-        profile: null,
-        tableMissing: false,
-        errorMessage: error.message || 'Could not reach Supabase.',
-      };
-    }
-
-    const rows = Array.isArray(data) ? (data as SupabaseProfile[]) : [];
-    const exact = rows.find((r) => r.nickname.trim().toLowerCase() === targetLower) || null;
-    return { profile: exact, tableMissing: false, errorMessage: null };
-  } catch (err) {
-    return {
-      profile: null,
-      tableMissing: false,
-      errorMessage: err instanceof Error ? err.message : 'Timed out connecting to Supabase.',
-    };
-  }
-}

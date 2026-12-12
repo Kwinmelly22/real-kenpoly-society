@@ -204,7 +204,7 @@ export function SchoolUpdatesPage({
     if (!channel || followBusy) return;
     setFollowBusy(true);
     try {
-      const res = await fetch('/api/school-updates/follow', {
+      const res = await fetchWithTimeout('/api/school-updates/follow', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -234,7 +234,7 @@ export function SchoolUpdatesPage({
     try {
       const formData = new FormData();
       formData.append('channelPhoto', file);
-      const res = await fetch('/api/school-updates/channel', {
+      const res = await fetchWithTimeout('/api/school-updates/channel', {
         method: 'PATCH',
         headers: { Authorization: `Bearer ${token}` },
         body: formData,
@@ -260,7 +260,7 @@ export function SchoolUpdatesPage({
     if (!channel?.isOwner || savingChannelInfo) return;
     setSavingChannelInfo(true);
     try {
-      const res = await fetch('/api/school-updates/channel', {
+      const res = await fetchWithTimeout('/api/school-updates/channel', {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -433,7 +433,7 @@ export function SchoolUpdatesPage({
     if (reactingId === postId) return;
     setReactingId(postId);
     try {
-      const res = await fetch(`/api/school-updates/posts/${encodeURIComponent(postId)}/react`, {
+      const res = await fetchWithTimeout(`/api/school-updates/posts/${encodeURIComponent(postId)}/react`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -460,7 +460,7 @@ export function SchoolUpdatesPage({
     if (!confirmDeletePost || deletingPost) return;
     setDeletingPost(true);
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/school-updates/posts/${encodeURIComponent(confirmDeletePost.id)}`,
         {
           method: 'DELETE',
@@ -486,7 +486,7 @@ export function SchoolUpdatesPage({
     setAdminActionBusyId(userId);
     setAdminModalError('');
     try {
-      const res = await fetch('/api/school-updates/admins', {
+      const res = await fetchWithTimeout('/api/school-updates/admins', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -516,7 +516,7 @@ export function SchoolUpdatesPage({
     setAdminActionBusyId(userId);
     setAdminModalError('');
     try {
-      const res = await fetch(`/api/school-updates/admins/${encodeURIComponent(userId)}`, {
+      const res = await fetchWithTimeout(`/api/school-updates/admins/${encodeURIComponent(userId)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });

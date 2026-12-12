@@ -397,7 +397,7 @@ export function ChatPage({
 
     const timer = window.setTimeout(async () => {
       try {
-        const res = await fetch(`/api/users/search?q=${encodeURIComponent(trimmed)}`, {
+        const res = await fetchWithTimeout(`/api/users/search?q=${encodeURIComponent(trimmed)}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         const data = await res.json().catch(() => ({ users: [] }));
@@ -429,7 +429,7 @@ export function ChatPage({
     if (!confirmDeleteUser || deletingChat) return;
     setDeletingChat(true);
     try {
-      const res = await fetch(`/api/messages/${encodeURIComponent(confirmDeleteUser.id)}`, {
+      const res = await fetchWithTimeout(`/api/messages/${encodeURIComponent(confirmDeleteUser.id)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -449,7 +449,7 @@ export function ChatPage({
     setOrderActionBusy(orderId);
     setError('');
     try {
-      const res = await fetch(`/api/marketplace/orders/${encodeURIComponent(orderId)}/respond`, {
+      const res = await fetchWithTimeout(`/api/marketplace/orders/${encodeURIComponent(orderId)}/respond`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -478,7 +478,7 @@ export function ChatPage({
     setBoostActionBusy(requestId);
     setError('');
     try {
-      const res = await fetch(`/api/owner/boost-requests/${encodeURIComponent(requestId)}/review`, {
+      const res = await fetchWithTimeout(`/api/owner/boost-requests/${encodeURIComponent(requestId)}/review`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -524,7 +524,7 @@ export function ChatPage({
     setError('');
 
     try {
-      const res = await fetch(`/api/messages/${encodeURIComponent(selectedPartner.id)}`, {
+      const res = await fetchWithTimeout(`/api/messages/${encodeURIComponent(selectedPartner.id)}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
