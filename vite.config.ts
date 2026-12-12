@@ -27,7 +27,7 @@ export default defineConfig(() => {
           }
         },
       },
-      // Inline compiled CSS directly into dist/index.html so Netlify/CDN deployments
+      // Inline compiled CSS directly into dist/index.html so static/CDN deployments
       // never lose Tailwind styling from stale HTML or SPA stylesheet redirects.
       {
         name: 'inline-compiled-css',
