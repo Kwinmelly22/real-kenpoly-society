@@ -456,7 +456,7 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
                 setCaption(e.target.value);
                 setError('');
               }}
-              className="w-full rounded-xl border border-zinc-200 dark:border-[#34294D] bg-[#FAFAFC] dark:bg-[#1B1529] px-3.5 py-2.5 text-sm text-[#111111] dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6] focus:border-transparent resize-none"
+              className="w-full rounded-xl border border-zinc-200 dark:border-[#34294D] bg-[#FAFAFC] dark:bg-[#1B1529] px-3.5 py-2.5 text-base text-[#111111] dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6] focus:border-transparent resize-none"
             />
           </div>
 

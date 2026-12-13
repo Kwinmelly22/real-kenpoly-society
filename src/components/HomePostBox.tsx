@@ -249,7 +249,7 @@ export function HomePostBox({
               maxLength={1000}
               disabled={submitting}
               aria-label="What's happening in Kenpoly?"
-              className={`w-full rounded-xl bg-[#F4F4F6] dark:bg-[#1C1926] border border-zinc-200/80 dark:border-[#2E2A3B] px-3.5 py-2.5 text-sm text-[#111111] dark:text-white placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:border-[#5B21B6] focus:bg-white dark:focus:bg-[#1E1A2B] transition-all resize-none ${
+              className={`w-full rounded-xl bg-[#F4F4F6] dark:bg-[#1C1926] border border-zinc-200/80 dark:border-[#2E2A3B] px-3.5 py-2.5 text-base text-[#111111] dark:text-white placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:border-[#5B21B6] focus:bg-white dark:focus:bg-[#1E1A2B] transition-all resize-none ${
                 isExpanded ? 'min-h-[84px]' : 'min-h-[44px]'
               }`}
             />

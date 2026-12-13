@@ -5,6 +5,7 @@ import {
   Crown,
   Home as HomeIcon,
   MapPin,
+  Megaphone,
   MessageCircle,
   PlusSquare,
   RefreshCw,
@@ -894,6 +895,26 @@ export function HomePage({
           </div>
         )}
 
+        {/* Advertise Here Banner - Top of Homepage */}
+        <a
+          href="https://wa.me/2349135374809?text=I%20want%20to%20advertise%20on%20Real%20Kenpoly%20Society"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="flex items-center justify-between gap-2.5 bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-[#DDD6FE] dark:border-[#2C2342] surface-card px-4 py-2.5 hover:bg-[#FAF8FF] dark:hover:bg-[#1B1628] transition-colors"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <span className="w-7 h-7 rounded-lg bg-[#5B21B6] text-white flex items-center justify-center shrink-0">
+              <Megaphone size={14} />
+            </span>
+            <span className="text-xs sm:text-sm font-bold text-[#4C1D95] dark:text-[#DDD6FE] leading-snug">
+              Advertise Here - ₦2k per week - Click to DM
+            </span>
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-[#5B21B6] text-white text-[11px] font-bold shrink-0">
+            DM
+          </span>
+        </a>
+
         {/* Top Search Bar */}
         <section
           aria-label="Search users"
@@ -910,7 +931,7 @@ export function HomePage({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search by Full Name, Nickname, or Department..."
               aria-label="Search Kenpoly users"
-              className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-[#F4F4F6] dark:bg-[#1C1926] pl-10 pr-10 py-2 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6] focus:bg-white dark:focus:bg-[#181522] transition-colors"
+              className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-[#F4F4F6] dark:bg-[#1C1926] pl-10 pr-10 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6] focus:bg-white dark:focus:bg-[#181522] transition-colors"
             />
             {searchQuery && (
               <button
@@ -1442,7 +1463,7 @@ export function HomePage({
       {toastMessage && (
         <div
           role="status"
-          className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-xs font-semibold px-4 py-2.5 rounded-xl shadow-lg whitespace-nowrap"
+          className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-xs font-semibold px-4 py-2.5 rounded-xl shadow-lg text-center"
         >
           {toastMessage}
         </div>

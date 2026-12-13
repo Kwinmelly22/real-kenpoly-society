@@ -422,7 +422,7 @@ export function PostCard({
               setEditError('');
             }}
             placeholder={post.type === 'text' ? 'Write your post...' : 'Edit caption...'}
-            className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] px-3 py-2 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+            className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] px-3 py-2 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
           />
           {editError && (
             <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">
@@ -680,7 +680,7 @@ export function PostCard({
                 setCommentText(e.target.value);
                 setCommentError('');
               }}
-              className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#181522] px-3 py-2 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6]"
+              className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#181522] px-3 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6]"
             />
             <button
               type="submit"

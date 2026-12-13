@@ -255,7 +255,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
                 setFullName(e.target.value);
                 setError('');
               }}
-              className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-sm text-[#1E1035] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
+              className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-base text-[#1E1035] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
             />
           </div>
 
@@ -272,7 +272,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
               placeholder="Unique nickname (no spaces)"
               value={nickname}
               onChange={(e) => handleNicknameChange(e.target.value)}
-              className={`w-full min-h-[46px] rounded-xl border px-3.5 py-2.5 text-sm text-[#1E1035] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:border-transparent ${
+              className={`w-full min-h-[46px] rounded-xl border px-3.5 py-2.5 text-base text-[#1E1035] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:border-transparent ${
                 nicknameError
                   ? 'border-[#6D28D9] bg-[#FAF8FF] dark:bg-[#231B36] focus:ring-[#6D28D9]'
                   : 'border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] focus:ring-[#6D28D9]'
@@ -298,7 +298,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
                 setDepartment(e.target.value);
                 setError('');
               }}
-              className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-sm text-[#1E1035] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
+              className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-base text-[#1E1035] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
             >
               <option value="">Select your department</option>
               {KENPOLY_DEPARTMENTS.map((dept) => (
@@ -322,7 +322,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
                 setLevel(e.target.value);
                 setError('');
               }}
-              className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-sm text-[#1E1035] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
+              className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-base text-[#1E1035] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
             >
               <option value="">Select your level</option>
               {KENPOLY_LEVELS.map((lvl) => (
@@ -349,7 +349,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
                 placeholder="Min 6 digits"
                 value={pin}
                 onChange={(e) => handlePinChange(e.target.value)}
-                className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 py-2.5 text-sm text-[#1E1035] dark:text-white tracking-widest placeholder:tracking-normal placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
+                className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 py-2.5 text-base text-[#1E1035] dark:text-white tracking-widest placeholder:tracking-normal placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent"
               />
               <button
                 type="button"
@@ -378,7 +378,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
                 placeholder="Re-enter PIN"
                 value={confirmPin}
                 onChange={(e) => handleConfirmPinChange(e.target.value)}
-                className={`w-full min-h-[46px] rounded-xl border pl-3.5 pr-12 py-2.5 text-sm text-[#1E1035] dark:text-white tracking-widest placeholder:tracking-normal placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:border-transparent ${
+                className={`w-full min-h-[46px] rounded-xl border pl-3.5 pr-12 py-2.5 text-base text-[#1E1035] dark:text-white tracking-widest placeholder:tracking-normal placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:border-transparent ${
                   pinMatchError ? 'border-[#6D28D9] bg-[#FAF8FF] dark:bg-[#231B36]' : 'border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529]'
                 } focus:ring-[#6D28D9]`}
               />

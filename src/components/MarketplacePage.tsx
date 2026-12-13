@@ -1132,7 +1132,7 @@ export function MarketplacePage({
                   setOrderError('');
                 }}
                 placeholder="e.g. 4000"
-                className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 text-sm font-bold text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 text-base font-bold text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
               <div className="rounded-xl bg-[#F5F3FF] dark:bg-[#231B36] border border-[#DDD6FE] dark:border-[#34294D] p-3 text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
                 Pay only when you see item. Meet in Bori - Bori Market / Kenpoly Gate. Do NOT pay before you see item.
@@ -1219,7 +1219,7 @@ export function MarketplacePage({
                   required
                   value={editTitle}
                   onChange={(e) => setEditTitle(e.target.value)}
-                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white"
                 />
               </div>
 
@@ -1233,7 +1233,7 @@ export function MarketplacePage({
                   required
                   value={editPrice}
                   onChange={(e) => setEditPrice(e.target.value)}
-                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm font-bold text-[#111111] dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base font-bold text-[#111111] dark:text-white"
                 />
               </div>
 
@@ -1246,7 +1246,7 @@ export function MarketplacePage({
                   required
                   value={editLoc}
                   onChange={(e) => setEditLoc(e.target.value)}
-                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white"
                 />
               </div>
 
@@ -1259,7 +1259,7 @@ export function MarketplacePage({
                   required
                   value={editDesc}
                   onChange={(e) => setEditDesc(e.target.value)}
-                  className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-sm text-[#111111] dark:text-white"
+                  className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-base text-[#111111] dark:text-white"
                 />
               </div>
 
@@ -1500,7 +1500,7 @@ export function MarketplacePage({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search items to buy (e.g. Shoe, Laptop, Hostel)..."
               aria-label="Search marketplace items"
-              className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] pl-10 pr-10 py-2 text-sm text-[#111111] dark:text-white placeholder:text-[#6B5F7A] dark:placeholder:text-[#9D92B3] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+              className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] pl-10 pr-10 py-2 text-base text-[#111111] dark:text-white placeholder:text-[#6B5F7A] dark:placeholder:text-[#9D92B3] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
             />
             {searchQuery && (
               <button
@@ -1968,7 +1968,7 @@ export function MarketplacePage({
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder="e.g. Nike Air Sneakers Size 42"
-                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white"
                 />
               </div>
 
@@ -1983,7 +1983,7 @@ export function MarketplacePage({
                   value={priceInput}
                   onChange={(e) => setPriceInput(e.target.value)}
                   placeholder="e.g. 15000"
-                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm font-bold text-[#111111] dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base font-bold text-[#111111] dark:text-white"
                 />
               </div>
             </div>
@@ -1996,7 +1996,7 @@ export function MarketplacePage({
                 <select
                   value={category}
                   onChange={(e) => setCategory(e.target.value)}
-                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white"
                 >
                   {MARKETPLACE_CATEGORIES.map((c) => (
                     <option key={c} value={c}>
@@ -2018,7 +2018,7 @@ export function MarketplacePage({
                   value={locationInput}
                   onChange={(e) => setLocationInput(e.target.value)}
                   placeholder="e.g. Bori Market, Kenpoly Gate"
-                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white"
                 />
                 <datalist id="bori-market-locations">
                   {BORI_LOCATIONS.map((loc) => (
@@ -2039,7 +2039,7 @@ export function MarketplacePage({
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="State real condition, size, and where in Bori buyers can inspect before paying..."
-                className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-sm text-[#111111] dark:text-white"
+                className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-base text-[#111111] dark:text-white"
               />
             </div>
 

@@ -244,7 +244,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
               setFullName(e.target.value);
               setError('');
             }}
-            className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+            className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
           />
         </div>
 
@@ -262,7 +262,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
               setNickname(e.target.value);
               setNicknameError(/\s/.test(e.target.value) ? 'Nickname cannot contain spaces.' : '');
             }}
-            className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+            className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
           />
           {nicknameError && (
             <p role="alert" className="mt-1.5 text-xs font-semibold text-red-600">
@@ -289,7 +289,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
             disabled={!departmentUnlocked}
             value={department}
             onChange={(e) => setDepartment(e.target.value)}
-            className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] disabled:bg-[#F5F3FF] dark:disabled:bg-[#120E1C] disabled:opacity-75 px-3.5 py-2.5 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+            className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] disabled:bg-[#F5F3FF] dark:disabled:bg-[#120E1C] disabled:opacity-75 px-3.5 py-2.5 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
           >
             {KENPOLY_DEPARTMENTS.map((dept) => (
               <option key={dept} value={dept}>
@@ -310,7 +310,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
             disabled={!departmentUnlocked}
             value={level}
             onChange={(e) => setLevel(e.target.value)}
-            className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] disabled:bg-[#F5F3FF] dark:disabled:bg-[#120E1C] disabled:opacity-75 px-3.5 py-2.5 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+            className="w-full min-h-[46px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] disabled:bg-[#F5F3FF] dark:disabled:bg-[#120E1C] disabled:opacity-75 px-3.5 py-2.5 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
           >
             {KENPOLY_LEVELS.map((lvl) => (
               <option key={lvl} value={lvl}>
@@ -348,7 +348,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
               placeholder="Write a short bio about yourself..."
               value={bio}
               onChange={(e) => setBio(e.target.value)}
-              className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-sm text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] resize-none"
+              className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] px-3.5 py-2.5 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9] resize-none"
             />
           )}
         </div>
@@ -370,7 +370,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
                 placeholder="Enter current PIN"
                 value={oldPin}
                 onChange={(e) => setOldPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
-                className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-sm text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-base text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
               <button
                 type="button"
@@ -396,7 +396,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
                 placeholder="Enter new PIN (min 6 digits)"
                 value={newPin}
                 onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
-                className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-sm text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-base text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
               <button
                 type="button"
@@ -422,7 +422,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
                 placeholder="Re-enter new PIN"
                 value={confirmNewPin}
                 onChange={(e) => setConfirmNewPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
-                className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-sm text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-3.5 pr-12 text-base text-[#111111] dark:text-white tracking-widest placeholder:tracking-normal focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
               <button
                 type="button"
