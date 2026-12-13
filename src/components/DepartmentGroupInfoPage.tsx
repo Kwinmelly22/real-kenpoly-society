@@ -8,6 +8,7 @@ import {
   Edit3,
   Image as ImageIcon,
   LogOut,
+  RefreshCw,
   Search,
   Users,
   Video,
@@ -24,7 +25,7 @@ import { formatRelativeTime } from '../utils/time';
 import { compressImageFile } from '../utils/imageCompress';
 import { fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
-import { FullscreenMediaModal, PostVideoPlayer } from './MediaViewer';
+import { FullscreenMediaModal, PostVideoPlayer, ProgressiveImage } from './MediaViewer';
 
 interface DepartmentGroupInfoPageProps {
   currentUser: User;
@@ -57,6 +58,9 @@ export function DepartmentGroupInfoPage({
 }: DepartmentGroupInfoPageProps) {
   const [group, setGroup] = useState<DepartmentGroupInfo | null>(null);
   const [members, setMembers] = useState<DepartmentGroupMember[]>([]);
+  const [hasMoreMembers, setHasMoreMembers] = useState(false);
+  const [totalMembers, setTotalMembers] = useState(0);
+  const [loadingMoreMembers, setLoadingMoreMembers] = useState(false);
   const [sharedMedia, setSharedMedia] = useState<DepartmentGroupSharedMedia[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -92,11 +96,11 @@ export function DepartmentGroupInfoPage({
       if (!silent) setLoading(true);
       try {
         const res = await fetchWithTimeout(
-          '/api/department-group/info',
+          '/api/department-group/info?membersLimit=20&membersOffset=0',
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          8000,
+          5000,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.group) {
@@ -104,7 +108,7 @@ export function DepartmentGroupInfoPage({
             setError(
               typeof data.error === 'string'
                 ? data.error
-                : 'Could not load Group Info.',
+                : 'Could not load Group Info. Tap to retry.',
             );
           }
           return;
@@ -113,12 +117,15 @@ export function DepartmentGroupInfoPage({
         const nextGroup = data.group as DepartmentGroupInfo;
         setGroup(nextGroup);
         setDescDraft(nextGroup.description);
-        setMembers(
-          Array.isArray(data.members)
-            ? (data.members as DepartmentGroupMember[]).filter(
-                (m) => m.department === nextGroup.department && m.level === nextGroup.level,
-              )
-            : [],
+        const initialMembers = Array.isArray(data.members)
+          ? (data.members as DepartmentGroupMember[]).filter(
+              (m) => m.department === nextGroup.department && m.level === nextGroup.level,
+            )
+          : [];
+        setMembers(initialMembers);
+        setHasMoreMembers(Boolean(data.hasMoreMembers));
+        setTotalMembers(
+          typeof data.totalMembers === 'number' ? data.totalMembers : nextGroup.memberCount,
         );
         setSharedMedia(
           Array.isArray(data.sharedMedia)
@@ -128,7 +135,9 @@ export function DepartmentGroupInfoPage({
       } catch (err) {
         if (!silent) {
           setError(
-            err instanceof Error ? err.message : 'Network error. Could not load Group Info.',
+            err instanceof Error
+              ? `${err.message} Tap to retry.`
+              : 'Network error. Could not load Group Info. Tap to retry.',
           );
         }
       } finally {
@@ -138,13 +147,39 @@ export function DepartmentGroupInfoPage({
     [token],
   );
 
+  const loadMoreMembers = useCallback(async () => {
+    if (loadingMoreMembers || !hasMoreMembers || !group) return;
+    setLoadingMoreMembers(true);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/department-group/members?limit=20&offset=${members.length}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const incoming = Array.isArray(data.members)
+        ? (data.members as DepartmentGroupMember[]).filter(
+            (m) => m.department === group.department && m.level === group.level,
+          )
+        : [];
+      setMembers((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        return [...prev, ...incoming.filter((m) => !seen.has(m.id))];
+      });
+      setHasMoreMembers(Boolean(data.hasMore));
+      if (typeof data.total === 'number') {
+        setTotalMembers(data.total);
+      }
+    } catch {
+      onShareToast('Could not load more members. Please retry.');
+    } finally {
+      setLoadingMoreMembers(false);
+    }
+  }, [group, hasMoreMembers, loadingMoreMembers, members.length, onShareToast, token]);
+
   useEffect(() => {
     void loadInfo(false);
-    const poll = window.setInterval(() => {
-      if (document.visibilityState === 'hidden') return;
-      void loadInfo(true);
-    }, 10000);
-    return () => window.clearInterval(poll);
   }, [loadInfo]);
 
   // Search in group debounced query
@@ -342,15 +377,25 @@ export function DepartmentGroupInfoPage({
     return (
       <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center space-y-4">
         <p role="alert" className="text-sm font-semibold text-red-600 dark:text-red-400">
-          {error || 'Group Info unavailable.'}
+          {error || 'Group Info unavailable. Tap to retry.'}
         </p>
-        <button
-          type="button"
-          onClick={onBack}
-          className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold cursor-pointer"
-        >
-          Back
-        </button>
+        <div className="flex items-center justify-center gap-2.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => void loadInfo(false)}
+            className="min-h-[44px] px-5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw size={15} />
+            <span>Retry</span>
+          </button>
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-h-[44px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#4C1D95] dark:text-[#C4B5FD] text-sm font-semibold cursor-pointer"
+          >
+            Back
+          </button>
+        </div>
       </section>
     );
   }
@@ -387,7 +432,7 @@ export function DepartmentGroupInfoPage({
               }}
               className="w-24 h-24 rounded-full overflow-hidden border-2 border-[#DDD6FE] dark:border-[#3E2F63] cursor-pointer"
             >
-              <img
+              <ProgressiveImage
                 src={group.groupPhoto}
                 alt={group.name}
                 className="w-full h-full object-cover"
@@ -625,9 +670,13 @@ export function DepartmentGroupInfoPage({
                                 className="p-2.5 rounded-xl bg-white dark:bg-[#161221] border border-[#EDE9FE] dark:border-[#2C2342] space-y-1"
                               >
                                 <div className="flex items-center justify-between gap-2">
-                                  <span className="text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] truncate">
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenProfile(msg.senderId)}
+                                    className="text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] hover:underline truncate text-left cursor-pointer"
+                                  >
                                     {msg.senderName}
-                                  </span>
+                                  </button>
                                   <span className="text-[10px] text-[#5B4B75] dark:text-[#9D92B3] shrink-0">
                                     {formatRelativeTime(msg.createdAt)}
                                   </span>
@@ -697,7 +746,7 @@ export function DepartmentGroupInfoPage({
                       className="relative aspect-square rounded-xl overflow-hidden bg-[#EDE9FE] dark:bg-[#231B36] border border-[#DDD6FE] dark:border-[#34294D] cursor-pointer"
                     >
                       {item.type === 'photo' ? (
-                        <img
+                        <ProgressiveImage
                           src={item.mediaUrl}
                           alt={item.content || 'Shared media'}
                           className="w-full h-full object-cover"
@@ -721,61 +770,76 @@ export function DepartmentGroupInfoPage({
       <section className="bg-white dark:bg-[#161221] border-y sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="font-display text-base font-bold text-[#111111] dark:text-white tabular-nums">
-            Members ({members.length})
+            Members ({totalMembers || members.length})
           </h2>
         </div>
 
         {members.length === 0 ? (
           <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">No active members.</p>
         ) : (
-          <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
-            {members.map((member) => (
-              <div key={member.id} className="py-3 flex items-center gap-3">
-                <div className="relative shrink-0">
-                  <Avatar
-                    src={member.profilePhoto}
-                    alt={member.fullName}
-                    size="md"
-                    onClick={() => onOpenProfile(member.id)}
-                  />
-                  {member.isOnline && (
-                    <span
-                      title="Online"
-                      className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-[#6D28D9] dark:bg-[#A78BFA] border-2 border-white dark:border-[#161221]"
+          <>
+            <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
+              {members.map((member) => (
+                <div key={member.id} className="py-3 flex items-center gap-3">
+                  <div className="relative shrink-0">
+                    <Avatar
+                      src={member.profilePhoto}
+                      alt={member.fullName}
+                      size="md"
+                      onClick={() => onOpenProfile(member.id)}
                     />
-                  )}
-                </div>
+                    {member.isOnline && (
+                      <span
+                        title="Online"
+                        className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-[#6D28D9] dark:bg-[#A78BFA] border-2 border-white dark:border-[#161221]"
+                      />
+                    )}
+                  </div>
 
+                  <button
+                    type="button"
+                    onClick={() => onOpenProfile(member.id)}
+                    className="flex-1 min-w-0 text-left cursor-pointer"
+                  >
+                    <span className="block text-sm font-bold text-[#111111] dark:text-white hover:underline truncate">
+                      {member.fullName}
+                    </span>
+                    <p className="text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] truncate">
+                      @{member.nickname}
+                    </p>
+                    <div className="flex items-center gap-1.5 text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+                      <span className="truncate">
+                        {member.department} - {member.level}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={`shrink-0 font-semibold ${
+                          member.isOnline
+                            ? 'text-[#6D28D9] dark:text-[#C4B5FD]'
+                            : 'text-[#6B5F7A] dark:text-[#9D92B3]'
+                        }`}
+                      >
+                        {member.isOnline ? 'Online' : 'Offline'}
+                      </span>
+                    </div>
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {hasMoreMembers && (
+              <div className="pt-2 text-center">
                 <button
                   type="button"
-                  onClick={() => onOpenProfile(member.id)}
-                  className="flex-1 min-w-0 text-left cursor-pointer"
+                  disabled={loadingMoreMembers}
+                  onClick={() => void loadMoreMembers()}
+                  className="min-h-[42px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
                 >
-                  <span className="block text-sm font-bold text-[#111111] dark:text-white hover:underline truncate">
-                    {member.fullName}
-                  </span>
-                  <p className="text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] truncate">
-                    @{member.nickname}
-                  </p>
-                  <div className="flex items-center gap-1.5 text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
-                    <span className="truncate">
-                      {member.department} - {member.level}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className={`shrink-0 font-semibold ${
-                        member.isOnline
-                          ? 'text-[#6D28D9] dark:text-[#C4B5FD]'
-                          : 'text-[#6B5F7A] dark:text-[#9D92B3]'
-                      }`}
-                    >
-                      {member.isOnline ? 'Online' : 'Offline'}
-                    </span>
-                  </div>
+                  {loadingMoreMembers ? 'Loading members...' : 'Load more members'}
                 </button>
               </div>
-            ))}
-          </div>
+            )}
+          </>
         )}
       </section>
 

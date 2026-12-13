@@ -15,14 +15,17 @@ import {
 } from '../supabase';
 import {
   OWNER_BIO,
+  applyArtistBadgeToUserSummary,
   createNotification,
   errorResponse,
   fetchProfilesMap,
   formatPublicUser,
   formatUserSummary,
+  getArtistBadgesMap,
   getAuthUserFromRequest,
   getBlockedUserIdsFor,
   getFormFiles,
+  invalidateAuthCacheByUserId,
   isBlockedEitherWay,
   jsonResponse,
   notifyDepartmentMembersOnJoin,
@@ -34,6 +37,7 @@ import { hydratePostsList } from './feed';
 import {
   ensureUserDepartmentMembershipStrict,
   getDepartmentMemberCountStrict,
+  invalidateDeptGroupCaches,
 } from './groups';
 
 export async function handleSocialRoutes(
@@ -49,10 +53,13 @@ export async function handleSocialRoutes(
     if (!q) return jsonResponse({ users: [] });
 
     const blockedSet = await getBlockedUserIdsFor(auth.user.id);
-    const { data } = await supabase
-      .from('profiles')
-      .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
-      .limit(400);
+    const [{ data }, badgeMap] = await Promise.all([
+      supabase
+        .from('profiles')
+        .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+        .limit(400),
+      getArtistBadgesMap(),
+    ]);
 
     const users = (Array.isArray(data) ? (data as RawProfileRow[]) : [])
       .filter((r) => !blockedSet.has(r.id))
@@ -60,13 +67,14 @@ export async function handleSocialRoutes(
         const fn = (r.full_name || r.nickname || '').toLowerCase();
         const nn = (r.nickname || '').toLowerCase();
         const dp = (r.department || '').toLowerCase();
-        return fn.includes(q) || nn.includes(q) || dp.includes(q);
+        const sk = (badgeMap.get(r.id)?.skill || '').toLowerCase();
+        return fn.includes(q) || nn.includes(q) || dp.includes(q) || sk.includes(q);
       })
       .sort((a, b) =>
         (a.full_name || a.nickname || '').localeCompare(b.full_name || b.nickname || ''),
       )
       .slice(0, 30)
-      .map(formatUserSummary);
+      .map((r) => applyArtistBadgeToUserSummary(formatUserSummary(r), badgeMap));
 
     return jsonResponse({ users });
   }
@@ -76,25 +84,35 @@ export async function handleSocialRoutes(
     if (!auth) return errorResponse('Authentication required.', 401);
     const blockedSet = await getBlockedUserIdsFor(auth.user.id);
 
-    const [{ data: usersRows }, { data: postRows }] = await Promise.all([
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 30) : 10;
+
+    const [{ data: usersRows }, { data: postRows }, badgeMap] = await Promise.all([
       supabase
         .from('profiles')
         .select('id, full_name, nickname, department, level, profile_picture_url, is_owner, created_at')
         .order('created_at', { ascending: false })
-        .limit(60),
-      supabase.from('posts').select('*').order('created_at', { ascending: false }).limit(50),
+        .limit(limit + 8),
+      supabase
+        .from('posts')
+        .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+        .order('created_at', { ascending: false })
+        .limit(limit + 4),
+      getArtistBadgesMap(),
     ]);
 
     const users = (Array.isArray(usersRows) ? (usersRows as RawProfileRow[]) : [])
       .filter((u) => !blockedSet.has(u.id))
-      .slice(0, 50)
-      .map(formatUserSummary);
+      .slice(0, limit)
+      .map((u) => applyArtistBadgeToUserSummary(formatUserSummary(u), badgeMap));
 
-    const posts = await hydratePostsList(
-      Array.isArray(postRows) ? (postRows as Array<Record<string, unknown>>) : [],
-      auth.user.id,
-      blockedSet,
-    );
+    const posts = (
+      await hydratePostsList(
+        Array.isArray(postRows) ? (postRows as Array<Record<string, unknown>>) : [],
+        auth.user.id,
+        blockedSet,
+      )
+    ).slice(0, limit);
 
     return jsonResponse({ users, posts });
   }
@@ -105,6 +123,31 @@ export async function handleSocialRoutes(
     if (!auth) return errorResponse('Authentication required.', 401);
     const currentUserId = auth.user.id;
     const targetId = decodeURIComponent(userProfileMatch[1]);
+
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 20) : 10;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+    const postsOnly = url.searchParams.get('postsOnly') === '1';
+
+    if (postsOnly) {
+      if (targetId !== currentUserId && (await isBlockedEitherWay(currentUserId, targetId))) {
+        return errorResponse('You cannot view this profile.', 403);
+      }
+      const blockedSet = await getBlockedUserIdsFor(currentUserId);
+      const { data: targetPosts } = await supabase
+        .from('posts')
+        .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+        .eq('user_id', targetId)
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit);
+
+      const rawList = Array.isArray(targetPosts) ? (targetPosts as Array<Record<string, unknown>>) : [];
+      const hasMorePosts = rawList.length > limit;
+      const pageList = hasMorePosts ? rawList.slice(0, limit) : rawList;
+      const posts = await hydratePostsList(pageList, currentUserId, blockedSet);
+      return jsonResponse({ posts, hasMorePosts });
+    }
 
     const { data: targetRow } = await supabase
       .from('profiles')
@@ -145,6 +188,7 @@ export async function handleSocialRoutes(
       { data: followCheck },
       departmentMemberCount,
       blockedSet,
+      targetPostsRes,
     ] = await Promise.all([
       supabase.from('posts').select('id', { head: true, count: 'exact' }).eq('user_id', targetId),
       supabase
@@ -163,24 +207,30 @@ export async function handleSocialRoutes(
         .maybeSingle(),
       getDepartmentMemberCountStrict(target.department, target.level),
       getBlockedUserIdsFor(currentUserId),
+      isBlockedByMe
+        ? Promise.resolve({ data: [] as Array<Record<string, unknown>> })
+        : supabase
+            .from('posts')
+            .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+            .eq('user_id', targetId)
+            .order('created_at', { ascending: false })
+            .range(offset, offset + limit),
     ]);
 
-    let posts: Awaited<ReturnType<typeof hydratePostsList>> = [];
-    if (!isBlockedByMe) {
-      const { data: targetPosts } = await supabase
-        .from('posts')
-        .select('*')
-        .eq('user_id', targetId)
-        .order('created_at', { ascending: false })
-        .limit(50);
-      posts = await hydratePostsList(
-        Array.isArray(targetPosts) ? (targetPosts as Array<Record<string, unknown>>) : [],
-        currentUserId,
-        blockedSet,
-      );
-    }
+    const rawPosts = Array.isArray(targetPostsRes.data)
+      ? (targetPostsRes.data as Array<Record<string, unknown>>)
+      : [];
+    const hasMorePosts = rawPosts.length > limit;
+    const pagePosts = hasMorePosts ? rawPosts.slice(0, limit) : rawPosts;
+    const posts = isBlockedByMe
+      ? []
+      : await hydratePostsList(pagePosts, currentUserId, blockedSet);
 
-    const summary = formatUserSummary(target);
+    const [summaryBase, badgeMap] = await Promise.all([
+      Promise.resolve(formatUserSummary(target)),
+      getArtistBadgesMap(),
+    ]);
+    const summary = applyArtistBadgeToUserSummary(summaryBase, badgeMap);
     return jsonResponse({
       profile: {
         ...summary,
@@ -194,6 +244,7 @@ export async function handleSocialRoutes(
         createdAt: parseCreatedAtMs(target.created_at),
       },
       posts,
+      hasMorePosts,
     });
   }
 
@@ -413,6 +464,7 @@ export async function handleSocialRoutes(
       void removeSupabaseStorageUrls([oldPhotoUrl]);
     }
 
+    invalidateAuthCacheByUserId(auth.user.id);
     return jsonResponse({
       profilePhoto: newPhotoUrl,
       user: formatPublicUser(updated as RawProfileRow),
@@ -436,6 +488,8 @@ export async function handleSocialRoutes(
     }
 
     const formatted = formatPublicUser(updated as RawProfileRow);
+    invalidateAuthCacheByUserId(auth.user.id);
+    invalidateDeptGroupCaches(auth.user.id, formatted.department, formatted.level);
     const departmentMemberCount = await getDepartmentMemberCountStrict(
       formatted.department,
       formatted.level,
@@ -557,6 +611,9 @@ export async function handleSocialRoutes(
     }
 
     const formatted = formatPublicUser(updated as RawProfileRow);
+    invalidateAuthCacheByUserId(user.id);
+    invalidateDeptGroupCaches(user.id, user.department, user.level);
+    invalidateDeptGroupCaches(user.id, department, level);
     const wasUnlocked = user.departmentUnlocked;
     await ensureUserDepartmentMembershipStrict(formatted);
     if (wasUnlocked) {
@@ -577,6 +634,7 @@ export async function handleSocialRoutes(
     const theme = json.theme === 'dark' ? 'dark' : json.theme === 'light' ? 'light' : null;
     if (!theme) return errorResponse('Invalid theme.', 400);
     await supabase.from('profiles').update({ theme }).eq('id', auth.user.id);
+    invalidateAuthCacheByUserId(auth.user.id);
     return jsonResponse({ theme });
   }
 

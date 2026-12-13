@@ -65,6 +65,9 @@ export function CrushAnonymousPage({
   // Crush state (Tab 1)
   const [crushPosts, setCrushPosts] = useState<CrushPost[]>([]);
   const [crushLoading, setCrushLoading] = useState(true);
+  const [crushLoadingMore, setCrushLoadingMore] = useState(false);
+  const [crushHasMore, setCrushHasMore] = useState(false);
+  const [crushOldestCursor, setCrushOldestCursor] = useState<string | null>(null);
   const [crushError, setCrushError] = useState('');
   const [crushContent, setCrushContent] = useState('');
   const [crushPhotos, setCrushPhotos] = useState<Array<{ file: File; previewUrl: string }>>([]);
@@ -83,6 +86,9 @@ export function CrushAnonymousPage({
   // Anonymous state (Tab 2)
   const [anonPosts, setAnonPosts] = useState<AnonymousPost[]>([]);
   const [anonLoading, setAnonLoading] = useState(true);
+  const [anonLoadingMore, setAnonLoadingMore] = useState(false);
+  const [anonHasMore, setAnonHasMore] = useState(false);
+  const [anonOldestCursor, setAnonOldestCursor] = useState<string | null>(null);
   const [anonError, setAnonError] = useState('');
   const [anonContent, setAnonContent] = useState('');
   const [anonPosting, setAnonPosting] = useState(false);
@@ -108,7 +114,7 @@ export function CrushAnonymousPage({
     setCrushError('');
     try {
       const res = await fetchWithTimeout(
-        '/api/crush-posts',
+        '/api/crush-posts?limit=10',
         {
           headers: { Authorization: `Bearer ${token}` },
         },
@@ -116,10 +122,16 @@ export function CrushAnonymousPage({
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setCrushError(data.error || 'Could not load Crush posts.');
+        setCrushError(
+          data.error
+            ? `${data.error} Tap to retry.`
+            : 'Could not load Crush posts. Tap to retry.',
+        );
         return;
       }
       setCrushPosts(Array.isArray(data.posts) ? (data.posts as CrushPost[]) : []);
+      setCrushHasMore(Boolean(data.hasMore));
+      setCrushOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
       if (data.supabaseConnected === false && data.supabaseError) {
         setSupabaseStatus({
           connected: false,
@@ -129,18 +141,44 @@ export function CrushAnonymousPage({
         });
       }
     } catch {
-      setCrushError('Could not connect to load Crush posts.');
+      setCrushError('Could not load Crush posts. Tap to retry.');
     } finally {
       setCrushLoading(false);
     }
   }, [token]);
+
+  async function loadMoreCrushPosts() {
+    if (crushLoadingMore || !crushHasMore || !crushOldestCursor) return;
+    setCrushLoadingMore(true);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/crush-posts?limit=10&before=${encodeURIComponent(crushOldestCursor)}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const incoming = Array.isArray(data.posts) ? (data.posts as CrushPost[]) : [];
+      setCrushPosts((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const unique = incoming.filter((p) => !seen.has(p.id));
+        return [...prev, ...unique];
+      });
+      setCrushHasMore(Boolean(data.hasMore));
+      setCrushOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+    } catch {
+      // Ignore transient pagination errors
+    } finally {
+      setCrushLoadingMore(false);
+    }
+  }
 
   const loadAnonymousPosts = useCallback(async () => {
     setAnonLoading(true);
     setAnonError('');
     try {
       const res = await fetchWithTimeout(
-        '/api/anonymous-posts',
+        '/api/anonymous-posts?limit=10',
         {
           headers: { Authorization: `Bearer ${token}` },
         },
@@ -148,10 +186,16 @@ export function CrushAnonymousPage({
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setAnonError(data.error || 'Could not load Anonymous posts.');
+        setAnonError(
+          data.error
+            ? `${data.error} Tap to retry.`
+            : 'Could not load Anonymous posts. Tap to retry.',
+        );
         return;
       }
       setAnonPosts(Array.isArray(data.posts) ? (data.posts as AnonymousPost[]) : []);
+      setAnonHasMore(Boolean(data.hasMore));
+      setAnonOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
       if (data.supabaseConnected === false && data.supabaseError) {
         setSupabaseStatus({
           connected: false,
@@ -161,11 +205,37 @@ export function CrushAnonymousPage({
         });
       }
     } catch {
-      setAnonError('Could not connect to load Anonymous posts.');
+      setAnonError('Could not load Anonymous posts. Tap to retry.');
     } finally {
       setAnonLoading(false);
     }
   }, [token]);
+
+  async function loadMoreAnonymousPosts() {
+    if (anonLoadingMore || !anonHasMore || !anonOldestCursor) return;
+    setAnonLoadingMore(true);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/anonymous-posts?limit=10&before=${encodeURIComponent(anonOldestCursor)}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const incoming = Array.isArray(data.posts) ? (data.posts as AnonymousPost[]) : [];
+      setAnonPosts((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const unique = incoming.filter((p) => !seen.has(p.id));
+        return [...prev, ...unique];
+      });
+      setAnonHasMore(Boolean(data.hasMore));
+      setAnonOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+    } catch {
+      // Ignore transient pagination errors
+    } finally {
+      setAnonLoadingMore(false);
+    }
+  }
 
   useEffect(() => {
     checkSupabaseConnection();
@@ -641,7 +711,7 @@ export function CrushAnonymousPage({
                     setCrushPostError('');
                   }}
                   placeholder="Share your crush or admiration (text and pictures only, no video)..."
-                  className="flex-1 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-sm text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                  className="flex-1 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                 />
               </div>
 
@@ -922,7 +992,7 @@ export function CrushAnonymousPage({
                               }))
                             }
                             placeholder="Write a comment..."
-                            className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-xs text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                            className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                           />
                           <button
                             type="submit"
@@ -940,6 +1010,19 @@ export function CrushAnonymousPage({
                   </article>
                 );
               })}
+
+              {crushHasMore && (
+                <div className="pt-1 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={loadMoreCrushPosts}
+                    disabled={crushLoadingMore}
+                    className="min-h-[44px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] disabled:opacity-50 cursor-pointer"
+                  >
+                    {crushLoadingMore ? 'Loading...' : 'Load older posts'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -967,7 +1050,7 @@ export function CrushAnonymousPage({
                   setAnonPostError('');
                 }}
                 placeholder="Write an anonymous confession or thought (text only)..."
-                className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-sm text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
 
               {anonPostError && (
@@ -1157,6 +1240,19 @@ export function CrushAnonymousPage({
                   </article>
                 );
               })}
+
+              {anonHasMore && (
+                <div className="pt-1 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={loadMoreAnonymousPosts}
+                    disabled={anonLoadingMore}
+                    className="min-h-[44px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] disabled:opacity-50 cursor-pointer"
+                  >
+                    {anonLoadingMore ? 'Loading...' : 'Load older posts'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

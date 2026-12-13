@@ -10,6 +10,7 @@ import {
   Megaphone,
   MessageCircle,
   Music,
+  RefreshCw,
   ShoppingBag,
   Tag,
   UserPlus,
@@ -92,9 +93,11 @@ export function NotificationsPage({
 }: NotificationsPageProps) {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   const loadNotifications = useCallback(async () => {
     setLoading(true);
+    setError('');
     try {
       const res = await fetchWithTimeout(
         '/api/notifications',
@@ -102,12 +105,16 @@ export function NotificationsPage({
         5000,
       );
       const data = await res.json().catch(() => ({ notifications: [] }));
+      if (!res.ok) {
+        setError('Could not load notifications. Tap to retry.');
+        return;
+      }
       setNotifications(
         Array.isArray(data.notifications) ? (data.notifications as NotificationItem[]) : [],
       );
       onNotificationsCleared();
     } catch {
-      // Stop loading cleanly after 5s timeout
+      setError('Could not load notifications. Tap to retry.');
     } finally {
       setLoading(false);
     }
@@ -212,6 +219,20 @@ export function NotificationsPage({
           <p className="py-10 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
             Loading notifications...
           </p>
+        ) : error ? (
+          <div className="py-12 px-6 text-center space-y-3">
+            <p role="alert" className="text-sm font-medium text-red-600 dark:text-red-400">
+              {error}
+            </p>
+            <button
+              type="button"
+              onClick={loadNotifications}
+              className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw size={15} />
+              <span>Retry</span>
+            </button>
+          </div>
         ) : notifications.length === 0 ? (
           <div className="py-14 px-6 text-center space-y-2">
             <Bell size={32} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />

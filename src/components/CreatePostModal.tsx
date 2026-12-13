@@ -15,13 +15,24 @@ const MAX_PHOTOS = 5;
 interface CreatePostModalProps {
   isOpen: boolean;
   token: string;
+  editingPost?: Post | null;
   onClose: () => void;
   onCreated: (post: Post) => void;
+  onUpdated?: (post: Post) => void;
 }
 
-export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePostModalProps) {
+export function CreatePostModal({
+  isOpen,
+  token,
+  editingPost = null,
+  onClose,
+  onCreated,
+  onUpdated,
+}: CreatePostModalProps) {
   const [tab, setTab] = useState<PostTab>('text');
   const [caption, setCaption] = useState('');
+  const [existingPhotoUrls, setExistingPhotoUrls] = useState<string[]>([]);
+  const [existingVideoUrl, setExistingVideoUrl] = useState<string | null>(null);
   const [photoFiles, setPhotoFiles] = useState<File[]>([]);
   const [photoPreviewUrls, setPhotoPreviewUrls] = useState<string[]>([]);
   const [videoFile, setVideoFile] = useState<File | null>(null);
@@ -48,11 +59,63 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
     };
   }, []);
 
+  // Preload post data whenever editingPost or modal open state changes
+  useEffect(() => {
+    if (!isOpen) return;
+    setError('');
+    setUploadProgress(null);
+    setPhotoFiles([]);
+    setPhotoPreviewUrls((prev) => {
+      prev.forEach((u) => URL.revokeObjectURL(u));
+      return [];
+    });
+    setVideoFile(null);
+    setVideoPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setVideoDurationSeconds(null);
+
+    if (editingPost) {
+      setTab(editingPost.type);
+      setCaption(editingPost.caption ?? '');
+      if (editingPost.type === 'photo') {
+        const urls =
+          editingPost.mediaUrls && editingPost.mediaUrls.length > 0
+            ? editingPost.mediaUrls
+            : editingPost.mediaUrl
+              ? [editingPost.mediaUrl]
+              : [];
+        setExistingPhotoUrls(urls);
+        setExistingVideoUrl(null);
+      } else if (editingPost.type === 'video') {
+        setExistingPhotoUrls([]);
+        setExistingVideoUrl(editingPost.mediaUrl ?? null);
+      } else {
+        setExistingPhotoUrls([]);
+        setExistingVideoUrl(null);
+      }
+    } else {
+      setTab('text');
+      setCaption('');
+      setExistingPhotoUrls([]);
+      setExistingVideoUrl(null);
+    }
+  }, [isOpen, editingPost]);
+
   if (!isOpen) return null;
+
+  const isEditMode = Boolean(editingPost);
+  const totalPhotosCount = existingPhotoUrls.length + photoFiles.length;
+  const hasAnyPhoto = totalPhotosCount > 0;
+  const hasAnyVideo = Boolean(videoFile) || Boolean(existingVideoUrl);
+  const activeVideoSrc = videoPreviewUrl || existingVideoUrl;
 
   function resetMedia() {
     photoPreviewUrls.forEach((u) => URL.revokeObjectURL(u));
     if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
+    setExistingPhotoUrls([]);
+    setExistingVideoUrl(null);
     setPhotoFiles([]);
     setPhotoPreviewUrls([]);
     setVideoFile(null);
@@ -64,11 +127,11 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
   }
 
   function switchTab(nextTab: PostTab) {
-    if (nextTab === 'video' && photoFiles.length > 0) {
+    if (nextTab === 'video' && hasAnyPhoto) {
       setError('You cannot post photo and video together.');
       return;
     }
-    if (nextTab === 'photo' && videoFile) {
+    if (nextTab === 'photo' && hasAnyVideo) {
       setError('You cannot post photo and video together.');
       return;
     }
@@ -82,12 +145,12 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
     if (picked.length === 0) return;
     setError('');
 
-    if (videoFile) {
+    if (hasAnyVideo) {
       setError('You cannot post photo and video together.');
       return;
     }
 
-    if (photoFiles.length + picked.length > MAX_PHOTOS) {
+    if (totalPhotosCount + picked.length > MAX_PHOTOS) {
       setError('You can only post up to 5 photos.');
       return;
     }
@@ -108,7 +171,12 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
     setPhotoPreviewUrls((prev) => [...prev, ...nextUrls]);
   }
 
-  function removePhotoAt(index: number) {
+  function removeExistingPhotoAt(index: number) {
+    setExistingPhotoUrls((prev) => prev.filter((_, i) => i !== index));
+    setError('');
+  }
+
+  function removeNewPhotoAt(index: number) {
     const removedUrl = photoPreviewUrls[index];
     if (removedUrl) URL.revokeObjectURL(removedUrl);
     setPhotoFiles((prev) => prev.filter((_, i) => i !== index));
@@ -122,12 +190,12 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
     if (picked.length === 0) return;
     setError('');
 
-    if (photoFiles.length > 0) {
+    if (hasAnyPhoto) {
       setError('You cannot post photo and video together.');
       return;
     }
 
-    if (picked.length > 1 || videoFile) {
+    if (picked.length > 1 || hasAnyVideo) {
       setError('You can only post 1 video.');
       return;
     }
@@ -140,6 +208,7 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
     }
 
     if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
+    setExistingVideoUrl(null);
     setVideoFile(file);
     setVideoPreviewUrl(check.objectUrl);
     setVideoDurationSeconds(check.durationSeconds);
@@ -147,6 +216,7 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
 
   function removeVideo() {
     if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
+    setExistingVideoUrl(null);
     setVideoFile(null);
     setVideoPreviewUrl(null);
     setVideoDurationSeconds(null);
@@ -159,24 +229,37 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
     if (submittingRef.current) return;
     setError('');
 
-    if (photoFiles.length > 0 && videoFile) {
+    if (hasAnyPhoto && hasAnyVideo) {
       setError('You cannot post photo and video together.');
       return;
     }
 
-    if (tab === 'text' && !caption.trim()) {
-      setError('Please write something to post.');
-      return;
-    }
+    const effectiveTab: PostTab = hasAnyPhoto
+      ? 'photo'
+      : hasAnyVideo
+        ? 'video'
+        : isEditMode
+          ? 'text'
+          : tab;
 
-    if (tab === 'photo' && photoFiles.length === 0) {
-      setError('Please select 1 to 5 photos to post.');
-      return;
-    }
-
-    if (tab === 'video' && !videoFile) {
-      setError('Please select a video to post.');
-      return;
+    if (!isEditMode) {
+      if (effectiveTab === 'text' && !caption.trim()) {
+        setError('Please write something to post.');
+        return;
+      }
+      if (effectiveTab === 'photo' && !hasAnyPhoto) {
+        setError('Please select 1 to 5 photos to post.');
+        return;
+      }
+      if (effectiveTab === 'video' && !hasAnyVideo) {
+        setError('Please select a video to post.');
+        return;
+      }
+    } else {
+      if (effectiveTab === 'text' && !caption.trim() && !hasAnyPhoto && !hasAnyVideo) {
+        setError('Please write something or attach a photo/video.');
+        return;
+      }
     }
 
     submittingRef.current = true;
@@ -184,13 +267,23 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
     setUploadProgress(0);
     try {
       const formData = new FormData();
-      formData.append('type', tab);
+      formData.append('type', effectiveTab);
       formData.append('caption', caption.trim());
 
-      if (tab === 'photo') {
+      if (isEditMode) {
+        const keptUrls =
+          effectiveTab === 'photo'
+            ? existingPhotoUrls
+            : effectiveTab === 'video' && !videoFile && existingVideoUrl
+              ? [existingVideoUrl]
+              : [];
+        formData.append('existingMediaUrls', JSON.stringify(keptUrls));
+      }
+
+      if (effectiveTab === 'photo' && photoFiles.length > 0) {
         const compressed = await compressImageFiles(photoFiles, { maxDimension: 1440 });
         compressed.forEach((f) => formData.append('media', f));
-      } else if (tab === 'video' && videoFile) {
+      } else if (effectiveTab === 'video' && videoFile) {
         formData.append('media', videoFile);
         if (videoDurationSeconds !== null) {
           formData.append('videoDurationSeconds', String(videoDurationSeconds));
@@ -201,21 +294,32 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
         post?: Post;
         error?: string;
       }>({
-        url: '/api/posts',
+        url: isEditMode && editingPost ? `/api/posts/${encodeURIComponent(editingPost.id)}` : '/api/posts',
+        method: isEditMode ? 'PATCH' : 'POST',
         token,
         formData,
         onProgress: (pct) => setUploadProgress(pct),
       });
 
       if (!ok || !data.post) {
-        setError(typeof data.error === 'string' ? data.error : 'Could not publish post.');
+        setError(
+          typeof data.error === 'string'
+            ? data.error
+            : isEditMode
+              ? 'Could not update post.'
+              : 'Could not publish post.',
+        );
         return;
       }
 
       resetMedia();
       setCaption('');
       setTab('text');
-      onCreated(data.post);
+      if (isEditMode) {
+        onUpdated?.(data.post);
+      } else {
+        onCreated(data.post);
+      }
       onClose();
     } catch {
       setError('Network error. Please try again.');
@@ -226,8 +330,9 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
     }
   }
 
-  const hideVideoTab = photoFiles.length > 0;
-  const hidePhotoTab = Boolean(videoFile);
+  const hideVideoTab = hasAnyPhoto;
+  const hidePhotoTab = hasAnyVideo;
+  const combinedPhotoPreviews = [...existingPhotoUrls, ...photoPreviewUrls];
 
   return (
     <div
@@ -239,7 +344,7 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
       <div className="w-full sm:max-w-lg bg-white dark:bg-[#161221] rounded-t-3xl sm:rounded-2xl border border-zinc-200 dark:border-[#2C2342] shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-100 dark:border-[#2C2342]">
           <h2 id="create-post-title" className="font-display text-lg font-bold text-[#111111] dark:text-white">
-            Create Post
+            {isEditMode ? 'Edit Post' : 'Create Post'}
           </h2>
           <button
             type="button"
@@ -282,7 +387,7 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
                 }`}
               >
                 <ImageIcon size={16} />
-                <span>Photo{photoFiles.length > 0 ? ` (${photoFiles.length}/5)` : ''}</span>
+                <span>Photo{totalPhotosCount > 0 ? ` (${totalPhotosCount}/5)` : ''}</span>
               </button>
             )}
 
@@ -297,7 +402,7 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
                 }`}
               >
                 <Video size={16} />
-                <span>Video{videoFile ? ' (1/1)' : ''}</span>
+                <span>Video{hasAnyVideo ? ' (1/1)' : ''}</span>
               </button>
             )}
           </div>
@@ -323,11 +428,11 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
                 className="sr-only"
               />
 
-              {photoPreviewUrls.length > 0 ? (
+              {combinedPhotoPreviews.length > 0 ? (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] tabular-nums">
-                      Selected photos: {photoFiles.length}/{MAX_PHOTOS}
+                      Selected photos: {totalPhotosCount}/{MAX_PHOTOS}
                     </span>
                     <button
                       type="button"
@@ -341,7 +446,7 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
                   {/* Swipeable preview */}
                   <div className="rounded-2xl overflow-hidden border border-[#EDE9FE] dark:border-[#2C2342]">
                     <SwipeablePhotoGallery
-                      images={photoPreviewUrls}
+                      images={combinedPhotoPreviews}
                       altPrefix="Selected photo preview"
                       compact
                     />
@@ -349,16 +454,16 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
 
                   {/* Thumbnail strip with remove X & add button */}
                   <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                    {photoPreviewUrls.map((url, idx) => (
-                      <div key={url} className="relative w-16 h-16 shrink-0">
+                    {existingPhotoUrls.map((url, idx) => (
+                      <div key={`existing-${url}-${idx}`} className="relative w-16 h-16 shrink-0">
                         <img
                           src={url}
-                          alt={`Selected photo ${idx + 1}`}
+                          alt={`Existing photo ${idx + 1}`}
                           className="w-16 h-16 rounded-xl object-cover border border-[#DDD6FE] dark:border-[#34294D]"
                         />
                         <button
                           type="button"
-                          onClick={() => removePhotoAt(idx)}
+                          onClick={() => removeExistingPhotoAt(idx)}
                           aria-label={`Remove photo ${idx + 1}`}
                           className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-[#111111] text-white flex items-center justify-center shadow-xs cursor-pointer"
                         >
@@ -366,7 +471,24 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
                         </button>
                       </div>
                     ))}
-                    {photoFiles.length < MAX_PHOTOS && (
+                    {photoPreviewUrls.map((url, idx) => (
+                      <div key={`new-${url}`} className="relative w-16 h-16 shrink-0">
+                        <img
+                          src={url}
+                          alt={`Selected photo ${existingPhotoUrls.length + idx + 1}`}
+                          className="w-16 h-16 rounded-xl object-cover border border-[#DDD6FE] dark:border-[#34294D]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => removeNewPhotoAt(idx)}
+                          aria-label={`Remove new photo ${idx + 1}`}
+                          className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-[#111111] text-white flex items-center justify-center shadow-xs cursor-pointer"
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ))}
+                    {totalPhotosCount < MAX_PHOTOS && (
                       <button
                         type="button"
                         onClick={() => photoInputRef.current?.click()}
@@ -401,27 +523,28 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
                 ref={videoInputRef}
                 id="post-video-input"
                 type="file"
-                multiple
                 accept="video/mp4,video/webm,video/quicktime"
                 onChange={handleVideoChange}
                 className="sr-only"
               />
-              {videoPreviewUrl ? (
+              {activeVideoSrc ? (
                 <div className="space-y-1.5">
                   <div className="relative rounded-2xl overflow-hidden border border-[#EDE9FE] dark:border-[#2C2342] bg-[#0D0B14]">
-                    <PostVideoPlayer src={videoPreviewUrl} compact />
+                    <PostVideoPlayer src={activeVideoSrc} compact />
                     <button
                       type="button"
                       onClick={removeVideo}
-                      aria-label="Remove selected video"
+                      aria-label="Remove video"
                       className="absolute top-2 right-2 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full bg-white/90 text-[#111111] shadow-sm hover:bg-white cursor-pointer z-10"
                     >
                       <X size={18} />
                     </button>
                   </div>
-                  <p className="text-xs font-semibold text-zinc-600 dark:text-zinc-300 tabular-nums">
-                    Video duration: {formatVideoDuration(videoDurationSeconds)} · Max 0:30
-                  </p>
+                  {videoDurationSeconds !== null && (
+                    <p className="text-xs font-semibold text-zinc-600 dark:text-zinc-300 tabular-nums">
+                      Video duration: {formatVideoDuration(videoDurationSeconds)} · Max 0:30
+                    </p>
+                  )}
                 </div>
               ) : (
                 <label
@@ -466,7 +589,9 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
                 <span>
                   {tab === 'video' && videoDurationSeconds
                     ? `Uploading video (${formatVideoDuration(videoDurationSeconds)})`
-                    : 'Uploading post...'}
+                    : isEditMode
+                      ? 'Saving changes...'
+                      : 'Uploading post...'}
                 </span>
                 <span>{uploadProgress}%</span>
               </div>
@@ -484,7 +609,13 @@ export function CreatePostModal({ isOpen, token, onClose, onCreated }: CreatePos
             disabled={submitting}
             className="w-full min-h-[48px] rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white font-semibold text-sm shadow-sm transition-colors cursor-pointer"
           >
-            {submitting ? 'Publishing...' : 'Post'}
+            {submitting
+              ? isEditMode
+                ? 'Saving...'
+                : 'Publishing...'
+              : isEditMode
+                ? 'Save Changes'
+                : 'Post'}
           </button>
         </form>
       </div>

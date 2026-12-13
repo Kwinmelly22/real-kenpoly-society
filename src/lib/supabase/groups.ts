@@ -1,5 +1,5 @@
 import { isValidDepartment, isValidLevel } from '../../constants/kenpoly';
-import type { User } from '../../types';
+import type { ChatMessageType, MessageReplyPreview, User } from '../../types';
 import {
   generateUuid,
   isImageMime,
@@ -9,11 +9,14 @@ import {
   uploadFilesToSupabaseStorage,
 } from '../supabase';
 import {
+  MSG_META_KEY,
   ONLINE_WINDOW_MS,
+  applyArtistBadgeToUserSummary,
   createNotification,
   errorResponse,
   fetchProfilesMap,
   formatUserSummary,
+  getArtistBadgesMap,
   getAuthUserFromRequest,
   getFormFiles,
   jsonResponse,
@@ -22,23 +25,67 @@ import {
   makeGroupName,
   parseMediaUrls,
   parseRequestBody,
+  setMetaStoreJson,
   validatePostMediaSelection,
   validateVideoDurationInput,
   type RawProfileRow,
 } from './helpers';
+import { getMsgMetaStore } from './messaging';
+
+const DEPT_GROUP_CACHE_TTL_MS = 60_000;
+
+const deptCountCache = new Map<string, { count: number; cachedAt: number }>();
+const deptMembershipCache = new Map<
+  string,
+  {
+    department: string;
+    level: string;
+    unlocked: boolean;
+    notificationsMuted: boolean;
+    cachedAt: number;
+  }
+>();
+const groupMetaCache = new Map<
+  string,
+  {
+    groupKey: string;
+    name: string;
+    description: string;
+    groupPhoto: string | null;
+    cachedAt: number;
+  }
+>();
+
+export function invalidateDeptGroupCaches(userId?: string, department?: string, level?: string): void {
+  if (userId) deptMembershipCache.delete(userId);
+  if (department && level) {
+    const key = makeGroupKey(department, level);
+    deptCountCache.delete(key);
+    groupMetaCache.delete(key);
+  }
+}
 
 export async function getDepartmentMemberCountStrict(
   department: string,
   level: string,
 ): Promise<number> {
   if (!isValidDepartment(department) || !isValidLevel(level)) return 0;
+  const key = makeGroupKey(department, level);
+  const cached = deptCountCache.get(key);
+  const now = Date.now();
+  if (cached && now - cached.cachedAt < DEPT_GROUP_CACHE_TTL_MS) {
+    return cached.count;
+  }
+
   const { count } = await supabase
     .from('profiles')
     .select('id', { head: true, count: 'exact' })
     .eq('department', department)
     .eq('level', level)
     .eq('department_unlocked', false);
-  return typeof count === 'number' ? count : 0;
+  const finalCount = typeof count === 'number' ? count : 0;
+  deptCountCache.set(key, { count: finalCount, cachedAt: now });
+  return finalCount;
 }
 
 export async function ensureUserDepartmentMembershipStrict(user: User): Promise<{
@@ -46,8 +93,32 @@ export async function ensureUserDepartmentMembershipStrict(user: User): Promise<
   level: string;
   notificationsMuted: boolean;
 } | null> {
+  const now = Date.now();
+  const cachedMem = deptMembershipCache.get(user.id);
+  if (
+    cachedMem &&
+    now - cachedMem.cachedAt < DEPT_GROUP_CACHE_TTL_MS &&
+    cachedMem.unlocked === Boolean(user.departmentUnlocked) &&
+    cachedMem.department === user.department &&
+    cachedMem.level === user.level
+  ) {
+    if (cachedMem.unlocked) return null;
+    return {
+      department: cachedMem.department,
+      level: cachedMem.level,
+      notificationsMuted: cachedMem.notificationsMuted,
+    };
+  }
+
   if (user.departmentUnlocked) {
     await supabase.from('department_group_members').delete().eq('user_id', user.id);
+    deptMembershipCache.set(user.id, {
+      department: user.department,
+      level: user.level,
+      unlocked: true,
+      notificationsMuted: false,
+      cachedAt: now,
+    });
     return null;
   }
   if (!isValidDepartment(user.department) || !isValidLevel(user.level)) {
@@ -55,11 +126,18 @@ export async function ensureUserDepartmentMembershipStrict(user: User): Promise<
   }
 
   const groupKey = makeGroupKey(user.department, user.level);
-  const { data: existing } = await supabase
-    .from('department_group_members')
-    .select('user_id, department, level, notifications_muted')
-    .eq('user_id', user.id)
-    .maybeSingle();
+  const [{ data: existing }, { data: groupMeta }] = await Promise.all([
+    supabase
+      .from('department_group_members')
+      .select('user_id, department, level, notifications_muted')
+      .eq('user_id', user.id)
+      .maybeSingle(),
+    supabase
+      .from('department_level_groups')
+      .select('group_key')
+      .eq('group_key', groupKey)
+      .maybeSingle(),
+  ]);
 
   let muted = false;
   if (
@@ -67,27 +145,24 @@ export async function ensureUserDepartmentMembershipStrict(user: User): Promise<
     existing.department !== user.department ||
     existing.level !== user.level
   ) {
-    muted = Boolean(existing?.notifications_muted) && existing?.department === user.department && existing?.level === user.level;
+    muted =
+      Boolean(existing?.notifications_muted) &&
+      existing?.department === user.department &&
+      existing?.level === user.level;
     await supabase.from('department_group_members').upsert(
       {
         user_id: user.id,
         department: user.department,
         level: user.level,
         notifications_muted: muted,
-        joined_at: Date.now(),
+        joined_at: now,
       },
       { onConflict: 'user_id' },
     );
+    deptCountCache.delete(groupKey);
   } else {
     muted = Boolean(existing.notifications_muted);
   }
-
-  // Ensure group metadata row exists
-  const { data: groupMeta } = await supabase
-    .from('department_level_groups')
-    .select('group_key')
-    .eq('group_key', groupKey)
-    .maybeSingle();
 
   if (!groupMeta) {
     const memberCount = await getDepartmentMemberCountStrict(user.department, user.level);
@@ -105,6 +180,14 @@ export async function ensureUserDepartmentMembershipStrict(user: User): Promise<
     );
   }
 
+  deptMembershipCache.set(user.id, {
+    department: user.department,
+    level: user.level,
+    unlocked: false,
+    notificationsMuted: muted,
+    cachedAt: now,
+  });
+
   return {
     department: user.department,
     level: user.level,
@@ -114,12 +197,23 @@ export async function ensureUserDepartmentMembershipStrict(user: User): Promise<
 
 async function getGroupMetaRow(department: string, level: string) {
   const groupKey = makeGroupKey(department, level);
+  const now = Date.now();
+  const cached = groupMetaCache.get(groupKey);
+  if (cached && now - cached.cachedAt < DEPT_GROUP_CACHE_TTL_MS) {
+    return {
+      groupKey: cached.groupKey,
+      name: cached.name,
+      description: cached.description,
+      groupPhoto: cached.groupPhoto,
+    };
+  }
+
   const { data } = await supabase
     .from('department_level_groups')
     .select('*')
     .eq('group_key', groupKey)
     .maybeSingle();
-  return {
+  const meta = {
     groupKey,
     name: makeGroupName(department, level),
     description:
@@ -128,6 +222,8 @@ async function getGroupMetaRow(department: string, level: string) {
         : makeDefaultGroupDescription(department, level),
     groupPhoto: typeof data?.group_photo === 'string' && data.group_photo ? data.group_photo : null,
   };
+  groupMetaCache.set(groupKey, { ...meta, cachedAt: now });
+  return meta;
 }
 
 async function getStrictMembersList(department: string, level: string) {
@@ -200,12 +296,15 @@ export async function handleGroupsRoutes(
       });
     }
 
-    const { data: lastRows } = await supabase
-      .from('group_messages')
-      .select('*')
-      .eq('group_key', meta.groupKey)
-      .order('created_at', { ascending: false })
-      .limit(1);
+    const [{ data: lastRows }, msgMeta] = await Promise.all([
+      supabase
+        .from('group_messages')
+        .select('*')
+        .eq('group_key', meta.groupKey)
+        .order('created_at', { ascending: false })
+        .limit(1),
+      getMsgMetaStore(),
+    ]);
 
     let lastMessage = null;
     if (Array.isArray(lastRows) && lastRows[0]) {
@@ -214,22 +313,27 @@ export async function handleGroupsRoutes(
       const profilesMap = await fetchProfilesMap([senderId]);
       const senderProfile = profilesMap.get(senderId);
       if (senderProfile) {
-        const mediaUrls = parseMediaUrls(
-          typeof r.media_url === 'string' ? r.media_url : null,
-          r.media_urls,
-        );
+        const mId = String(r.id);
+        const mMeta = msgMeta.group[mId] || {};
+        const isDeleted = Boolean(mMeta.isDeleted);
+        const mediaUrls = isDeleted
+          ? []
+          : parseMediaUrls(typeof r.media_url === 'string' ? r.media_url : null, r.media_urls);
         lastMessage = {
-          id: String(r.id),
+          id: mId,
           groupKey: String(r.group_key),
           senderId,
-          type: String(r.type || 'text'),
-          content: String(r.content || ''),
-          mediaUrl: mediaUrls[0] ?? (typeof r.media_url === 'string' ? r.media_url : null),
+          type: isDeleted ? 'text' : String(r.type || 'text'),
+          content: isDeleted ? 'This message was deleted' : String(r.content || ''),
+          mediaUrl: isDeleted ? null : mediaUrls[0] ?? (typeof r.media_url === 'string' ? r.media_url : null),
           mediaUrls,
-          durationSeconds:
-            r.duration_seconds !== null && r.duration_seconds !== undefined
+          durationSeconds: isDeleted
+            ? null
+            : r.duration_seconds !== null && r.duration_seconds !== undefined
               ? Number(r.duration_seconds)
               : null,
+          editedAt: isDeleted ? null : mMeta.editedAt ?? null,
+          isDeleted,
           createdAt: Number(r.created_at),
           sender: formatUserSummary(senderProfile),
         };
@@ -261,16 +365,32 @@ export async function handleGroupsRoutes(
       return errorResponse('Only active members of this departmental group can view Group Info.', 403);
     }
 
-    const meta = await getGroupMetaRow(membership.department, membership.level);
-    const members = await getStrictMembersList(membership.department, membership.level);
+    const rawMembersLimit = Number(url.searchParams.get('membersLimit'));
+    const membersLimit =
+      Number.isFinite(rawMembersLimit) && rawMembersLimit > 0
+        ? Math.min(Math.floor(rawMembersLimit), 40)
+        : 20;
+    const rawMembersOffset = Number(url.searchParams.get('membersOffset'));
+    const membersOffset =
+      Number.isFinite(rawMembersOffset) && rawMembersOffset >= 0
+        ? Math.floor(rawMembersOffset)
+        : 0;
 
-    const { data: msgRows } = await supabase
-      .from('group_messages')
-      .select('id, type, content, media_url, media_urls, sender_id, created_at')
-      .eq('group_key', meta.groupKey)
-      .in('type', ['photo', 'video'])
-      .order('created_at', { ascending: false })
-      .limit(100);
+    const meta = await getGroupMetaRow(membership.department, membership.level);
+    const [allMembers, { data: msgRows }] = await Promise.all([
+      getStrictMembersList(membership.department, membership.level),
+      supabase
+        .from('group_messages')
+        .select('id, type, content, media_url, media_urls, sender_id, created_at')
+        .eq('group_key', meta.groupKey)
+        .in('type', ['photo', 'video'])
+        .order('created_at', { ascending: false })
+        .limit(40),
+    ]);
+
+    const totalMembers = allMembers.length;
+    const pagedMembers = allMembers.slice(membersOffset, membersOffset + membersLimit);
+    const hasMoreMembers = membersOffset + pagedMembers.length < totalMembers;
 
     const mediaRows = Array.isArray(msgRows) ? (msgRows as Array<Record<string, unknown>>) : [];
     const senderIds = mediaRows.map((m) => String(m.sender_id));
@@ -318,11 +438,13 @@ export async function handleGroupsRoutes(
         level: membership.level,
         description: meta.description,
         groupPhoto: meta.groupPhoto,
-        memberCount: members.length,
+        memberCount: totalMembers,
         isMember: true,
         notificationsMuted: membership.notificationsMuted,
       },
-      members: members.map(({ joinedAt: _j, ...m }) => m),
+      members: pagedMembers.map(({ joinedAt: _j, ...m }) => m),
+      hasMoreMembers,
+      totalMembers,
       sharedMedia,
     });
   }
@@ -380,6 +502,8 @@ export async function handleGroupsRoutes(
       { onConflict: 'group_key' },
     );
 
+    invalidateDeptGroupCaches(user.id, membership.department, membership.level);
+
     if (photoFile && meta.groupPhoto && meta.groupPhoto !== nextPhoto) {
       void removeSupabaseStorageUrls([meta.groupPhoto]);
     }
@@ -405,6 +529,7 @@ export async function handleGroupsRoutes(
       .update({ notifications_muted: muted })
       .eq('user_id', auth.user.id);
 
+    invalidateDeptGroupCaches(auth.user.id);
     return jsonResponse({ notificationsMuted: muted });
   }
 
@@ -420,7 +545,7 @@ export async function handleGroupsRoutes(
     if (!q) return jsonResponse({ messages: [], members: [] });
 
     const groupKey = makeGroupKey(membership.department, membership.level);
-    const [allMembers, { data: msgRows }] = await Promise.all([
+    const [allMembers, { data: msgRows }, msgMeta] = await Promise.all([
       getStrictMembersList(membership.department, membership.level),
       supabase
         .from('group_messages')
@@ -428,6 +553,7 @@ export async function handleGroupsRoutes(
         .eq('group_key', groupKey)
         .order('created_at', { ascending: false })
         .limit(200),
+      getMsgMetaStore(),
     ]);
 
     const matchingMembers = allMembers
@@ -438,6 +564,7 @@ export async function handleGroupsRoutes(
       .slice(0, 25);
 
     const matchingMsgs = (Array.isArray(msgRows) ? (msgRows as Array<Record<string, unknown>>) : [])
+      .filter((m) => !msgMeta.group[String(m.id)]?.isDeleted)
       .filter((m) => String(m.content || '').toLowerCase().includes(q))
       .slice(0, 40);
 
@@ -476,9 +603,19 @@ export async function handleGroupsRoutes(
       return errorResponse('Only active members of this departmental group can view members.', 403);
     }
 
-    const members = await getStrictMembersList(membership.department, membership.level);
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 40) : 20;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+    const allMembers = await getStrictMembersList(membership.department, membership.level);
+    const paged = allMembers.slice(offset, offset + limit);
+    const hasMore = offset + paged.length < allMembers.length;
+
     return jsonResponse({
-      members: members.map(({ joinedAt: _j, lastSeenAt: _l, ...m }) => m),
+      members: paged.map(({ joinedAt: _j, lastSeenAt: _l, ...m }) => m),
+      hasMore,
+      total: allMembers.length,
     });
   }
 
@@ -503,42 +640,65 @@ export async function handleGroupsRoutes(
       );
     }
 
-    const [meta, memberCount, { data: msgRows }] = await Promise.all([
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 50) : 30;
+    const rawBefore = Number(url.searchParams.get('before'));
+    const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
+
+    let msgQuery = supabase
+      .from('group_messages')
+      .select('id, group_key, sender_id, type, content, media_url, media_urls, duration_seconds, created_at')
+      .eq('group_key', groupKey)
+      .order('created_at', { ascending: false })
+      .limit(limit + 1);
+
+    if (before !== null) {
+      msgQuery = msgQuery.lt('created_at', before);
+    }
+
+    const [meta, memberCount, { data: msgRows }, msgMeta, badgeMap] = await Promise.all([
       getGroupMetaRow(membership.department, membership.level),
       getDepartmentMemberCountStrict(membership.department, membership.level),
-      supabase
-        .from('group_messages')
-        .select('*')
-        .eq('group_key', groupKey)
-        .order('created_at', { ascending: true })
-        .limit(300),
+      msgQuery,
+      getMsgMetaStore(),
+      getArtistBadgesMap(),
     ]);
 
-    const rows = Array.isArray(msgRows) ? (msgRows as Array<Record<string, unknown>>) : [];
+    const rawDesc = Array.isArray(msgRows) ? (msgRows as Array<Record<string, unknown>>) : [];
+    const hasMore = rawDesc.length > limit;
+    const rows = (hasMore ? rawDesc.slice(0, limit) : rawDesc).reverse();
+    const oldestCursor = rows[0] ? Number(rows[0].created_at) || null : null;
+
     const profilesMap = await fetchProfilesMap(rows.map((r) => String(r.sender_id)));
 
     const messages = rows
       .map((r) => {
         const sender = profilesMap.get(String(r.sender_id));
         if (!sender) return null;
-        const mediaUrls = parseMediaUrls(
-          typeof r.media_url === 'string' ? r.media_url : null,
-          r.media_urls,
-        );
+        const mId = String(r.id);
+        const mMeta = msgMeta.group[mId] || {};
+        const isDeleted = Boolean(mMeta.isDeleted);
+        const mediaUrls = isDeleted
+          ? []
+          : parseMediaUrls(typeof r.media_url === 'string' ? r.media_url : null, r.media_urls);
         return {
-          id: String(r.id),
+          id: mId,
           groupKey: String(r.group_key),
           senderId: String(r.sender_id),
-          type: String(r.type || 'text'),
-          content: String(r.content || ''),
-          mediaUrl: mediaUrls[0] ?? (typeof r.media_url === 'string' ? r.media_url : null),
+          type: isDeleted ? 'text' : String(r.type || 'text'),
+          content: isDeleted ? 'This message was deleted' : String(r.content || ''),
+          mediaUrl: isDeleted ? null : mediaUrls[0] ?? (typeof r.media_url === 'string' ? r.media_url : null),
           mediaUrls,
-          durationSeconds:
-            r.duration_seconds !== null && r.duration_seconds !== undefined
+          durationSeconds: isDeleted
+            ? null
+            : r.duration_seconds !== null && r.duration_seconds !== undefined
               ? Number(r.duration_seconds)
               : null,
+          editedAt: isDeleted ? null : mMeta.editedAt ?? null,
+          isDeleted,
+          replyTo: isDeleted ? null : mMeta.replyTo ?? null,
           createdAt: Number(r.created_at),
-          sender: formatUserSummary(sender),
+          sender: applyArtistBadgeToUserSummary(formatUserSummary(sender), badgeMap),
         };
       })
       .filter(Boolean);
@@ -555,6 +715,8 @@ export async function handleGroupsRoutes(
         isMember: true,
       },
       messages,
+      hasMore,
+      oldestCursor,
     });
   }
 
@@ -585,6 +747,10 @@ export async function handleGroupsRoutes(
           ? ''
           : 'text';
     const content = typeof json.content === 'string' ? json.content.trim() : '';
+    const replyToMessageId =
+      typeof json.replyToMessageId === 'string' && json.replyToMessageId.trim()
+        ? json.replyToMessageId.trim()
+        : null;
     const rawDuration = Number(json.durationSeconds);
     const durationSeconds =
       Number.isFinite(rawDuration) && rawDuration >= 0
@@ -609,6 +775,33 @@ export async function handleGroupsRoutes(
       const durCheck = validateVideoDurationInput(json.videoDurationSeconds);
       if (durCheck.ok === false) {
         return errorResponse(durCheck.error, 400);
+      }
+    }
+
+    let replyTo: MessageReplyPreview | null = null;
+    if (replyToMessageId) {
+      const [{ data: parentMsg }, msgMeta] = await Promise.all([
+        supabase
+          .from('group_messages')
+          .select('id, sender_id, type, content')
+          .eq('id', replyToMessageId)
+          .eq('group_key', groupKey)
+          .maybeSingle(),
+        getMsgMetaStore(),
+      ]);
+      if (parentMsg && !msgMeta.group[String(parentMsg.id)]?.isDeleted) {
+        const senderProfMap = await fetchProfilesMap([String(parentMsg.sender_id)]);
+        const sProf = senderProfMap.get(String(parentMsg.sender_id));
+        const pType = String(parentMsg.type || 'text') as ChatMessageType;
+        replyTo = {
+          id: String(parentMsg.id),
+          senderId: String(parentMsg.sender_id),
+          senderName: sProf ? formatUserSummary(sProf).fullName : 'Student',
+          type: pType,
+          content:
+            String(parentMsg.content || '').trim() ||
+            (pType === 'voice' ? 'Voice note' : pType === 'photo' ? 'Photo' : pType === 'video' ? 'Video' : 'Message'),
+        };
       }
     }
 
@@ -643,6 +836,12 @@ export async function handleGroupsRoutes(
 
     if (insertErr) {
       return errorResponse(insertErr.message || 'Could not send group message.', 500);
+    }
+
+    if (replyTo) {
+      const msgMeta = await getMsgMetaStore();
+      msgMeta.group[msgId] = { replyTo };
+      await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
     }
 
     // Notify unmuted classmates in the exact same Department + Level
@@ -706,6 +905,9 @@ export async function handleGroupsRoutes(
           mediaUrl: finalPrimaryUrl,
           mediaUrls: finalMediaUrls,
           durationSeconds: savedDuration,
+          editedAt: null,
+          isDeleted: false,
+          replyTo,
           createdAt,
           sender: {
             id: user.id,
@@ -715,11 +917,164 @@ export async function handleGroupsRoutes(
             level: user.level,
             profilePhoto: user.profilePhoto,
             isOwner: user.isOwner,
+            artistSkill: user.artistSkill,
+            artistVerified: user.artistVerified,
           },
         },
       },
       201,
     );
+  }
+
+  const singleGroupMsgMatch = path.match(/^\/api\/department-group\/messages\/([^/]+)$/);
+  if (singleGroupMsgMatch && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+    const membership = await ensureUserDepartmentMembershipStrict(user);
+    if (!membership || user.departmentUnlocked) {
+      return errorResponse('Only active group members can edit group messages.', 403);
+    }
+    const groupKey = makeGroupKey(membership.department, membership.level);
+    const messageId = decodeURIComponent(singleGroupMsgMatch[1]);
+    const { json } = await parseRequestBody(init);
+    const content = typeof json.content === 'string' ? json.content.trim() : '';
+
+    if (!content || content.length > 1000) {
+      return errorResponse('Message must be 1 to 1000 characters.', 400);
+    }
+
+    const [{ data: msgRow }, msgMeta] = await Promise.all([
+      supabase
+        .from('group_messages')
+        .select('*')
+        .eq('id', messageId)
+        .eq('group_key', groupKey)
+        .maybeSingle(),
+      getMsgMetaStore(),
+    ]);
+    if (!msgRow) return errorResponse('Group message not found.', 404);
+    if (msgRow.sender_id !== user.id) {
+      return errorResponse('You can only edit your own message.', 403);
+    }
+    const existingMeta = msgMeta.group[messageId] || {};
+    if (existingMeta.isDeleted) {
+      return errorResponse('Deleted messages cannot be edited.', 400);
+    }
+
+    const editedAt = Date.now();
+    await supabase.from('group_messages').update({ content }).eq('id', messageId);
+    msgMeta.group[messageId] = { ...existingMeta, editedAt };
+    await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
+
+    const mediaUrls = parseMediaUrls(
+      typeof msgRow.media_url === 'string' ? msgRow.media_url : null,
+      msgRow.media_urls,
+    );
+    return jsonResponse({
+      ok: true,
+      message: {
+        id: String(msgRow.id),
+        groupKey: String(msgRow.group_key),
+        senderId: String(msgRow.sender_id),
+        type: String(msgRow.type || 'text'),
+        content,
+        mediaUrl: mediaUrls[0] ?? (typeof msgRow.media_url === 'string' ? msgRow.media_url : null),
+        mediaUrls,
+        durationSeconds:
+          msgRow.duration_seconds !== null && msgRow.duration_seconds !== undefined
+            ? Number(msgRow.duration_seconds)
+            : null,
+        editedAt,
+        isDeleted: false,
+        replyTo: existingMeta.replyTo ?? null,
+        createdAt: Number(msgRow.created_at),
+        sender: {
+          id: user.id,
+          fullName: user.fullName,
+          nickname: user.nickname,
+          department: user.department,
+          level: user.level,
+          profilePhoto: user.profilePhoto,
+          isOwner: user.isOwner,
+        },
+      },
+    });
+  }
+
+  if (singleGroupMsgMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+    const membership = await ensureUserDepartmentMembershipStrict(user);
+    if ((!membership || user.departmentUnlocked) && !user.isOwner) {
+      return errorResponse('Only active group members or App Owner can delete messages.', 403);
+    }
+    const messageId = decodeURIComponent(singleGroupMsgMatch[1]);
+    const [{ data: msgRow }, msgMeta] = await Promise.all([
+      supabase.from('group_messages').select('*').eq('id', messageId).maybeSingle(),
+      getMsgMetaStore(),
+    ]);
+    if (!msgRow) return errorResponse('Group message not found.', 404);
+
+    if (!user.isOwner) {
+      const groupKey = makeGroupKey(membership!.department, membership!.level);
+      if (msgRow.group_key !== groupKey || msgRow.sender_id !== user.id) {
+        return errorResponse('You can only delete your own messages in your group.', 403);
+      }
+    }
+
+    const mediaToRemove = [
+      typeof msgRow.media_url === 'string' ? msgRow.media_url : null,
+      ...parseMediaUrls(null, msgRow.media_urls),
+    ];
+
+    await supabase
+      .from('group_messages')
+      .update({
+        type: 'text',
+        content: 'This message was deleted',
+        media_url: null,
+        media_urls: [],
+        duration_seconds: null,
+      })
+      .eq('id', messageId);
+
+    const prevMeta = msgMeta.group[messageId] || {};
+    msgMeta.group[messageId] = { ...prevMeta, isDeleted: true };
+    await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
+    void removeSupabaseStorageUrls(mediaToRemove);
+
+    const senderMap = await fetchProfilesMap([String(msgRow.sender_id)]);
+    const sProf = senderMap.get(String(msgRow.sender_id));
+    return jsonResponse({
+      ok: true,
+      message: {
+        id: String(msgRow.id),
+        groupKey: String(msgRow.group_key),
+        senderId: String(msgRow.sender_id),
+        type: 'text',
+        content: 'This message was deleted',
+        mediaUrl: null,
+        mediaUrls: [],
+        durationSeconds: null,
+        editedAt: null,
+        isDeleted: true,
+        replyTo: null,
+        createdAt: Number(msgRow.created_at),
+        sender: sProf
+          ? formatUserSummary(sProf)
+          : {
+              id: user.id,
+              fullName: user.fullName,
+              nickname: user.nickname,
+              department: user.department,
+              level: user.level,
+              profilePhoto: user.profilePhoto,
+              isOwner: user.isOwner,
+            },
+      },
+    });
   }
 
   return null;

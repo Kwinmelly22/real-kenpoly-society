@@ -11,10 +11,12 @@ import {
   type LegalPageType,
 } from './components/SiteFooter';
 import { WelcomeScreen } from './components/WelcomeScreen';
+import { supabase } from './lib/supabase';
 import type { ThemeMode, User } from './types';
 import {
   clearPersistedSession,
   fetchWithTimeout,
+  isExplicitlyLoggedOut,
   isJsonResponse,
   loadPersistedSession,
   savePersistedSession,
@@ -34,7 +36,7 @@ function readInitialTheme(): ThemeMode {
 }
 
 export default function App() {
-  const [screen, setScreen] = useState<Screen>('signup');
+  const [screen, setScreen] = useState<Screen>('signin');
   const [publicLegalPage, setPublicLegalPage] = useState<LegalPageType | null>(() =>
     getLegalPageFromPath(window.location.pathname),
   );
@@ -78,12 +80,12 @@ export default function App() {
     }
   }, [theme]);
 
-  // Keep user logged in across refreshes via Supabase app_sessions + persisted session
+  // Keep user logged in across refreshes, app restarts, and tab closes via persistent storage + Supabase session auto-refresh
   useEffect(() => {
     let active = true;
 
     const applyAuthenticatedSession = (nextToken: string, nextUser: User) => {
-      if (!active) return;
+      if (!active || isExplicitlyLoggedOut()) return;
       isAuthenticatedRef.current = true;
       setToken(nextToken);
       setCurrentUser(nextUser);
@@ -94,49 +96,68 @@ export default function App() {
       setScreen('home');
     };
 
+    const forceLoggedOutToSignIn = async () => {
+      await clearPersistedSession().catch(() => {});
+      if (!active) return;
+      isAuthenticatedRef.current = false;
+      setToken(null);
+      setCurrentUser(null);
+      setScreen('signin');
+    };
+
     const restoreSessionFromSupabase = async () => {
-      let saved: Awaited<ReturnType<typeof loadPersistedSession>> = null;
+      let openedImmediately = false;
       try {
-        saved = await loadPersistedSession().catch(() => null);
+        const saved = await loadPersistedSession().catch(() => null);
 
-        if (saved?.token) {
-          const meRes = await fetchWithTimeout(
-            '/api/auth/me',
-            {
-              headers: { Authorization: `Bearer ${saved.token}` },
-            },
-            8000,
-          ).catch(() => null);
+        if (!saved?.token) {
+          if (active) {
+            setScreen('signin');
+            setCheckingSession(false);
+          }
+          return;
+        }
 
-          if (isJsonResponse(meRes)) {
-            if (meRes!.ok) {
-              const data = await meRes!.json().catch(() => ({}));
-              if (active && data.user && data.token) {
-                applyAuthenticatedSession(data.token as string, data.user as User);
-                return;
-              }
-            }
+        // Open straight to Home Feed immediately if cached session user exists (never flash Login/Signup)
+        if (saved.user) {
+          applyAuthenticatedSession(saved.token, saved.user);
+          openedImmediately = true;
+          if (active) {
+            setCheckingSession(false);
+          }
+        }
 
-            if (meRes!.status === 401) {
-              await clearPersistedSession().catch(() => {});
-              if (active) {
-                isAuthenticatedRef.current = false;
-                setToken(null);
-                setCurrentUser(null);
-                setScreen('signin');
-              }
-              return;
-            }
+        // Verify and refresh silently in background (never log out on slow network or 5xx error)
+        const meRes = await fetchWithTimeout(
+          '/api/auth/me',
+          {
+            headers: { Authorization: `Bearer ${saved.token}` },
+          },
+          15000,
+        ).catch(() => null);
+
+        if (!active || isExplicitlyLoggedOut()) return;
+
+        if (isJsonResponse(meRes)) {
+          const data = await meRes!.json().catch(() => ({}));
+          if (meRes!.ok && data.user && data.token) {
+            applyAuthenticatedSession(data.token as string, data.user as User);
+            return;
           }
 
-          if (active && saved.user) {
-            applyAuthenticatedSession(saved.token, saved.user);
+          if (meRes!.status === 401 && data.accountDeleted === true) {
+            await forceLoggedOutToSignIn();
             return;
           }
         }
+
+        // If no cached user existed and network verification failed/timed out, fall back safely
+        if (!openedImmediately && active) {
+          setScreen('signin');
+        }
       } catch {
-        if (active && saved?.token && saved?.user) {
-          applyAuthenticatedSession(saved.token, saved.user);
+        if (!openedImmediately && active) {
+          setScreen('signin');
         }
       } finally {
         if (active) {
@@ -151,6 +172,54 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Silent background session auto-refresh so login persists indefinitely
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+
+    const refreshSilently = async () => {
+      if (cancelled || !isAuthenticatedRef.current || isExplicitlyLoggedOut()) return;
+      try {
+        const res = await fetchWithTimeout(
+          '/api/auth/refresh',
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          15000,
+        );
+        if (!cancelled && isJsonResponse(res) && res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.user && data.token && isAuthenticatedRef.current && !isExplicitlyLoggedOut()) {
+            setCurrentUser(data.user as User);
+            void savePersistedSession(data.token as string, data.user as User);
+          }
+        }
+        await supabase.auth.refreshSession().catch(() => {});
+      } catch {
+        // Never log out on refresh network error
+      }
+    };
+
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void refreshSilently();
+    }, 30 * 60 * 1000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshSilently();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [token]);
 
   const handleToggleTheme = useCallback(
     async (nextTheme: ThemeMode) => {
@@ -236,6 +305,7 @@ export default function App() {
       window.history.pushState(null, '', '/');
     }
     await clearPersistedSession().catch(() => {});
+    void supabase.auth.signOut().catch(() => {});
     try {
       await fetchWithTimeout(
         '/api/auth/signout',
@@ -256,11 +326,12 @@ export default function App() {
     setCurrentUser(null);
     setSignInNotice('');
     setPublicLegalPage(null);
-    setScreen('signup');
+    setScreen('signin');
     if (getLegalPageFromPath(window.location.pathname)) {
       window.history.pushState(null, '', '/');
     }
     await clearPersistedSession().catch(() => {});
+    void supabase.auth.signOut().catch(() => {});
   }, []);
 
   // Public standalone About Us / Contact Us / Privacy Policy access (for crawlers & logged-out visitors)

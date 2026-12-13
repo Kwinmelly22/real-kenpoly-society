@@ -6601,7 +6601,7 @@ async function startServer() {
       }
 
       const planMeta = BOOST_PLANS[planRaw as keyof typeof BOOST_PLANS];
-      const planPhrase = planMeta.id === '3_days' ? '3 Days - N1,000' : '7 Days - N2,000';
+      const planPhrase = planMeta.id === '3_days' ? '3 Days - N1,000' : '7 Days - N3,000';
       const now = Date.now();
       const requestId = crypto.randomUUID();
 

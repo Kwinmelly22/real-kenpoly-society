@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, RefreshCw } from 'lucide-react';
 import type { Post, PostComment } from '../types';
 import { fetchWithTimeout } from '../utils/network';
+import { CreatePostModal } from './CreatePostModal';
 import { PostCard } from './PostCard';
 
 interface PostDetailPageProps {
@@ -11,7 +12,7 @@ interface PostDetailPageProps {
   currentUserIsOwner: boolean;
   onBack: () => void;
   onOpenProfile: (userId: string) => void;
-  onPostUpdated?: (postId: string, caption: string) => void;
+  onPostUpdated?: (updatedPost: Post) => void;
   onPostDeleted?: (postId: string) => void;
   onShareToast: (msg: string) => void;
 }
@@ -30,6 +31,7 @@ export function PostDetailPage({
   const [post, setPost] = useState<Post | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [editingPost, setEditingPost] = useState<Post | null>(null);
 
   const loadPost = useCallback(async () => {
     setLoading(true);
@@ -45,12 +47,12 @@ export function PostDetailPage({
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.post) {
         setPost(null);
-        setError(typeof data.error === 'string' ? data.error : 'Post unavailable.');
+        setError(typeof data.error === 'string' ? `${data.error} Tap to retry.` : 'Post unavailable. Tap to retry.');
         return;
       }
       setPost(data.post as Post);
     } catch {
-      setError('Network error. Could not load post.');
+      setError('Could not load post. Tap to retry.');
     } finally {
       setLoading(false);
     }
@@ -70,9 +72,9 @@ export function PostDetailPage({
     );
   }
 
-  function handlePostUpdated(pid: string, caption: string) {
-    setPost((prev) => (prev ? { ...prev, caption } : null));
-    onPostUpdated?.(pid, caption);
+  function handlePostUpdated(updatedPost: Post) {
+    setPost(updatedPost);
+    onPostUpdated?.(updatedPost);
   }
 
   function handlePostDeleted(pid: string) {
@@ -100,16 +102,26 @@ export function PostDetailPage({
         </div>
       ) : error || !post ? (
         <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center space-y-4">
-          <p className="text-sm font-semibold text-[#111111] dark:text-white">
-            {error || 'Post unavailable.'}
+          <p role="alert" className="text-sm font-semibold text-[#111111] dark:text-white">
+            {error || 'Post unavailable. Tap to retry.'}
           </p>
-          <button
-            type="button"
-            onClick={onBack}
-            className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold cursor-pointer"
-          >
-            Go Back
-          </button>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={loadPost}
+              className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw size={15} />
+              <span>Retry</span>
+            </button>
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-h-[44px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#5B21B6] dark:text-[#C4B5FD] text-sm font-semibold cursor-pointer"
+            >
+              Go Back
+            </button>
+          </div>
         </div>
       ) : (
         <PostCard
@@ -121,10 +133,20 @@ export function PostDetailPage({
           onCommentAdded={handleCommentAdded}
           onPostUpdated={handlePostUpdated}
           onPostDeleted={handlePostDeleted}
+          onRequestEdit={(p) => setEditingPost(p)}
           onShareToast={onShareToast}
           onOpenProfile={onOpenProfile}
         />
       )}
+
+      <CreatePostModal
+        isOpen={Boolean(editingPost)}
+        token={token}
+        editingPost={editingPost}
+        onClose={() => setEditingPost(null)}
+        onCreated={() => {}}
+        onUpdated={handlePostUpdated}
+      />
     </div>
   );
 }

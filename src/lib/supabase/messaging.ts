@@ -1,4 +1,4 @@
-import type { NotificationItem, NotificationType } from '../../types';
+import type { ChatMessageType, MessageReplyPreview, NotificationItem, NotificationType } from '../../types';
 import {
   generateUuid,
   removeSupabaseStorageUrls,
@@ -6,22 +6,46 @@ import {
   uploadFilesToSupabaseStorage,
 } from '../supabase';
 import {
+  MSG_META_KEY,
+  applyArtistBadgeToUserSummary,
   createNotification,
   errorResponse,
   fetchProfilesMap,
   formatUserSummary,
+  getArtistBadgesMap,
   getAuthUserFromRequest,
   getBlockedUserIdsFor,
   getFormFiles,
+  getMetaStoreJson,
   isBlockedEitherWay,
   jsonResponse,
   parseMediaUrls,
   parseRequestBody,
+  setMetaStoreJson,
   validatePostMediaSelection,
   validateVideoDurationInput,
   type RawProfileRow,
 } from './helpers';
 import { getHydratedMarketplaceItemById } from './marketplace';
+
+interface StoredMessageMetaEntry {
+  editedAt?: number;
+  isDeleted?: boolean;
+  replyTo?: MessageReplyPreview | null;
+}
+
+export interface MsgMetaStore {
+  dm: Record<string, StoredMessageMetaEntry>;
+  group: Record<string, StoredMessageMetaEntry>;
+}
+
+export async function getMsgMetaStore(): Promise<MsgMetaStore> {
+  const raw = await getMetaStoreJson<Partial<MsgMetaStore>>(MSG_META_KEY, {});
+  return {
+    dm: raw.dm && typeof raw.dm === 'object' ? raw.dm : {},
+    group: raw.group && typeof raw.group === 'object' ? raw.group : {},
+  };
+}
 
 async function dispatchDueEventRemindersForUser(userId: string): Promise<void> {
   try {
@@ -101,21 +125,28 @@ export async function handleMessagingRoutes(
     const currentUserId = auth.user.id;
     const blockedSet = await getBlockedUserIdsFor(currentUserId);
 
-    const [{ data: sentRows }, { data: recRows }] = await Promise.all([
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 40) : 20;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+    const [{ data: sentRows }, { data: recRows }, msgMeta, badgeMap] = await Promise.all([
       supabase
         .from('messages')
         .select('id, sender_id, receiver_id, type, content, media_url, duration_seconds, is_read, created_at')
         .eq('sender_id', currentUserId)
         .eq('deleted_for_sender', false)
         .order('created_at', { ascending: false })
-        .limit(400),
+        .limit(150),
       supabase
         .from('messages')
         .select('id, sender_id, receiver_id, type, content, media_url, duration_seconds, is_read, created_at')
         .eq('receiver_id', currentUserId)
         .eq('deleted_for_receiver', false)
         .order('created_at', { ascending: false })
-        .limit(400),
+        .limit(150),
+      getMsgMetaStore(),
+      getArtistBadgesMap(),
     ]);
 
     const combined = [
@@ -132,18 +163,24 @@ export async function handleMessagingRoutes(
       const partnerId = senderId === currentUserId ? receiverId : senderId;
       if (blockedSet.has(partnerId)) continue;
       if (!latestByPartner.has(partnerId)) {
+        const mId = String(r.id);
+        const meta = msgMeta.dm[mId] || {};
+        const isDeleted = Boolean(meta.isDeleted);
         latestByPartner.set(partnerId, {
-          id: String(r.id),
+          id: mId,
           senderId,
           receiverId,
-          type: String(r.type || 'text'),
-          content: String(r.content || ''),
-          mediaUrl: typeof r.media_url === 'string' ? r.media_url : null,
-          durationSeconds:
-            r.duration_seconds !== null && r.duration_seconds !== undefined
+          type: isDeleted ? 'text' : String(r.type || 'text'),
+          content: isDeleted ? 'This message was deleted' : String(r.content || ''),
+          mediaUrl: isDeleted ? null : typeof r.media_url === 'string' ? r.media_url : null,
+          durationSeconds: isDeleted
+            ? null
+            : r.duration_seconds !== null && r.duration_seconds !== undefined
               ? Number(r.duration_seconds)
               : null,
           isRead: Boolean(r.is_read),
+          editedAt: isDeleted ? null : meta.editedAt ?? null,
+          isDeleted,
           createdAt: Number(r.created_at),
         });
       }
@@ -152,24 +189,276 @@ export async function handleMessagingRoutes(
       }
     }
 
-    const partnerIds = Array.from(latestByPartner.keys());
-    if (partnerIds.length === 0) return jsonResponse({ threads: [] });
+    const allPartnerIds = Array.from(latestByPartner.keys());
+    const totalThreads = allPartnerIds.length;
+    const pagedPartnerIds = allPartnerIds.slice(offset, offset + limit);
+    const hasMore = offset + pagedPartnerIds.length < totalThreads;
+    if (pagedPartnerIds.length === 0) {
+      return jsonResponse({ threads: [], hasMore: false, totalThreads });
+    }
 
-    const profilesMap = await fetchProfilesMap(partnerIds);
-    const threads = partnerIds
+    const profilesMap = await fetchProfilesMap(pagedPartnerIds);
+    const threads = pagedPartnerIds
       .map((pid) => {
         const partner = profilesMap.get(pid);
         const lastMessage = latestByPartner.get(pid);
         if (!partner || !lastMessage) return null;
         return {
-          user: formatUserSummary(partner),
+          user: applyArtistBadgeToUserSummary(formatUserSummary(partner), badgeMap),
           lastMessage,
           unreadCount: unreadByPartner.get(pid) || 0,
         };
       })
       .filter(Boolean);
 
-    return jsonResponse({ threads });
+    return jsonResponse({ threads, hasMore, totalThreads });
+  }
+
+  // Ensure / create deterministic DM room before opening chat page
+  const roomMatch = path.match(/^\/api\/messages\/room\/([^/]+)$/);
+  if (roomMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const currentUserId = auth.user.id;
+    const partnerId = decodeURIComponent(roomMatch[1]).trim();
+    if (!partnerId || partnerId === currentUserId) {
+      return errorResponse('Chat not found.', 400);
+    }
+
+    const [{ data: partnerRow }, blocked, badgeMap] = await Promise.all([
+      supabase
+        .from('profiles')
+        .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+        .eq('id', partnerId)
+        .maybeSingle(),
+      isBlockedEitherWay(currentUserId, partnerId),
+      getArtistBadgesMap(),
+    ]);
+
+    if (!partnerRow) return errorResponse('User not found.', 404);
+    if (blocked) {
+      return errorResponse('Messaging is unavailable because a block is active.', 403);
+    }
+
+    const participants = [currentUserId, partnerId].sort() as [string, string];
+    const chatRoomId = `${participants[0]}__${participants[1]}`;
+
+    const rooms = await getMetaStoreJson<
+      Record<string, { chatId: string; participants: [string, string]; createdAt: number }>
+    >('__meta_dm_rooms', {});
+    if (!rooms[chatRoomId]) {
+      rooms[chatRoomId] = {
+        chatId: chatRoomId,
+        participants,
+        createdAt: Date.now(),
+      };
+      await setMetaStoreJson('__meta_dm_rooms', 'DM Chat Rooms', rooms);
+    }
+
+    return jsonResponse({
+      ok: true,
+      chatRoomId,
+      partner: applyArtistBadgeToUserSummary(formatUserSummary(partnerRow as RawProfileRow), badgeMap),
+    });
+  }
+
+  // Hydrate a single DM message (for Realtime inserts/updates without reloading full chat)
+  const singleMsgFetchMatch = path.match(/^\/api\/messages\/single\/([^/]+)$/);
+  if (singleMsgFetchMatch && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const currentUserId = auth.user.id;
+    const messageId = decodeURIComponent(singleMsgFetchMatch[1]);
+
+    const [{ data: m }, msgMeta] = await Promise.all([
+      supabase
+        .from('messages')
+        .select(
+          'id, sender_id, receiver_id, type, content, media_url, media_urls, duration_seconds, market_item_id, is_read, deleted_for_sender, deleted_for_receiver, created_at',
+        )
+        .eq('id', messageId)
+        .maybeSingle(),
+      getMsgMetaStore(),
+    ]);
+
+    if (!m) return errorResponse('Message not found.', 404);
+    const senderId = String(m.sender_id);
+    const receiverId = String(m.receiver_id);
+    if (senderId !== currentUserId && receiverId !== currentUserId) {
+      return errorResponse('Message not found.', 404);
+    }
+    if (
+      (senderId === currentUserId && m.deleted_for_sender) ||
+      (receiverId === currentUserId && m.deleted_for_receiver)
+    ) {
+      return errorResponse('Message not found.', 404);
+    }
+
+    const mId = String(m.id);
+    const meta = msgMeta.dm[mId] || {};
+    const isDeleted = Boolean(meta.isDeleted);
+    const mediaUrls = isDeleted
+      ? []
+      : parseMediaUrls(typeof m.media_url === 'string' ? m.media_url : null, m.media_urls);
+
+    return jsonResponse({
+      ok: true,
+      message: {
+        id: mId,
+        senderId,
+        receiverId,
+        type: isDeleted ? 'text' : String(m.type || 'text'),
+        content: isDeleted ? 'This message was deleted' : String(m.content || ''),
+        mediaUrl: isDeleted ? null : mediaUrls[0] ?? (typeof m.media_url === 'string' ? m.media_url : null),
+        mediaUrls,
+        durationSeconds: isDeleted
+          ? null
+          : m.duration_seconds !== null && m.duration_seconds !== undefined
+            ? Number(m.duration_seconds)
+            : null,
+        marketItemId: isDeleted
+          ? null
+          : typeof m.market_item_id === 'string'
+            ? m.market_item_id
+            : null,
+        isRead: Boolean(m.is_read),
+        editedAt: isDeleted ? null : meta.editedAt ?? null,
+        isDeleted,
+        replyTo: isDeleted ? null : meta.replyTo ?? null,
+        createdAt: Number(m.created_at),
+      },
+    });
+  }
+
+  // Single DM Message Edit / Delete
+  const singleDmMatch = path.match(/^\/api\/messages\/([^/]+)\/([^/]+)$/);
+  if (singleDmMatch && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const currentUserId = auth.user.id;
+    const partnerId = decodeURIComponent(singleDmMatch[1]);
+    const messageId = decodeURIComponent(singleDmMatch[2]);
+    const { json } = await parseRequestBody(init);
+    const content = typeof json.content === 'string' ? json.content.trim() : '';
+
+    if (!content || content.length > 1000) {
+      return errorResponse('Message must be 1 to 1000 characters.', 400);
+    }
+
+    const [{ data: msgRow }, msgMeta] = await Promise.all([
+      supabase.from('messages').select('*').eq('id', messageId).maybeSingle(),
+      getMsgMetaStore(),
+    ]);
+    if (!msgRow) return errorResponse('Message not found.', 404);
+    if (
+      (msgRow.sender_id !== currentUserId || msgRow.receiver_id !== partnerId) &&
+      (msgRow.receiver_id !== currentUserId || msgRow.sender_id !== partnerId)
+    ) {
+      return errorResponse('Message not found.', 404);
+    }
+    if (msgRow.sender_id !== currentUserId) {
+      return errorResponse('You can only edit your own messages.', 403);
+    }
+    const existingMeta = msgMeta.dm[messageId] || {};
+    if (existingMeta.isDeleted) {
+      return errorResponse('Deleted messages cannot be edited.', 400);
+    }
+
+    const editedAt = Date.now();
+    await supabase.from('messages').update({ content }).eq('id', messageId);
+    msgMeta.dm[messageId] = { ...existingMeta, editedAt };
+    await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
+
+    const mediaUrls = parseMediaUrls(
+      typeof msgRow.media_url === 'string' ? msgRow.media_url : null,
+      msgRow.media_urls,
+    );
+    return jsonResponse({
+      ok: true,
+      message: {
+        id: String(msgRow.id),
+        senderId: String(msgRow.sender_id),
+        receiverId: String(msgRow.receiver_id),
+        type: String(msgRow.type || 'text'),
+        content,
+        mediaUrl: mediaUrls[0] ?? (typeof msgRow.media_url === 'string' ? msgRow.media_url : null),
+        mediaUrls,
+        durationSeconds:
+          msgRow.duration_seconds !== null && msgRow.duration_seconds !== undefined
+            ? Number(msgRow.duration_seconds)
+            : null,
+        marketItemId: typeof msgRow.market_item_id === 'string' ? msgRow.market_item_id : null,
+        isRead: Boolean(msgRow.is_read),
+        editedAt,
+        isDeleted: false,
+        replyTo: existingMeta.replyTo ?? null,
+        createdAt: Number(msgRow.created_at),
+      },
+    });
+  }
+
+  if (singleDmMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const currentUserId = auth.user.id;
+    const partnerId = decodeURIComponent(singleDmMatch[1]);
+    const messageId = decodeURIComponent(singleDmMatch[2]);
+
+    const [{ data: msgRow }, msgMeta] = await Promise.all([
+      supabase.from('messages').select('*').eq('id', messageId).maybeSingle(),
+      getMsgMetaStore(),
+    ]);
+    if (!msgRow) return errorResponse('Message not found.', 404);
+    if (
+      (msgRow.sender_id !== currentUserId || msgRow.receiver_id !== partnerId) &&
+      (msgRow.receiver_id !== currentUserId || msgRow.sender_id !== partnerId)
+    ) {
+      return errorResponse('Message not found.', 404);
+    }
+    if (msgRow.sender_id !== currentUserId) {
+      return errorResponse('You can only delete your own messages.', 403);
+    }
+
+    const mediaToRemove = [
+      typeof msgRow.media_url === 'string' ? msgRow.media_url : null,
+      ...parseMediaUrls(null, msgRow.media_urls),
+    ];
+
+    await supabase
+      .from('messages')
+      .update({
+        type: 'text',
+        content: 'This message was deleted',
+        media_url: null,
+        media_urls: [],
+        duration_seconds: null,
+      })
+      .eq('id', messageId);
+
+    const prevMeta = msgMeta.dm[messageId] || {};
+    msgMeta.dm[messageId] = { ...prevMeta, isDeleted: true };
+    await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
+    void removeSupabaseStorageUrls(mediaToRemove);
+
+    return jsonResponse({
+      ok: true,
+      message: {
+        id: String(msgRow.id),
+        senderId: String(msgRow.sender_id),
+        receiverId: String(msgRow.receiver_id),
+        type: 'text',
+        content: 'This message was deleted',
+        mediaUrl: null,
+        mediaUrls: [],
+        durationSeconds: null,
+        marketItemId: null,
+        isRead: Boolean(msgRow.is_read),
+        editedAt: null,
+        isDeleted: true,
+        replyTo: null,
+        createdAt: Number(msgRow.created_at),
+      },
+    });
   }
 
   const dmMatch = path.match(/^\/api\/messages\/([^/]+)$/);
@@ -179,55 +468,76 @@ export async function handleMessagingRoutes(
     const currentUserId = auth.user.id;
     const partnerId = decodeURIComponent(dmMatch[1]);
 
-    const { data: partnerRow } = await supabase
-      .from('profiles')
-      .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
-      .eq('id', partnerId)
-      .maybeSingle();
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 50) : 30;
+    const rawBefore = Number(url.searchParams.get('before'));
+    const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
+    const isSilent = url.searchParams.get('silent') === '1';
+
+    let outQuery = supabase
+      .from('messages')
+      .select('id, sender_id, receiver_id, type, content, media_url, media_urls, duration_seconds, market_item_id, is_read, created_at')
+      .eq('sender_id', currentUserId)
+      .eq('receiver_id', partnerId)
+      .eq('deleted_for_sender', false)
+      .order('created_at', { ascending: false })
+      .limit(limit + 1);
+
+    let inQuery = supabase
+      .from('messages')
+      .select('id, sender_id, receiver_id, type, content, media_url, media_urls, duration_seconds, market_item_id, is_read, created_at')
+      .eq('sender_id', partnerId)
+      .eq('receiver_id', currentUserId)
+      .eq('deleted_for_receiver', false)
+      .order('created_at', { ascending: false })
+      .limit(limit + 1);
+
+    if (before !== null) {
+      outQuery = outQuery.lt('created_at', before);
+      inQuery = inQuery.lt('created_at', before);
+    }
+
+    const [{ data: partnerRow }, blocked, { data: outgoingRows }, { data: incomingRows }, msgMeta, badgeMap] =
+      await Promise.all([
+        supabase
+          .from('profiles')
+          .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+          .eq('id', partnerId)
+          .maybeSingle(),
+        isBlockedEitherWay(currentUserId, partnerId),
+        outQuery,
+        inQuery,
+        getMsgMetaStore(),
+        getArtistBadgesMap(),
+      ]);
 
     if (!partnerRow) return errorResponse('User not found.', 404);
-    if (await isBlockedEitherWay(currentUserId, partnerId)) {
+    if (blocked) {
       return errorResponse('Messaging is unavailable because a block is active.', 403);
     }
 
-    // Mark incoming messages read + load both sides of the thread
-    await supabase
-      .from('messages')
-      .update({ is_read: true })
-      .eq('sender_id', partnerId)
-      .eq('receiver_id', currentUserId)
-      .eq('is_read', false)
-      .eq('deleted_for_receiver', false);
-
-    const [{ data: outgoingRows }, { data: incomingRows }] = await Promise.all([
-      supabase
+    if (before === null) {
+      void supabase
         .from('messages')
-        .select('*')
-        .eq('sender_id', currentUserId)
-        .eq('receiver_id', partnerId)
-        .eq('deleted_for_sender', false)
-        .order('created_at', { ascending: true })
-        .limit(200),
-      supabase
-        .from('messages')
-        .select('*')
+        .update({ is_read: true })
         .eq('sender_id', partnerId)
         .eq('receiver_id', currentUserId)
-        .eq('deleted_for_receiver', false)
-        .order('created_at', { ascending: true })
-        .limit(200),
-    ]);
+        .eq('is_read', false)
+        .eq('deleted_for_receiver', false);
+    }
 
-    const rows = [
+    const mergedDesc = [
       ...(Array.isArray(outgoingRows) ? (outgoingRows as Array<Record<string, unknown>>) : []),
       ...(Array.isArray(incomingRows) ? (incomingRows as Array<Record<string, unknown>>) : []),
-    ]
-      .sort((a, b) => Number(a.created_at) - Number(b.created_at))
-      .slice(-300);
+    ].sort((a, b) => Number(b.created_at) - Number(a.created_at));
+
+    const hasMore = mergedDesc.length > limit;
+    const rows = mergedDesc.slice(0, limit).reverse();
+    const oldestCursor = rows[0] ? Number(rows[0].created_at) || null : null;
 
     const requestedMarketItemId = (url.searchParams.get('marketItemId') || '').trim();
     let activeMarketItemId = requestedMarketItemId;
-    if (!activeMarketItemId) {
+    if (!activeMarketItemId && before === null) {
       for (let i = rows.length - 1; i >= 0; i--) {
         if (typeof rows[i].market_item_id === 'string' && rows[i].market_item_id) {
           activeMarketItemId = rows[i].market_item_id as string;
@@ -237,7 +547,7 @@ export async function handleMessagingRoutes(
     }
 
     let pendingBoosts: Array<Record<string, unknown>> = [];
-    if (auth.user.isOwner) {
+    if (auth.user.isOwner && before === null && !isSilent) {
       const { data: bRows } = await supabase
         .from('marketplace_boost_requests')
         .select('*')
@@ -283,33 +593,46 @@ export async function handleMessagingRoutes(
       }
     }
 
-    const activeMarketItem = activeMarketItemId
-      ? await getHydratedMarketplaceItemById(activeMarketItemId, currentUserId)
-      : null;
+    const activeMarketItem =
+      activeMarketItemId && before === null && !isSilent
+        ? await getHydratedMarketplaceItemById(activeMarketItemId, currentUserId)
+        : null;
 
     return jsonResponse({
-      otherUser: formatUserSummary(partnerRow as RawProfileRow),
+      otherUser: applyArtistBadgeToUserSummary(formatUserSummary(partnerRow as RawProfileRow), badgeMap),
       activeMarketItem,
       pendingBoosts,
+      hasMore,
+      oldestCursor,
       messages: rows.map((m) => {
-        const mediaUrls = parseMediaUrls(
-          typeof m.media_url === 'string' ? m.media_url : null,
-          m.media_urls,
-        );
+        const mId = String(m.id);
+        const meta = msgMeta.dm[mId] || {};
+        const isDeleted = Boolean(meta.isDeleted);
+        const mediaUrls = isDeleted
+          ? []
+          : parseMediaUrls(typeof m.media_url === 'string' ? m.media_url : null, m.media_urls);
         return {
-          id: String(m.id),
+          id: mId,
           senderId: String(m.sender_id),
           receiverId: String(m.receiver_id),
-          type: String(m.type || 'text'),
-          content: String(m.content || ''),
-          mediaUrl: mediaUrls[0] ?? (typeof m.media_url === 'string' ? m.media_url : null),
+          type: isDeleted ? 'text' : String(m.type || 'text'),
+          content: isDeleted ? 'This message was deleted' : String(m.content || ''),
+          mediaUrl: isDeleted ? null : mediaUrls[0] ?? (typeof m.media_url === 'string' ? m.media_url : null),
           mediaUrls,
-          durationSeconds:
-            m.duration_seconds !== null && m.duration_seconds !== undefined
+          durationSeconds: isDeleted
+            ? null
+            : m.duration_seconds !== null && m.duration_seconds !== undefined
               ? Number(m.duration_seconds)
               : null,
-          marketItemId: typeof m.market_item_id === 'string' ? m.market_item_id : null,
+          marketItemId: isDeleted
+            ? null
+            : typeof m.market_item_id === 'string'
+              ? m.market_item_id
+              : null,
           isRead: Boolean(m.is_read),
+          editedAt: isDeleted ? null : meta.editedAt ?? null,
+          isDeleted,
+          replyTo: isDeleted ? null : meta.replyTo ?? null,
           createdAt: Number(m.created_at),
         };
       }),
@@ -335,6 +658,10 @@ export async function handleMessagingRoutes(
       typeof json.marketItemId === 'string' && json.marketItemId.trim()
         ? json.marketItemId.trim()
         : null;
+    const replyToMessageId =
+      typeof json.replyToMessageId === 'string' && json.replyToMessageId.trim()
+        ? json.replyToMessageId.trim()
+        : null;
     const rawDuration = Number(json.durationSeconds);
     const durationSeconds =
       Number.isFinite(rawDuration) && rawDuration >= 0
@@ -357,12 +684,43 @@ export async function handleMessagingRoutes(
 
     const { data: partnerExists } = await supabase
       .from('profiles')
-      .select('id')
+      .select('id, full_name, nickname')
       .eq('id', partnerId)
       .maybeSingle();
     if (!partnerExists) return errorResponse('User not found.', 404);
     if (await isBlockedEitherWay(currentUserId, partnerId)) {
       return errorResponse('Messaging is unavailable because a block is active.', 403);
+    }
+
+    let replyTo: MessageReplyPreview | null = null;
+    if (replyToMessageId) {
+      const [{ data: parentMsg }, msgMeta] = await Promise.all([
+        supabase
+          .from('messages')
+          .select('id, sender_id, type, content')
+          .eq('id', replyToMessageId)
+          .maybeSingle(),
+        getMsgMetaStore(),
+      ]);
+      if (parentMsg) {
+        const parentDeleted = Boolean(msgMeta.dm[String(parentMsg.id)]?.isDeleted);
+        if (!parentDeleted) {
+          const senderName =
+            String(parentMsg.sender_id) === currentUserId
+              ? auth.user.fullName
+              : String(partnerExists.full_name || partnerExists.nickname || 'Student');
+          const pType = (String(parentMsg.type || 'text') as ChatMessageType);
+          replyTo = {
+            id: String(parentMsg.id),
+            senderId: String(parentMsg.sender_id),
+            senderName,
+            type: pType,
+            content:
+              String(parentMsg.content || '').trim() ||
+              (pType === 'voice' ? 'Voice note' : pType === 'photo' ? 'Photo' : pType === 'video' ? 'Video' : 'Message'),
+          };
+        }
+      }
     }
 
     let finalMediaUrls: string[] = [];
@@ -400,6 +758,12 @@ export async function handleMessagingRoutes(
       return errorResponse(insertErr.message || 'Could not send message.', 500);
     }
 
+    if (replyTo) {
+      const msgMeta = await getMsgMetaStore();
+      msgMeta.dm[msgId] = { replyTo };
+      await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
+    }
+
     const notifAction =
       type === 'voice'
         ? 'sent you a voice note'
@@ -432,6 +796,9 @@ export async function handleMessagingRoutes(
           durationSeconds: savedDuration,
           marketItemId,
           isRead: false,
+          editedAt: null,
+          isDeleted: false,
+          replyTo,
           createdAt,
         },
       },

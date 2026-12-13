@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  BadgeCheck,
   Ban,
   Crown,
   MessageCircle,
@@ -17,6 +18,7 @@ import {
   saveCachedProfile,
 } from '../utils/network';
 import { Avatar } from './Avatar';
+import { CreatePostModal } from './CreatePostModal';
 import { FollowListModal } from './FollowListModal';
 import type { PhotoTarget } from './PhotoViewerModal';
 import { PostCard } from './PostCard';
@@ -79,12 +81,15 @@ export function ProfilePage({
       : null,
   );
   const [posts, setPosts] = useState<Post[]>([]);
+  const [hasMorePosts, setHasMorePosts] = useState(false);
+  const [loadingMorePosts, setLoadingMorePosts] = useState(false);
   const [loading, setLoading] = useState(!isOwnProfile);
   const [error, setError] = useState('');
   const [followBusy, setFollowBusy] = useState(false);
   const [blockBusy, setBlockBusy] = useState(false);
   const [confirmBlockOpen, setConfirmBlockOpen] = useState(false);
   const [followModalMode, setFollowModalMode] = useState<'followers' | 'following' | null>(null);
+  const [editingPost, setEditingPost] = useState<Post | null>(null);
 
   const loadProfile = useCallback(async () => {
     let hasCachedOrFallback = isOwnProfile;
@@ -93,6 +98,7 @@ export function ProfilePage({
       hasCachedOrFallback = true;
       setProfile(cached.profile);
       setPosts(cached.posts);
+      setHasMorePosts(Boolean(cached.hasMorePosts));
       setLoading(false);
     } else if (!hasCachedOrFallback) {
       setLoading(true);
@@ -101,7 +107,7 @@ export function ProfilePage({
     setError('');
     try {
       const res = await fetchWithTimeout(
-        `/api/users/${encodeURIComponent(profileUserId)}`,
+        `/api/users/${encodeURIComponent(profileUserId)}?limit=10&offset=0`,
         {
           headers: { Authorization: `Bearer ${token}` },
         },
@@ -113,7 +119,7 @@ export function ProfilePage({
         } else if (!hasCachedOrFallback) {
           setProfile(null);
           setPosts([]);
-          setError('Profile unavailable.');
+          setError('Profile unavailable. Tap to retry.');
         }
         return;
       }
@@ -123,20 +129,52 @@ export function ProfilePage({
           setProfile(null);
           setPosts([]);
         }
-        setError(typeof data.error === 'string' ? data.error : 'Profile unavailable.');
+        setError(
+          typeof data.error === 'string' ? data.error : 'Profile unavailable. Tap to retry.',
+        );
         return;
       }
       const nextProfile = data.profile as UserProfile;
       const nextPosts = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+      const more = Boolean(data.hasMorePosts);
       setProfile(nextProfile);
       setPosts(nextPosts);
-      void saveCachedProfile(profileUserId, nextProfile, nextPosts);
+      setHasMorePosts(more);
+      void saveCachedProfile(profileUserId, nextProfile, nextPosts, more);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Network error. Could not load profile.');
+      setError(
+        err instanceof Error
+          ? `${err.message} Tap to retry.`
+          : 'Network error. Could not load profile. Tap to retry.',
+      );
     } finally {
       setLoading(false);
     }
   }, [profileUserId, token, isOwnProfile]);
+
+  const loadMorePosts = useCallback(async () => {
+    if (loadingMorePosts || !hasMorePosts) return;
+    setLoadingMorePosts(true);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(profileUserId)}?postsOnly=1&limit=10&offset=${posts.length}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const incoming = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+      setPosts((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        return [...prev, ...incoming.filter((p) => !seen.has(p.id))];
+      });
+      setHasMorePosts(Boolean(data.hasMorePosts));
+    } catch {
+      onShareToast('Could not load more posts. Tap to retry.');
+    } finally {
+      setLoadingMorePosts(false);
+    }
+  }, [hasMorePosts, loadingMorePosts, onShareToast, posts.length, profileUserId, token]);
 
   useEffect(() => {
     void loadProfile();
@@ -234,8 +272,9 @@ export function ProfilePage({
     );
   }
 
-  function handlePostUpdated(postId: string, caption: string) {
-    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, caption } : p)));
+  function handlePostUpdated(updatedPost: Post) {
+    setPosts((prev) => prev.map((p) => (p.id === updatedPost.id ? updatedPost : p)));
+    onShareToast('Post updated.');
   }
 
   function handlePostDeleted(postId: string) {
@@ -351,10 +390,27 @@ export function ProfilePage({
             />
           </div>
 
-          {/* 2. Full Name */}
-          <h1 className="font-display text-2xl font-bold text-zinc-900 dark:text-white leading-tight break-words">
-            {profile.fullName}
-          </h1>
+          {/* 2. Full Name + Verified / Artist Skill */}
+          <div className="flex items-center justify-center gap-1.5 flex-wrap">
+            <h1 className="font-display text-2xl font-bold text-zinc-900 dark:text-white leading-tight break-words">
+              {profile.fullName}
+            </h1>
+            {profile.artistVerified && (
+              <BadgeCheck
+                size={20}
+                aria-label="Verified Artist"
+                className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0"
+              />
+            )}
+          </div>
+
+          {profile.artistSkill && (
+            <div className="mt-1.5 flex justify-center">
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#F5F3FF] dark:bg-[#231B36] border border-[#DDD6FE] dark:border-[#34294D] text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD]">
+                {profile.artistSkill}
+              </span>
+            </div>
+          )}
 
           {/* 3. Nickname - directly under Full Name */}
           <p className="mt-1 text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
@@ -501,10 +557,23 @@ export function ProfilePage({
                 onCommentAdded={handleCommentAdded}
                 onPostUpdated={handlePostUpdated}
                 onPostDeleted={handlePostDeleted}
+                onRequestEdit={(p) => setEditingPost(p)}
                 onShareToast={onShareToast}
                 onOpenProfile={onOpenProfile}
               />
             ))
+          )}
+          {hasMorePosts && (
+            <div className="pt-1 text-center">
+              <button
+                type="button"
+                disabled={loadingMorePosts}
+                onClick={() => void loadMorePosts()}
+                className="min-h-[44px] px-6 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#14121B] text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
+              >
+                {loadingMorePosts ? 'Loading posts...' : 'Load more posts'}
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -550,6 +619,15 @@ export function ProfilePage({
         token={token}
         onClose={() => setFollowModalMode(null)}
         onOpenProfile={onOpenProfile}
+      />
+
+      <CreatePostModal
+        isOpen={Boolean(editingPost)}
+        token={token}
+        editingPost={editingPost}
+        onClose={() => setEditingPost(null)}
+        onCreated={() => {}}
+        onUpdated={handlePostUpdated}
       />
     </div>
   );

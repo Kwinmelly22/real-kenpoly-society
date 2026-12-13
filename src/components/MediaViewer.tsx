@@ -20,6 +20,59 @@ import {
 } from 'lucide-react';
 import { formatDuration } from '../utils/time';
 
+interface ProgressiveImageProps {
+  src: string;
+  alt: string;
+  className?: string;
+  containerClassName?: string;
+  eager?: boolean;
+  draggable?: boolean;
+  onError?: () => void;
+}
+
+export function ProgressiveImage({
+  src,
+  alt,
+  className = '',
+  containerClassName = '',
+  eager = false,
+  draggable = false,
+  onError,
+}: ProgressiveImageProps) {
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    setLoaded(false);
+  }, [src]);
+
+  return (
+    <div
+      className={`relative overflow-hidden bg-gradient-to-br from-[#EFE9FE] via-[#E5DCFA] to-[#DDD6FE] dark:from-[#1B1628] dark:via-[#221B33] dark:to-[#161221] ${containerClassName}`}
+    >
+      {!loaded && (
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-gradient-to-br from-[#E9D5FF]/70 via-[#F3E8FF]/60 to-[#DDD6FE]/70 dark:from-[#2A2042]/70 dark:via-[#1E1730]/60 dark:to-[#31244D]/70 blur-md scale-105 animate-pulse pointer-events-none"
+        />
+      )}
+      <img
+        src={src}
+        alt={alt}
+        loading={eager ? 'eager' : 'lazy'}
+        decoding="async"
+        referrerPolicy="no-referrer"
+        draggable={draggable}
+        onLoad={() => setLoaded(true)}
+        onError={() => {
+          setLoaded(true);
+          onError?.();
+        }}
+        className={`transition-opacity duration-300 ${loaded ? 'opacity-100' : 'opacity-0'} ${className}`}
+      />
+    </div>
+  );
+}
+
 interface SwipeablePhotoGalleryProps {
   images: string[];
   altPrefix?: string;
@@ -135,14 +188,12 @@ export function SwipeablePhotoGallery({
                   aria-label={`View photo ${idx + 1} of ${count}`}
                   className="w-full block cursor-pointer focus:outline-none"
                 >
-                  <img
+                  <ProgressiveImage
                     src={src}
                     alt={`${altPrefix}${count > 1 ? ` (${idx + 1} of ${count})` : ''}`}
-                    loading="lazy"
-                    decoding="async"
-                    referrerPolicy="no-referrer"
                     draggable={false}
                     onError={() => setFailedIndices((prev) => ({ ...prev, [idx]: true }))}
+                    containerClassName="w-full"
                     className={`w-full object-cover block ${
                       compact ? 'max-h-56 sm:max-h-64' : 'max-h-[520px]'
                     }`}
@@ -697,19 +748,38 @@ export function PostVideoPlayer({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [thumbnailUrl, setThumbnailUrl] = useState<string | null>(null);
-  const [extractingThumb, setExtractingThumb] = useState(true);
+  const [nearViewport, setNearViewport] = useState(false);
 
-  // Extract a non-black cover thumbnail automatically around 0:01s
+  // Defer cover-frame probe until the video card actually enters/nears the viewport
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setNearViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '150px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [src]);
+
+  // Reset state when src changes; extract a light metadata-only frame only when visible
   useEffect(() => {
     let cancelled = false;
     setThumbnailUrl(null);
-    setExtractingThumb(true);
     setHasStarted(false);
     setPlaying(false);
     setMuted(autoPlayOnView ? true : false);
     setCurrentTime(0);
 
-    if (!src || isUploading) {
+    if (!src || isUploading || !nearViewport) {
       return () => {
         cancelled = true;
       };
@@ -718,7 +788,7 @@ export function PostVideoPlayer({
     const probe = document.createElement('video');
     probe.muted = true;
     probe.playsInline = true;
-    probe.preload = 'auto';
+    probe.preload = 'metadata';
     if (!src.startsWith('blob:') && !src.startsWith('data:')) {
       probe.crossOrigin = 'anonymous';
     }
@@ -741,7 +811,7 @@ export function PostVideoPlayer({
         const vw = probe.videoWidth;
         const vh = probe.videoHeight;
         if (!vw || !vh) return null;
-        const maxDim = 640;
+        const maxDim = 480;
         const scale = Math.min(1, maxDim / Math.max(vw, vh));
         const cw = Math.max(1, Math.round(vw * scale));
         const ch = Math.max(1, Math.round(vh * scale));
@@ -755,7 +825,7 @@ export function PostVideoPlayer({
         if (isCanvasMostlyBlack(ctx, cw, ch) && !triedFallbackSeek) {
           return null;
         }
-        return canvas.toDataURL('image/jpeg', 0.82);
+        return canvas.toDataURL('image/jpeg', 0.72);
       } catch {
         return null;
       }
@@ -771,7 +841,7 @@ export function PostVideoPlayer({
       try {
         probe.currentTime = Math.min(targetTime, dur > 0.1 ? dur - 0.05 : targetTime);
       } catch {
-        // Seek not ready yet, wait for loadeddata
+        // Seek not ready yet
       }
     };
 
@@ -786,14 +856,13 @@ export function PostVideoPlayer({
           probe.currentTime = Math.min(1, Math.max(0.12, dur * 0.25));
           return;
         } catch {
-          // Fall through and capture
+          // Fall through
         }
       }
       const img = captureFrame();
       if (img) {
         done = true;
         setThumbnailUrl(img);
-        setExtractingThumb(false);
         cleanup();
       }
     };
@@ -804,7 +873,6 @@ export function PostVideoPlayer({
       if (img) {
         done = true;
         setThumbnailUrl(img);
-        setExtractingThumb(false);
         cleanup();
         return;
       }
@@ -816,28 +884,25 @@ export function PostVideoPlayer({
           probe.currentTime = alt;
           return;
         } catch {
-          // Finish without thumbnail if canvas blocked
+          // Finish without thumbnail
         }
       }
       done = true;
-      setExtractingThumb(false);
       cleanup();
     };
 
     const handleError = () => {
       if (cancelled || done) return;
       done = true;
-      setExtractingThumb(false);
       cleanup();
     };
 
     const fallbackTimer = window.setTimeout(() => {
       if (!cancelled && !done) {
         done = true;
-        setExtractingThumb(false);
         cleanup();
       }
-    }, 4500);
+    }, 3500);
 
     probe.addEventListener('loadedmetadata', handleMeta);
     probe.addEventListener('loadeddata', handleLoadedData);
@@ -853,7 +918,7 @@ export function PostVideoPlayer({
         cleanup();
       }
     };
-  }, [src, isUploading, autoPlayOnView]);
+  }, [src, isUploading, autoPlayOnView, nearViewport]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1008,14 +1073,14 @@ export function PostVideoPlayer({
       className={`relative bg-black overflow-hidden select-none ${roundedClass}`}
       onClick={startOrTogglePlay}
     >
-      {/* Real Video Element */}
+      {/* Real Video Element - do not preload/download video bytes until user taps Play */}
       <video
         ref={videoRef}
         src={src}
         playsInline
         loop={autoPlayOnView}
         muted={muted}
-        preload={autoPlayOnView ? 'auto' : 'metadata'}
+        preload={hasStarted || autoPlayOnView ? 'auto' : 'none'}
         poster={thumbnailUrl ?? undefined}
         className={`w-full block cursor-pointer object-cover ${
           hasStarted ? (compact ? 'max-h-60' : 'max-h-[540px]') : heightClass
@@ -1027,16 +1092,20 @@ export function PostVideoPlayer({
         <img
           src={thumbnailUrl}
           alt="Video cover preview"
+          loading="lazy"
+          decoding="async"
           className={`absolute inset-0 w-full ${heightClass} object-cover pointer-events-none`}
         />
       )}
 
-      {/* Subtle Dark Cover while extracting or uploading */}
-      {!hasStarted && !playing && (isUploading || (extractingThumb && !thumbnailUrl)) && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-[#14111D]/95 via-[#1F1830]/90 to-[#0B0A0F]/95 backdrop-blur-md">
-          <div className="mb-14 px-3 py-1 rounded-full bg-white/12 text-white text-[11px] font-semibold backdrop-blur-xs">
-            Loading...
-          </div>
+      {/* Subtle Dark Cover when idle or uploading */}
+      {!hasStarted && !playing && !thumbnailUrl && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-[#14111D]/95 via-[#1F1830]/90 to-[#0B0A0F]/95 pointer-events-none">
+          {isUploading && (
+            <div className="mb-14 px-3 py-1 rounded-full bg-white/12 text-white text-[11px] font-semibold backdrop-blur-xs">
+              Uploading...
+            </div>
+          )}
         </div>
       )}
 

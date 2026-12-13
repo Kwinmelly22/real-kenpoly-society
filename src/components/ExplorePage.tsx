@@ -20,6 +20,7 @@ import {
   saveCachedGroup,
 } from '../utils/network';
 import { formatDuration, formatRelativeTime } from '../utils/time';
+import { ProgressiveImage } from './MediaViewer';
 
 interface ExplorePageProps {
   currentUserId: string;
@@ -139,7 +140,7 @@ export function ExplorePage({
       const groupRes = await fetchWithTimeout(
         '/api/department-group',
         { headers: { Authorization: `Bearer ${token}` } },
-        8000,
+        5000,
       );
       const data = await groupRes.json().catch(() => ({}));
       if (groupRes.ok && data.group) {
@@ -163,9 +164,9 @@ export function ExplorePage({
   const loadSponsored = useCallback(async () => {
     try {
       const sponsoredRes = await fetchWithTimeout(
-        '/api/marketplace?sponsoredOnly=1',
+        '/api/marketplace?sponsoredOnly=1&limit=10',
         { headers: { Authorization: `Bearer ${token}` } },
-        6000,
+        5000,
       );
       const spData = await sponsoredRes.json().catch(() => ({ items: [] }));
       if (sponsoredRes.ok) {
@@ -215,7 +216,7 @@ export function ExplorePage({
               >
                 <div className="relative h-24 bg-zinc-900">
                   {item.mediaType === 'photo' && item.mediaUrls[0] ? (
-                    <img
+                    <ProgressiveImage
                       src={item.mediaUrls[0]}
                       alt={item.title}
                       className="w-full h-full object-cover"
@@ -273,7 +274,7 @@ export function ExplorePage({
         ) : !group ? (
           <div className="rounded-xl border border-zinc-200 dark:border-[#262332] bg-[#F7F7F9] dark:bg-[#1A1724] p-3.5 flex items-center justify-between gap-3">
             <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">
-              {groupFailed ? 'Could not load your group' : 'No group yet'}
+              {groupFailed ? 'Tap to retry loading your group' : 'No group yet'}
             </p>
             <button
               type="button"

@@ -1,20 +1,29 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  BadgeCheck,
+  Copy,
+  CornerUpLeft,
   Edit3,
+  Flag,
   Heart,
   Image as ImageIcon,
   MessageCircle,
+  Mic,
   MoreVertical,
+  Pin,
   Send,
   Share2,
   Trash2,
+  Video,
   X,
 } from 'lucide-react';
 import type { Post, PostComment } from '../types';
 import { compressImageFiles } from '../utils/imageCompress';
 import { fetchWithTimeout } from '../utils/network';
-import { formatRelativeTime } from '../utils/time';
+import { formatDuration, formatRelativeTime } from '../utils/time';
+import { formatVideoDuration, inspectVideoFile } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
+import { VoiceNotePlayer } from './ChatMedia';
 import { FullscreenMediaModal, PostVideoPlayer, SwipeablePhotoGallery } from './MediaViewer';
 
 const MAX_COMMENT_PHOTOS = 5;
@@ -26,8 +35,10 @@ interface PostCardProps {
   currentUserIsOwner: boolean;
   onLikeUpdated: (postId: string, liked: boolean, likesCount: number) => void;
   onCommentAdded: (postId: string, comment: PostComment, commentsCount: number) => void;
-  onPostUpdated: (postId: string, caption: string) => void;
+  onPostUpdated: (updatedPost: Post) => void;
   onPostDeleted: (postId: string) => void;
+  onPostPinned?: (postId: string, isPinned: boolean) => void;
+  onRequestEdit?: (post: Post) => void;
   onShareToast: (message: string) => void;
   onOpenProfile: (userId: string) => void;
 }
@@ -41,6 +52,8 @@ export function PostCard({
   onCommentAdded,
   onPostUpdated,
   onPostDeleted,
+  onPostPinned,
+  onRequestEdit,
   onShareToast,
   onOpenProfile,
 }: PostCardProps) {
@@ -48,43 +61,70 @@ export function PostCard({
   const [commentText, setCommentText] = useState('');
   const [commentPhotos, setCommentPhotos] = useState<File[]>([]);
   const [commentPhotoPreviews, setCommentPhotoPreviews] = useState<string[]>([]);
+  const [commentVideo, setCommentVideo] = useState<File | null>(null);
+  const [commentVideoPreview, setCommentVideoPreview] = useState<string | null>(null);
+  const [commentVideoDuration, setCommentVideoDuration] = useState<number | null>(null);
+  const [replyingTo, setReplyingTo] = useState<PostComment | null>(null);
   const [liking, setLiking] = useState(false);
   const [commenting, setCommenting] = useState(false);
   const [commentError, setCommentError] = useState('');
+
+  // Voice note recording inside comments
+  const [recordingVoice, setRecordingVoice] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const recordStartRef = useRef<number>(0);
+  const cancelRecordRef = useRef(false);
 
   // Fullscreen photo viewer
   const [viewerImages, setViewerImages] = useState<string[] | null>(null);
   const [viewerIndex, setViewerIndex] = useState(0);
 
-  // Three-dots menu, edit, and delete state
+  // Three-dots menu, fallback inline edit, pin, report, and delete state
   const [menuOpen, setMenuOpen] = useState(false);
-  const [editing, setEditing] = useState(false);
+  const [editingInline, setEditingInline] = useState(false);
   const [editCaption, setEditCaption] = useState(post.caption);
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState('');
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [reportBusy, setReportBusy] = useState(false);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const commentPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const commentVideoInputRef = useRef<HTMLInputElement | null>(null);
   const commentUrlsRef = useRef<string[]>([]);
   const likeBusyRef = useRef(false);
   const commentBusyRef = useRef(false);
 
   const isPostOwner = post.userId === currentUserId;
-  const canSeeMenu = isPostOwner || currentUserIsOwner;
+  const canEditOrDelete = isPostOwner || currentUserIsOwner;
 
   useEffect(() => {
     setEditCaption(post.caption);
   }, [post.caption]);
 
   useEffect(() => {
-    commentUrlsRef.current = commentPhotoPreviews;
-  }, [commentPhotoPreviews]);
+    const urls = [...commentPhotoPreviews];
+    if (commentVideoPreview) urls.push(commentVideoPreview);
+    commentUrlsRef.current = urls;
+  }, [commentPhotoPreviews, commentVideoPreview]);
 
   useEffect(() => {
     return () => {
       commentUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        cancelRecordRef.current = true;
+        recorderRef.current.stop();
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
     };
   }, []);
 
@@ -105,8 +145,13 @@ export function PostCard({
     if (picked.length === 0) return;
     setCommentError('');
 
+    if (commentVideo) {
+      setCommentError('Cannot attach photo and video together.');
+      return;
+    }
+
     if (commentPhotos.length + picked.length > MAX_COMMENT_PHOTOS) {
-      setCommentError('You can only post up to 5 photos.');
+      setCommentError('You can only attach up to 5 photos.');
       return;
     }
 
@@ -126,6 +171,29 @@ export function PostCard({
     setCommentPhotoPreviews((prev) => [...prev, ...addedUrls]);
   }
 
+  async function handleSelectCommentVideo(e: ChangeEvent<HTMLInputElement>) {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (picked.length === 0) return;
+    setCommentError('');
+
+    if (commentPhotos.length > 0) {
+      setCommentError('Cannot attach photo and video together.');
+      return;
+    }
+
+    const check = await inspectVideoFile(picked[0]);
+    if (check.ok === false) {
+      setCommentError(check.error);
+      return;
+    }
+
+    if (commentVideoPreview) URL.revokeObjectURL(commentVideoPreview);
+    setCommentVideo(picked[0]);
+    setCommentVideoPreview(check.objectUrl);
+    setCommentVideoDuration(check.durationSeconds);
+  }
+
   function removeCommentPhoto(index: number) {
     const removed = commentPhotoPreviews[index];
     if (removed) URL.revokeObjectURL(removed);
@@ -134,11 +202,146 @@ export function PostCard({
     setCommentError('');
   }
 
-  function clearCommentPhotos() {
+  function clearCommentAttachments() {
     commentPhotoPreviews.forEach((u) => URL.revokeObjectURL(u));
+    if (commentVideoPreview) URL.revokeObjectURL(commentVideoPreview);
     setCommentPhotos([]);
     setCommentPhotoPreviews([]);
+    setCommentVideo(null);
+    setCommentVideoPreview(null);
+    setCommentVideoDuration(null);
     if (commentPhotoInputRef.current) commentPhotoInputRef.current.value = '';
+    if (commentVideoInputRef.current) commentVideoInputRef.current.value = '';
+  }
+
+  async function submitVoiceComment(blob: Blob, durationSecs: number, ext: string) {
+    if (commentBusyRef.current) return;
+    commentBusyRef.current = true;
+    setCommenting(true);
+    setCommentError('');
+    try {
+      const formData = new FormData();
+      formData.append('content', commentText.trim());
+      formData.append('mediaType', 'voice');
+      formData.append('durationSeconds', String(durationSecs));
+      if (replyingTo) {
+        formData.append('replyToCommentId', replyingTo.id);
+      }
+      formData.append('media', blob, `comment-voice${ext}`);
+
+      const res = await fetchWithTimeout(
+        `/api/posts/${encodeURIComponent(post.id)}/comments`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        },
+        12000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.comment) {
+        setCommentError(typeof data.error === 'string' ? data.error : 'Could not post voice note.');
+        return;
+      }
+      setCommentText('');
+      setReplyingTo(null);
+      clearCommentAttachments();
+      onCommentAdded(post.id, data.comment as PostComment, data.commentsCount as number);
+    } catch {
+      setCommentError('Network error. Could not send voice note.');
+    } finally {
+      commentBusyRef.current = false;
+      setCommenting(false);
+    }
+  }
+
+  async function startVoiceRecording() {
+    setCommentError('');
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setCommentError('Voice recording is not supported in this browser.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+
+      const candidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4;codecs=mp4a.40.2',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported(m));
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      audioChunksRef.current = [];
+      cancelRecordRef.current = false;
+      recordStartRef.current = Date.now();
+      setRecordingSeconds(0);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        if (recordTimerRef.current !== null) {
+          window.clearInterval(recordTimerRef.current);
+          recordTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+        setRecordingVoice(false);
+
+        if (cancelRecordRef.current) {
+          audioChunksRef.current = [];
+          return;
+        }
+
+        const elapsed = Math.max(1, Math.round((Date.now() - recordStartRef.current) / 1000));
+        const mime = recorder.mimeType || chosenMime || 'audio/webm';
+        const blob = new Blob(audioChunksRef.current, { type: mime });
+        audioChunksRef.current = [];
+
+        if (blob.size === 0) {
+          setCommentError('Voice note was empty. Try again.');
+          return;
+        }
+
+        const ext = mime.includes('ogg') ? '.ogg' : mime.includes('mp4') ? '.m4a' : '.webm';
+        await submitVoiceComment(blob, elapsed, ext);
+      };
+
+      recorderRef.current = recorder;
+      recorder.start(250);
+      setRecordingVoice(true);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds(Math.round((Date.now() - recordStartRef.current) / 1000));
+      }, 500);
+    } catch {
+      setCommentError('Microphone permission denied or unavailable.');
+    }
+  }
+
+  function stopAndSendVoiceRecording() {
+    if (!recorderRef.current || recorderRef.current.state === 'inactive') return;
+    cancelRecordRef.current = false;
+    recorderRef.current.stop();
+  }
+
+  function cancelVoiceRecording() {
+    if (!recorderRef.current || recorderRef.current.state === 'inactive') return;
+    cancelRecordRef.current = true;
+    recorderRef.current.stop();
   }
 
   async function handleToggleLike() {
@@ -171,18 +374,36 @@ export function PostCard({
   async function handleAddComment(e: FormEvent) {
     e.preventDefault();
     const trimmed = commentText.trim();
-    if ((!trimmed && commentPhotos.length === 0) || commenting || commentBusyRef.current) return;
+    if (
+      (!trimmed && commentPhotos.length === 0 && !commentVideo) ||
+      commenting ||
+      commentBusyRef.current
+    ) {
+      return;
+    }
 
     commentBusyRef.current = true;
     setCommenting(true);
     setCommentError('');
     try {
       let res: Response;
-      if (commentPhotos.length > 0) {
-        const compressed = await compressImageFiles(commentPhotos, { maxDimension: 1280 });
+      if (commentPhotos.length > 0 || commentVideo) {
         const formData = new FormData();
         formData.append('content', trimmed);
-        compressed.forEach((file) => formData.append('media', file));
+        if (replyingTo) {
+          formData.append('replyToCommentId', replyingTo.id);
+        }
+        if (commentVideo) {
+          formData.append('mediaType', 'video');
+          if (commentVideoDuration !== null) {
+            formData.append('durationSeconds', String(commentVideoDuration));
+          }
+          formData.append('media', commentVideo);
+        } else {
+          formData.append('mediaType', 'photo');
+          const compressed = await compressImageFiles(commentPhotos, { maxDimension: 1280 });
+          compressed.forEach((file) => formData.append('media', file));
+        }
         res = await fetchWithTimeout(
           `/api/posts/${encodeURIComponent(post.id)}/comments`,
           {
@@ -190,7 +411,7 @@ export function PostCard({
             headers: { Authorization: `Bearer ${token}` },
             body: formData,
           },
-          10000,
+          15000,
         );
       } else {
         res = await fetchWithTimeout(
@@ -201,7 +422,10 @@ export function PostCard({
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`,
             },
-            body: JSON.stringify({ content: trimmed }),
+            body: JSON.stringify({
+              content: trimmed,
+              replyToCommentId: replyingTo?.id,
+            }),
           },
           5000,
         );
@@ -213,7 +437,8 @@ export function PostCard({
         return;
       }
       setCommentText('');
-      clearCommentPhotos();
+      setReplyingTo(null);
+      clearCommentAttachments();
       onCommentAdded(post.id, data.comment as PostComment, data.commentsCount as number);
     } catch {
       setCommentError('Network error. Please try again.');
@@ -223,9 +448,9 @@ export function PostCard({
     }
   }
 
-  async function handleSaveEdit(e: FormEvent) {
+  async function handleSaveInlineEdit(e: FormEvent) {
     e.preventDefault();
-    if (!isPostOwner || editBusy) return;
+    if (!canEditOrDelete || editBusy) return;
     const trimmed = editCaption.trim();
     if (post.type === 'text' && !trimmed) {
       setEditError('Text post cannot be empty.');
@@ -248,8 +473,14 @@ export function PostCard({
         setEditError(typeof data.error === 'string' ? data.error : 'Could not update post.');
         return;
       }
-      setEditing(false);
-      onPostUpdated(post.id, typeof data.caption === 'string' ? data.caption : trimmed);
+      setEditingInline(false);
+      onPostUpdated(
+        (data.post as Post) ?? {
+          ...post,
+          caption: typeof data.caption === 'string' ? data.caption : trimmed,
+          editedAt: Date.now(),
+        },
+      );
       onShareToast('Post updated.');
     } catch {
       setEditError('Network error. Please try again.');
@@ -259,7 +490,7 @@ export function PostCard({
   }
 
   async function handleConfirmDelete() {
-    if (!canSeeMenu || deleteBusy) return;
+    if (!canEditOrDelete || deleteBusy) return;
     setDeleteBusy(true);
     try {
       const res = await fetchWithTimeout(`/api/posts/${encodeURIComponent(post.id)}`, {
@@ -281,21 +512,82 @@ export function PostCard({
     }
   }
 
+  async function handleTogglePin() {
+    if (!currentUserIsOwner || pinBusy) return;
+    setMenuOpen(false);
+    setPinBusy(true);
+    try {
+      const res = await fetchWithTimeout(`/api/posts/${encodeURIComponent(post.id)}/pin`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.isPinned === 'boolean') {
+        onPostPinned?.(post.id, data.isPinned);
+        onShareToast(data.isPinned ? 'Post pinned to top.' : 'Post unpinned.');
+      } else {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Could not pin post.');
+      }
+    } catch {
+      onShareToast('Network error. Could not update pin.');
+    } finally {
+      setPinBusy(false);
+    }
+  }
+
+  async function handleReportPost() {
+    if (reportBusy) return;
+    setMenuOpen(false);
+    setReportBusy(true);
+    try {
+      const res = await fetchWithTimeout(`/api/posts/${encodeURIComponent(post.id)}/report`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        onShareToast(typeof data.message === 'string' ? data.message : 'Post reported.');
+      } else {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Could not report post.');
+      }
+    } catch {
+      onShareToast('Could not report post.');
+    } finally {
+      setReportBusy(false);
+    }
+  }
+
+  async function handleCopyLink() {
+    setMenuOpen(false);
+    const link = `${window.location.origin}/?post=${encodeURIComponent(post.id)}`;
+    try {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(link);
+        onShareToast('Post link copied.');
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    onShareToast(link);
+  }
+
   async function handleShare() {
     const shareText = `${post.author.fullName} (@${post.author.nickname}) on Real Kenpoly Society${
       post.caption ? `: "${post.caption}"` : ''
     }`;
+    const link = `${window.location.origin}/?post=${encodeURIComponent(post.id)}`;
     try {
       if (navigator.share) {
         await navigator.share({
           title: 'Real Kenpoly Society',
           text: shareText,
-          url: window.location.href,
+          url: link,
         });
         return;
       }
       if (navigator.clipboard) {
-        await navigator.clipboard.writeText(shareText);
+        await navigator.clipboard.writeText(`${shareText} ${link}`);
         onShareToast('Post copied to clipboard.');
         return;
       }
@@ -315,7 +607,14 @@ export function PostCard({
       : [];
 
   return (
-    <article className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card overflow-hidden">
+    <article className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card overflow-visible">
+      {post.isPinned && (
+        <div className="px-4 pt-2.5 pb-0 flex items-center gap-1.5 text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD]">
+          <Pin size={12} />
+          <span>Pinned Post</span>
+        </div>
+      )}
+
       {/* Post Header */}
       <div className="flex items-center justify-between gap-3 px-4 py-3">
         <div className="flex items-center gap-3 min-w-0">
@@ -334,6 +633,22 @@ export function PostCard({
               >
                 {post.author.fullName}
               </button>
+              {post.author.artistVerified && (
+                <BadgeCheck
+                  size={15}
+                  aria-label="Verified Artist"
+                  className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0"
+                />
+              )}
+              {post.author.artistSkill && (
+                <button
+                  type="button"
+                  onClick={() => onOpenProfile(post.author.id)}
+                  className="px-1.5 py-0.5 rounded bg-[#F5F3FF] dark:bg-[#231B36] text-[10px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] shrink-0 cursor-pointer"
+                >
+                  {post.author.artistSkill}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onOpenProfile(post.author.id)}
@@ -348,66 +663,114 @@ export function PostCard({
               </span>
               <span aria-hidden="true">·</span>
               <time className="shrink-0">{formatRelativeTime(post.createdAt)}</time>
+              {post.editedAt && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[11px] font-medium text-[#6D28D9] dark:text-[#C4B5FD] shrink-0">
+                    Edited
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
 
-        {/* Tiny Three-Dots Menu (ONLY visible to Post Owner or App Owner) */}
-        {canSeeMenu && (
-          <div ref={menuRef} className="relative shrink-0">
-            <button
-              type="button"
-              onClick={() => setMenuOpen((prev) => !prev)}
-              aria-label="Post options"
-              aria-expanded={menuOpen}
-              className="w-9 h-9 flex items-center justify-center rounded-full text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-[#231B36] transition-colors cursor-pointer"
-            >
-              <MoreVertical size={18} />
-            </button>
+        {/* Three-Dots Menu on EVERY post */}
+        <div ref={menuRef} className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => setMenuOpen((prev) => !prev)}
+            aria-label="Post options"
+            aria-expanded={menuOpen}
+            className="w-10 h-10 flex items-center justify-center rounded-full text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-[#231B36] transition-colors cursor-pointer"
+          >
+            <MoreVertical size={18} />
+          </button>
 
-            {menuOpen && (
-              <div
-                role="menu"
-                className="absolute right-0 top-10 z-20 w-40 bg-white dark:bg-[#1E182D] border border-[#DDD6FE] dark:border-[#34294D] rounded-xl shadow-lg py-1 overflow-hidden"
-              >
-                {isPostOwner && (
+          {menuOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 top-10 z-30 w-44 bg-white dark:bg-[#1E182D] border border-[#DDD6FE] dark:border-[#34294D] rounded-xl shadow-lg py-1 overflow-hidden"
+            >
+              {canEditOrDelete && (
+                <>
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => {
                       setMenuOpen(false);
-                      setEditCaption(post.caption);
-                      setEditError('');
-                      setEditing(true);
+                      if (onRequestEdit) {
+                        onRequestEdit(post);
+                      } else {
+                        setEditCaption(post.caption);
+                        setEditError('');
+                        setEditingInline(true);
+                      }
                     }}
-                    className="w-full min-h-[40px] px-3.5 flex items-center gap-2.5 text-left text-xs font-semibold text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#2A2042] cursor-pointer"
+                    className="w-full min-h-[42px] px-3.5 flex items-center gap-2.5 text-left text-xs font-semibold text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#2A2042] cursor-pointer"
                   >
                     <Edit3 size={14} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
                     <span>Edit Post</span>
                   </button>
-                )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setConfirmDeleteOpen(true);
+                    }}
+                    className="w-full min-h-[42px] px-3.5 flex items-center gap-2.5 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50/70 dark:hover:bg-red-950/20 cursor-pointer"
+                  >
+                    <Trash2 size={14} />
+                    <span>Delete Post</span>
+                  </button>
+                </>
+              )}
+
+              {currentUserIsOwner && (
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setConfirmDeleteOpen(true);
-                  }}
-                  className="w-full min-h-[40px] px-3.5 flex items-center gap-2.5 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50/70 dark:hover:bg-red-950/20 cursor-pointer"
+                  onClick={handleTogglePin}
+                  disabled={pinBusy}
+                  className="w-full min-h-[42px] px-3.5 flex items-center gap-2.5 text-left text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#2A2042] cursor-pointer"
                 >
-                  <Trash2 size={14} />
-                  <span>Delete Post</span>
+                  <Pin size={14} />
+                  <span>{post.isPinned ? 'Unpin Post' : 'Pin Post'}</span>
                 </button>
-              </div>
-            )}
-          </div>
-        )}
+              )}
+
+              {!isPostOwner && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={handleReportPost}
+                  disabled={reportBusy}
+                  className="w-full min-h-[42px] px-3.5 flex items-center gap-2.5 text-left text-xs font-semibold text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#2A2042] cursor-pointer"
+                >
+                  <Flag size={14} className="text-amber-600" />
+                  <span>Report</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={handleCopyLink}
+                className="w-full min-h-[42px] px-3.5 flex items-center gap-2.5 text-left text-xs font-semibold text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#2A2042] cursor-pointer"
+              >
+                <Copy size={14} className="text-zinc-500 dark:text-zinc-400" />
+                <span>Copy Link</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Inline Caption Editor (Post Owner Only) */}
-      {editing && isPostOwner && (
+      {/* Fallback Inline Caption Editor (when onRequestEdit is not provided) */}
+      {editingInline && canEditOrDelete && (
         <form
-          onSubmit={handleSaveEdit}
+          onSubmit={handleSaveInlineEdit}
           className="px-4 py-3 bg-[#FAF8FF] dark:bg-[#1B1529] border-y border-[#EDE9FE] dark:border-[#2C2342] space-y-2"
         >
           <label className="block text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
@@ -433,7 +796,7 @@ export function PostCard({
             <button
               type="button"
               onClick={() => {
-                setEditing(false);
+                setEditingInline(false);
                 setEditError('');
               }}
               className="min-h-[38px] px-3.5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-xs font-semibold text-[#111111] dark:text-white cursor-pointer"
@@ -445,7 +808,7 @@ export function PostCard({
               disabled={editBusy}
               className="min-h-[38px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
             >
-              {editBusy ? 'Saving...' : 'Save Changes'}
+              {editBusy ? 'Saving...' : 'Save'}
             </button>
           </div>
         </form>
@@ -467,11 +830,11 @@ export function PostCard({
 
       {post.type === 'video' && post.mediaUrl && (
         <div className="border-y border-zinc-100 dark:border-[#221F2D]">
-          <PostVideoPlayer src={post.mediaUrl} autoPlayOnView />
+          <PostVideoPlayer src={post.mediaUrl} />
         </div>
       )}
 
-      {post.type === 'text' && !editing && (
+      {post.type === 'text' && !editingInline && (
         <div className="px-4 py-3.5 bg-[#FAFAFC] dark:bg-[#191622] border-y border-zinc-100 dark:border-[#221F2D]">
           <p className="text-[15px] leading-relaxed text-zinc-900 dark:text-[#F4F4F7] whitespace-pre-wrap break-words">
             {post.caption}
@@ -488,10 +851,10 @@ export function PostCard({
             disabled={liking}
             aria-label={post.likedByMe ? 'Unlike post' : 'Like post'}
             aria-pressed={post.likedByMe}
-            className="min-w-[44px] min-h-[44px] px-2 flex items-center justify-center gap-1.5 rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
+            className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
           >
             <Heart
-              size={22}
+              size={20}
               className={
                 post.likedByMe
                   ? 'fill-[#5B21B6] text-[#5B21B6] dark:fill-[#A78BFA] dark:text-[#A78BFA]'
@@ -506,11 +869,12 @@ export function PostCard({
           <button
             type="button"
             onClick={() => setCommentsOpen((prev) => !prev)}
-            aria-label="Toggle comments"
+            aria-label="Open comments"
             aria-expanded={commentsOpen}
-            className="min-w-[44px] min-h-[44px] px-2 flex items-center justify-center gap-1.5 rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
+            className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
           >
-            <MessageCircle size={22} />
+            <MessageCircle size={20} />
+            <span className="text-xs font-semibold">Comment</span>
             <span className="text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
               {post.commentsCount}
             </span>
@@ -520,15 +884,15 @@ export function PostCard({
             type="button"
             onClick={handleShare}
             aria-label="Share post"
-            className="min-w-[44px] min-h-[44px] px-2 flex items-center justify-center rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
+            className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
           >
-            <Share2 size={21} />
+            <Share2 size={19} />
           </button>
         </div>
       </div>
 
       {/* Caption for photo/video posts */}
-      {post.type !== 'text' && post.caption && !editing && (
+      {post.type !== 'text' && post.caption && !editingInline && (
         <div className="px-4 pb-2.5 text-sm text-zinc-900 dark:text-zinc-100 leading-relaxed">
           <button
             type="button"
@@ -562,7 +926,9 @@ export function PostCard({
           ) : (
             <ul className="space-y-3">
               {post.comments.map((comment) => {
-                const cPhotos = comment.mediaUrls ?? [];
+                const cMedia = comment.mediaUrls ?? [];
+                const isVoice = comment.mediaType === 'voice';
+                const isVideo = comment.mediaType === 'video';
                 return (
                   <li key={comment.id} className="flex items-start gap-2.5">
                     <Avatar
@@ -572,34 +938,69 @@ export function PostCard({
                       onClick={() => onOpenProfile(comment.author.id)}
                     />
                     <div className="min-w-0 flex-1 space-y-1.5">
+                      {comment.replyTo && (
+                        <div className="pl-2.5 border-l-2 border-[#6D28D9] dark:border-[#A78BFA] text-[11px] text-zinc-600 dark:text-zinc-300 bg-white/80 dark:bg-[#1C162B] rounded-r-lg py-1 pr-2">
+                          <span className="font-bold text-[#5B21B6] dark:text-[#C4B5FD]">
+                            @{comment.replyTo.authorNickname}
+                          </span>{' '}
+                          <span className="line-clamp-1">{comment.replyTo.content}</span>
+                        </div>
+                      )}
+
                       <p className="text-xs text-zinc-900 dark:text-zinc-100 leading-snug break-words">
                         <button
                           type="button"
                           onClick={() => onOpenProfile(comment.author.id)}
                           className="font-semibold text-[#4C1D95] dark:text-[#C4B5FD] hover:underline mr-1.5 cursor-pointer"
                         >
-                          @{comment.author.nickname}
+                          {comment.author.fullName} (@{comment.author.nickname})
                         </button>
                         {comment.content}
                       </p>
 
-                      {cPhotos.length > 0 && (
+                      {isVoice && cMedia[0] && (
+                        <div className="max-w-xs rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#181326] px-2.5 py-1.5">
+                          <VoiceNotePlayer
+                            src={cMedia[0]}
+                            durationSeconds={comment.durationSeconds ?? undefined}
+                            isMine={false}
+                          />
+                        </div>
+                      )}
+
+                      {isVideo && cMedia[0] && (
+                        <div className="max-w-xs rounded-xl overflow-hidden border border-zinc-200 dark:border-[#262332] bg-black">
+                          <PostVideoPlayer src={cMedia[0]} compact />
+                        </div>
+                      )}
+
+                      {!isVoice && !isVideo && cMedia.length > 0 && (
                         <div className="max-w-xs rounded-xl overflow-hidden border border-zinc-200 dark:border-[#262332]">
                           <SwipeablePhotoGallery
-                            images={cPhotos}
+                            images={cMedia}
                             altPrefix={`Comment photo by @${comment.author.nickname}`}
                             compact
                             onOpenFullscreen={(idx) => {
-                              setViewerImages(cPhotos);
+                              setViewerImages(cMedia);
                               setViewerIndex(idx);
                             }}
                           />
                         </div>
                       )}
 
-                      <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">
-                        {formatRelativeTime(comment.createdAt)}
-                      </span>
+                      <div className="flex items-center gap-3">
+                        <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {formatRelativeTime(comment.createdAt)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setReplyingTo(comment)}
+                          className="text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <CornerUpLeft size={11} />
+                          <span>Reply</span>
+                        </button>
+                      </div>
                     </div>
                   </li>
                 );
@@ -613,6 +1014,28 @@ export function PostCard({
             </p>
           )}
 
+          {/* Replying To Banner */}
+          {replyingTo && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#191426] px-3 py-2 text-xs">
+              <div className="min-w-0">
+                <span className="font-bold text-[#6D28D9] dark:text-[#C4B5FD]">
+                  Replying to @{replyingTo.author.nickname}
+                </span>
+                <p className="text-zinc-600 dark:text-zinc-300 truncate">
+                  {replyingTo.content || 'Media comment'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReplyingTo(null)}
+                aria-label="Cancel reply"
+                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-white cursor-pointer shrink-0"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
           {/* Comment Photos Selected Preview */}
           {commentPhotoPreviews.length > 0 && (
             <div className="space-y-1.5">
@@ -622,7 +1045,7 @@ export function PostCard({
                 </span>
                 <button
                   type="button"
-                  onClick={clearCommentPhotos}
+                  onClick={clearCommentAttachments}
                   className="text-red-600 dark:text-red-400 hover:underline cursor-pointer"
                 >
                   Remove all
@@ -650,6 +1073,26 @@ export function PostCard({
             </div>
           )}
 
+          {/* Comment Video Selected Preview */}
+          {commentVideoPreview && (
+            <div className="relative max-w-xs rounded-xl overflow-hidden border border-[#DDD6FE] dark:border-[#34294D] bg-black">
+              <PostVideoPlayer src={commentVideoPreview} compact />
+              <button
+                type="button"
+                onClick={clearCommentAttachments}
+                aria-label="Remove video attachment"
+                className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-white/90 text-[#111111] flex items-center justify-center cursor-pointer z-10"
+              >
+                <X size={14} />
+              </button>
+              {commentVideoDuration !== null && (
+                <p className="px-2 py-1 text-[11px] font-semibold text-white bg-black/70 tabular-nums">
+                  {formatVideoDuration(commentVideoDuration)}
+                </p>
+              )}
+            </div>
+          )}
+
           <input
             ref={commentPhotoInputRef}
             type="file"
@@ -659,38 +1102,100 @@ export function PostCard({
             onChange={handleSelectCommentPhotos}
             className="hidden"
           />
+          <input
+            ref={commentVideoInputRef}
+            type="file"
+            accept="video/mp4,video/webm,video/quicktime"
+            aria-label="Attach video to comment"
+            onChange={handleSelectCommentVideo}
+            className="hidden"
+          />
 
-          <form onSubmit={handleAddComment} className="flex items-center gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => commentPhotoInputRef.current?.click()}
-              disabled={commenting || commentPhotos.length >= MAX_COMMENT_PHOTOS}
-              aria-label="Add photos to comment"
-              title="Add 1 to 5 photos"
-              className="min-w-[40px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <ImageIcon size={18} />
-            </button>
-            <input
-              type="text"
-              maxLength={500}
-              placeholder="Write a comment..."
-              value={commentText}
-              onChange={(e) => {
-                setCommentText(e.target.value);
-                setCommentError('');
-              }}
-              className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#181522] px-3 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6]"
-            />
-            <button
-              type="submit"
-              disabled={commenting || (!commentText.trim() && commentPhotos.length === 0)}
-              aria-label="Send comment"
-              className="min-w-[44px] min-h-[44px] px-3.5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-45 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
-            >
-              <Send size={17} />
-            </button>
-          </form>
+          {recordingVoice ? (
+            <div className="p-2.5 rounded-xl bg-white dark:bg-[#191426] border border-[#DDD6FE] dark:border-[#34294D] flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={cancelVoiceRecording}
+                className="min-h-[38px] px-3 rounded-lg border border-zinc-200 dark:border-[#34294D] text-xs font-semibold text-red-600 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <div className="flex items-center gap-2 text-xs font-bold text-[#111111] dark:text-white tabular-nums">
+                <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse" />
+                <span>Recording {formatDuration(recordingSeconds)}</span>
+              </div>
+              <button
+                type="button"
+                onClick={stopAndSendVoiceRecording}
+                disabled={commenting}
+                className="min-h-[38px] px-3.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Send size={13} />
+                <span>Send</span>
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleAddComment} className="flex items-center gap-1.5 pt-1">
+              {!commentVideo && (
+                <button
+                  type="button"
+                  onClick={() => commentPhotoInputRef.current?.click()}
+                  disabled={commenting || commentPhotos.length >= MAX_COMMENT_PHOTOS}
+                  aria-label="Add photos to comment"
+                  title="Attach photos"
+                  className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <ImageIcon size={18} />
+                </button>
+              )}
+              {commentPhotos.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => commentVideoInputRef.current?.click()}
+                  disabled={commenting || Boolean(commentVideo)}
+                  aria-label="Add video to comment"
+                  title="Attach video (1s-30s)"
+                  className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <Video size={18} />
+                </button>
+              )}
+              {commentPhotos.length === 0 && !commentVideo && (
+                <button
+                  type="button"
+                  onClick={startVoiceRecording}
+                  disabled={commenting}
+                  aria-label="Record voice comment"
+                  title="Record voice note"
+                  className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <Mic size={18} />
+                </button>
+              )}
+              <input
+                type="text"
+                maxLength={500}
+                placeholder={replyingTo ? `Reply to @${replyingTo.author.nickname}...` : 'Write a comment...'}
+                value={commentText}
+                onChange={(e) => {
+                  setCommentText(e.target.value);
+                  setCommentError('');
+                }}
+                className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#181522] px-3 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6]"
+              />
+              <button
+                type="submit"
+                disabled={
+                  commenting ||
+                  (!commentText.trim() && commentPhotos.length === 0 && !commentVideo)
+                }
+                aria-label="Send comment"
+                className="min-w-[44px] min-h-[44px] px-3.5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-45 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <Send size={17} />
+              </button>
+            </form>
+          )}
         </div>
       )}
 
@@ -706,7 +1211,7 @@ export function PostCard({
               Delete Post?
             </h2>
             <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">
-              This post will be permanently deleted.
+              Are you sure you want to delete this post?
             </p>
             <div className="flex items-center gap-2 pt-2">
               <button
@@ -722,7 +1227,7 @@ export function PostCard({
                 disabled={deleteBusy}
                 className="flex-1 min-h-[44px] rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"
               >
-                {deleteBusy ? 'Deleting...' : 'Delete'}
+                {deleteBusy ? 'Deleting...' : 'Yes'}
               </button>
             </div>
           </div>

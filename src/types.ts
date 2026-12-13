@@ -1,5 +1,7 @@
 export type ThemeMode = 'light' | 'dark';
 
+export type ArtistRoleType = 'artist' | 'non_artist';
+
 export interface User {
   id: string;
   fullName: string;
@@ -12,6 +14,9 @@ export interface User {
   theme: ThemeMode;
   profilePhoto: string | null;
   createdAt: number;
+  artistRole?: ArtistRoleType | null;
+  artistSkill?: string | null;
+  artistVerified?: boolean;
 }
 
 export interface UserSummary {
@@ -22,6 +27,9 @@ export interface UserSummary {
   level: string;
   profilePhoto: string | null;
   isOwner: boolean;
+  artistRole?: ArtistRoleType | null;
+  artistSkill?: string | null;
+  artistVerified?: boolean;
 }
 
 export interface UserProfile extends UserSummary {
@@ -35,12 +43,22 @@ export interface UserProfile extends UserSummary {
   createdAt: number;
 }
 
+export interface PostCommentReplyPreview {
+  id: string;
+  authorName: string;
+  authorNickname: string;
+  content: string;
+}
+
 export interface PostComment {
   id: string;
   postId: string;
   userId: string;
   content: string;
+  mediaType?: 'text' | 'photo' | 'video' | 'voice';
   mediaUrls?: string[];
+  durationSeconds?: number | null;
+  replyTo?: PostCommentReplyPreview | null;
   createdAt: number;
   author: {
     id: string;
@@ -49,6 +67,8 @@ export interface PostComment {
     department: string;
     level: string;
     profilePhoto: string | null;
+    artistSkill?: string | null;
+    artistVerified?: boolean;
   };
 }
 
@@ -59,6 +79,9 @@ export interface Post {
   caption: string;
   mediaUrl: string | null;
   mediaUrls?: string[];
+  editedAt?: number | null;
+  isPinned?: boolean;
+  pinnedAt?: number | null;
   createdAt: number;
   likesCount: number;
   likedByMe: boolean;
@@ -72,11 +95,21 @@ export interface Post {
     level: string;
     profilePhoto: string | null;
     isOwner?: boolean;
+    artistSkill?: string | null;
+    artistVerified?: boolean;
   };
 }
 
 export type ChatMessageType = 'text' | 'voice' | 'photo' | 'video';
 export type DepartmentGroupMessageType = ChatMessageType;
+
+export interface MessageReplyPreview {
+  id: string;
+  senderId: string;
+  senderName: string;
+  type: ChatMessageType;
+  content: string;
+}
 
 export interface ChatMessage {
   id: string;
@@ -89,6 +122,9 @@ export interface ChatMessage {
   durationSeconds: number | null;
   marketItemId?: string | null;
   isRead?: boolean;
+  editedAt?: number | null;
+  isDeleted?: boolean;
+  replyTo?: MessageReplyPreview | null;
   deliveryStatus?: 'sending' | 'delivered' | 'failed';
   createdAt: number;
 }
@@ -108,6 +144,9 @@ export interface DepartmentGroupMessage {
   mediaUrl: string | null;
   mediaUrls?: string[];
   durationSeconds: number | null;
+  editedAt?: number | null;
+  isDeleted?: boolean;
+  replyTo?: MessageReplyPreview | null;
   deliveryStatus?: 'sending' | 'delivered' | 'failed';
   createdAt: number;
   sender: UserSummary;
@@ -184,6 +223,7 @@ export interface SchoolUpdatesPost {
   content: string;
   mediaUrl: string | null;
   mediaUrls?: string[];
+  editedAt?: number | null;
   createdAt: number;
   reactions: SchoolUpdatesReactions;
   myReaction: SchoolUpdatesReactionType | null;
@@ -328,6 +368,90 @@ export interface BoriCustomPlace {
   creator?: UserSummary;
 }
 
+export interface ArtistPostComment {
+  id: string;
+  postId: string;
+  userId: string;
+  content: string;
+  createdAt: number;
+  author: UserSummary;
+}
+
+export interface ArtistPost {
+  id: string;
+  userId: string;
+  title: string;
+  skill: string;
+  priceLabel: string;
+  priceNgn: number;
+  location: string;
+  description: string;
+  mediaType: 'photo' | 'video';
+  mediaUrls: string[];
+  likesCount: number;
+  likedByMe: boolean;
+  savedByMe: boolean;
+  commentsCount: number;
+  comments: ArtistPostComment[];
+  isFeatured: boolean;
+  featuredExpiresAt: number | null;
+  boostStatus: 'none' | 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+  updatedAt: number;
+  author: UserSummary;
+}
+
+export interface ArtistOnboardingState {
+  role: ArtistRoleType | null;
+  primarySkill: string | null;
+  extraSkills: string[];
+  stageName: string;
+  location: string;
+  bio: string;
+  isVerified: boolean;
+  verificationStatus: 'none' | 'pending' | 'approved' | 'rejected';
+  isDisabled: boolean;
+  monthlyPostCount: number;
+  freeMonthlyLimit: number;
+}
+
+export interface ArtistBoostRequest {
+  id: string;
+  postId: string;
+  artistUserId: string;
+  postTitle: string;
+  postSkill: string;
+  postMediaType: 'photo' | 'video';
+  postMediaUrls: string[];
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+  reviewedAt: number | null;
+  artist: UserSummary;
+}
+
+export interface ArtistVerificationRequest {
+  id: string;
+  artistUserId: string;
+  skill: string;
+  note: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+  reviewedAt: number | null;
+  artist: UserSummary;
+}
+
+export interface ArtistAccountSummary {
+  userId: string;
+  role: ArtistRoleType;
+  primarySkill: string | null;
+  extraSkills: string[];
+  stageName: string;
+  isVerified: boolean;
+  isDisabled: boolean;
+  postsCount: number;
+  user: UserSummary;
+}
+
 export interface OwnerDashboardStats {
   visitsToday: number;
   onlineNow: number;
@@ -341,6 +465,10 @@ export interface OwnerDashboardStats {
   postsToday: number;
   marketplaceItemsToday: number;
   boostRequests: MarketplaceBoostRequest[];
+  artistPosts?: ArtistPost[];
+  artistBoostRequests?: ArtistBoostRequest[];
+  artistVerificationRequests?: ArtistVerificationRequest[];
+  artistAccounts?: ArtistAccountSummary[];
 }
 
 export type AnonymousReactionEmoji = '❤️' | '😂' | '😮' | '😢' | '🔥' | '👀';

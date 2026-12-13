@@ -1,9 +1,14 @@
-import { BOOST_PLANS, isValidArtistCategory } from '../../constants/kenpoly';
+import { ARTIST_SKILLS, BOOST_PLANS, isValidArtistCategory } from '../../constants/kenpoly';
 import type {
   AnonymousPost,
   AnonymousReactionEmoji,
+  ArtistAccountSummary,
+  ArtistBoostRequest,
   ArtistBooking,
+  ArtistOnboardingState,
+  ArtistPost,
   ArtistProfile,
+  ArtistVerificationRequest,
   BoriCustomPlace,
   CampusEvent,
   CrushComment,
@@ -21,6 +26,7 @@ import {
   generateUuid,
   isImageMime,
   isSupabaseTableMissingError,
+  isVideoMime,
   removeSupabaseStorageUrls,
   sha256Hex,
   supabase,
@@ -29,17 +35,22 @@ import {
 } from '../supabase';
 import {
   ALLOWED_ANONYMOUS_EMOJIS,
+  ARTIST_MEET_STORE_KEY,
   MAX_EXTRA_CHANNEL_ADMINS,
+  SU_POST_FLAGS_KEY,
+  applyArtistBadgeToUserSummary,
   createNotification,
   errorResponse,
   fetchProfilesMap,
   formatUserSummary,
+  getArtistBadgesMap,
   getAuthUserFromRequest,
   getBlockedUserIdsFor,
   getFormFiles,
   getMetaStoreJson,
   getWatDateKey,
   getWatStartOfTodayMs,
+  invalidateArtistMeetBadgeCache,
   isBlockedEitherWay,
   isInsideBoriMap,
   jsonResponse,
@@ -58,6 +69,197 @@ const SU_ADMINS_KEY = '__meta_su_admins';
 const SU_REACTIONS_KEY = '__meta_su_reactions';
 const BORI_PLACES_KEY = '__meta_bori_places';
 const ANON_VOTES_KEY = '__meta_anon_votes';
+const FREE_ARTIST_POSTS_PER_MONTH = 3;
+const ARTIST_BOOST_DURATION_MS = 24 * 60 * 60 * 1000;
+
+interface SuPostFlagsStore {
+  editedAtByPostId: Record<string, number>;
+}
+
+interface StoredArtistUserState {
+  userId: string;
+  role: 'artist' | 'non_artist';
+  primarySkill: string | null;
+  extraSkills: string[];
+  stageName: string;
+  location: string;
+  bio: string;
+  isVerified: boolean;
+  isDisabled: boolean;
+  postUpgradeCredits: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface StoredArtistPost {
+  id: string;
+  userId: string;
+  title: string;
+  skill: string;
+  priceLabel: string;
+  priceNgn: number;
+  location: string;
+  description: string;
+  mediaType: 'photo' | 'video';
+  mediaUrls: string[];
+  likesUserIds: string[];
+  savedUserIds: string[];
+  comments: Array<{ id: string; userId: string; content: string; createdAt: number }>;
+  featuredExpiresAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface StoredArtistBoostRequest {
+  id: string;
+  postId: string;
+  artistUserId: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+  reviewedAt: number | null;
+}
+
+interface StoredArtistVerificationRequest {
+  id: string;
+  artistUserId: string;
+  skill: string;
+  note: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+  reviewedAt: number | null;
+}
+
+interface ArtistMeetStore {
+  userStates: Record<string, StoredArtistUserState>;
+  posts: StoredArtistPost[];
+  boostRequests: StoredArtistBoostRequest[];
+  verificationRequests: StoredArtistVerificationRequest[];
+}
+
+async function getArtistMeetStore(): Promise<ArtistMeetStore> {
+  const raw = await getMetaStoreJson<Partial<ArtistMeetStore>>(ARTIST_MEET_STORE_KEY, {});
+  return {
+    userStates: raw.userStates && typeof raw.userStates === 'object' ? raw.userStates : {},
+    posts: Array.isArray(raw.posts) ? raw.posts : [],
+    boostRequests: Array.isArray(raw.boostRequests) ? raw.boostRequests : [],
+    verificationRequests: Array.isArray(raw.verificationRequests) ? raw.verificationRequests : [],
+  };
+}
+
+async function saveArtistMeetStore(store: ArtistMeetStore): Promise<void> {
+  await setMetaStoreJson(ARTIST_MEET_STORE_KEY, 'Artist Meet Store', store);
+  invalidateArtistMeetBadgeCache();
+}
+
+function getArtistMonthlyPostCount(posts: StoredArtistPost[], userId: string, now = Date.now()): number {
+  const monthKey = getWatDateKey(now).slice(0, 7);
+  return posts.filter(
+    (p) => p.userId === userId && getWatDateKey(Number(p.createdAt || 0)).slice(0, 7) === monthKey,
+  ).length;
+}
+
+function buildArtistOnboardingState(store: ArtistMeetStore, user: User): ArtistOnboardingState {
+  const st = store.userStates[user.id];
+  const latestVerify = store.verificationRequests.find((r) => r.artistUserId === user.id);
+  const monthlyPostCount = getArtistMonthlyPostCount(store.posts, user.id);
+  const freeMonthlyLimit = FREE_ARTIST_POSTS_PER_MONTH + Number(st?.postUpgradeCredits || 0);
+  if (!st) {
+    return {
+      role: null,
+      primarySkill: null,
+      extraSkills: [],
+      stageName: user.fullName,
+      location: 'Kenpoly Campus, Bori',
+      bio: user.bio || '',
+      isVerified: false,
+      verificationStatus: latestVerify?.status ?? 'none',
+      isDisabled: false,
+      monthlyPostCount,
+      freeMonthlyLimit,
+    };
+  }
+  return {
+    role: st.role,
+    primarySkill: st.primarySkill,
+    extraSkills: Array.isArray(st.extraSkills) ? st.extraSkills : [],
+    stageName: st.stageName || user.fullName,
+    location: st.location || 'Kenpoly Campus, Bori',
+    bio: st.bio || '',
+    isVerified: Boolean(st.isVerified),
+    verificationStatus: st.isVerified ? 'approved' : (latestVerify?.status ?? 'none'),
+    isDisabled: Boolean(st.isDisabled),
+    monthlyPostCount,
+    freeMonthlyLimit,
+  };
+}
+
+async function hydrateArtistPostsForStore(
+  store: ArtistMeetStore,
+  posts: StoredArtistPost[],
+  currentUserId: string,
+): Promise<ArtistPost[]> {
+  if (posts.length === 0) return [];
+  const userIds = new Set<string>();
+  for (const p of posts) {
+    userIds.add(p.userId);
+    for (const c of p.comments || []) {
+      userIds.add(c.userId);
+    }
+  }
+  const [profilesMap, badgeMap] = await Promise.all([
+    fetchProfilesMap(Array.from(userIds)),
+    getArtistBadgesMap(),
+  ]);
+  const now = Date.now();
+  const out: ArtistPost[] = [];
+
+  for (const p of posts) {
+    const authorProf = profilesMap.get(p.userId);
+    if (!authorProf) continue;
+    const authorSummary = applyArtistBadgeToUserSummary(formatUserSummary(authorProf), badgeMap);
+    const boostReq = store.boostRequests.find((r) => r.postId === p.id);
+    const isFeatured = Boolean(p.featuredExpiresAt && p.featuredExpiresAt > now);
+    const comments = (p.comments || [])
+      .map((c) => {
+        const cProf = profilesMap.get(c.userId);
+        if (!cProf) return null;
+        return {
+          id: c.id,
+          postId: p.id,
+          userId: c.userId,
+          content: c.content,
+          createdAt: c.createdAt,
+          author: applyArtistBadgeToUserSummary(formatUserSummary(cProf), badgeMap),
+        };
+      })
+      .filter((c): c is NonNullable<typeof c> => c !== null);
+
+    out.push({
+      id: p.id,
+      userId: p.userId,
+      title: p.title,
+      skill: p.skill,
+      priceLabel: p.priceLabel,
+      priceNgn: Number(p.priceNgn || 0),
+      location: p.location,
+      description: p.description,
+      mediaType: p.mediaType === 'video' ? 'video' : 'photo',
+      mediaUrls: Array.isArray(p.mediaUrls) ? p.mediaUrls : [],
+      likesCount: Array.isArray(p.likesUserIds) ? p.likesUserIds.length : 0,
+      likedByMe: Array.isArray(p.likesUserIds) && p.likesUserIds.includes(currentUserId),
+      savedByMe: Array.isArray(p.savedUserIds) && p.savedUserIds.includes(currentUserId),
+      commentsCount: comments.length,
+      comments,
+      isFeatured,
+      featuredExpiresAt: p.featuredExpiresAt ?? null,
+      boostStatus: isFeatured ? 'approved' : (boostReq?.status ?? 'none'),
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+      author: authorSummary,
+    });
+  }
+  return out;
+}
 
 type SuAdminMetaEntry = { user_id: string; added_by: string; created_at: number };
 type AnonVoteStore = Record<
@@ -147,19 +349,41 @@ async function buildSchoolUpdatesAdminsList(): Promise<SchoolUpdatesAdmin[]> {
   return list;
 }
 
-async function hydrateSchoolUpdatePostsList(currentUserId: string): Promise<SchoolUpdatesPost[]> {
-  const { data: postRows } = await supabase
+async function hydrateSchoolUpdatePostsList(
+  currentUserId: string,
+  limit = 10,
+  before: number | null = null,
+): Promise<{ posts: SchoolUpdatesPost[]; hasMore: boolean; oldestCursor: number | null }> {
+  let query = supabase
     .from('school_updates_posts')
-    .select('*')
+    .select('id, author_id, type, content, caption, media_url, media_urls, created_at')
     .order('created_at', { ascending: false })
-    .limit(100);
+    .limit(limit + 1);
 
-  const rows = Array.isArray(postRows) ? (postRows as Array<Record<string, unknown>>) : [];
-  if (rows.length === 0) return [];
+  if (before !== null) {
+    query = query.lt('created_at', before);
+  }
+
+  const { data: postRows } = await query;
+
+  const rawRows = Array.isArray(postRows) ? (postRows as Array<Record<string, unknown>>) : [];
+  if (rawRows.length === 0) return { posts: [], hasMore: false, oldestCursor: null };
+
+  const hasMore = rawRows.length > limit;
+  const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
+  const oldestCursor = rows[rows.length - 1] ? Number(rows[rows.length - 1].created_at) || null : null;
 
   const postIds = rows.map((p) => String(p.id));
   const authorIds = rows.map((p) => String(p.author_id));
-  const profilesMap = await fetchProfilesMap(authorIds);
+  const [profilesMap, suFlags, badgeMap] = await Promise.all([
+    fetchProfilesMap(authorIds),
+    getMetaStoreJson<Partial<SuPostFlagsStore>>(SU_POST_FLAGS_KEY, {}),
+    getArtistBadgesMap(),
+  ]);
+  const editedAtByPostId =
+    suFlags.editedAtByPostId && typeof suFlags.editedAtByPostId === 'object'
+      ? suFlags.editedAtByPostId
+      : {};
 
   const countsByPost = new Map<string, { like: number; love: number; fire: number; wow: number }>();
   const myReactionByPost = new Map<string, SchoolUpdatesReactionType>();
@@ -226,13 +450,14 @@ async function hydrateSchoolUpdatePostsList(currentUserId: string): Promise<Scho
       content,
       mediaUrl: mediaUrls[0] ?? (typeof p.media_url === 'string' ? p.media_url : null),
       mediaUrls,
+      editedAt: editedAtByPostId[pId] ?? null,
       createdAt: Number(p.created_at),
       reactions: countsByPost.get(pId) || { like: 0, love: 0, fire: 0, wow: 0 },
       myReaction: myReactionByPost.get(pId) ?? null,
-      author: formatUserSummary(authorProf),
+      author: applyArtistBadgeToUserSummary(formatUserSummary(authorProf), badgeMap),
     });
   }
-  return out;
+  return { posts: out, hasMore, oldestCursor };
 }
 
 async function hydrateEventsList(
@@ -460,11 +685,26 @@ export async function handleExploreRoutes(
     if (!auth) return errorResponse('Authentication required.', 401);
     const user = auth.user;
 
-    const [{ data: channelRow }, followers, admins, posts, isAdm] = await Promise.all([
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 20) : 10;
+    const rawBefore = Number(url.searchParams.get('before'));
+    const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
+    const postsOnly = url.searchParams.get('postsOnly') === '1' || before !== null;
+
+    if (postsOnly) {
+      const { posts, hasMore, oldestCursor } = await hydrateSchoolUpdatePostsList(
+        user.id,
+        limit,
+        before,
+      );
+      return jsonResponse({ posts, hasMore, oldestCursor });
+    }
+
+    const [{ data: channelRow }, followers, admins, postPage, isAdm] = await Promise.all([
       supabase.from('school_updates_channel').select('*').eq('id', 'main').maybeSingle(),
       getSchoolUpdatesFollowersSet(),
       buildSchoolUpdatesAdminsList(),
-      hydrateSchoolUpdatePostsList(user.id),
+      hydrateSchoolUpdatePostsList(user.id, limit, null),
       isSchoolUpdatesAdmin(user),
     ]);
 
@@ -481,7 +721,9 @@ export async function handleExploreRoutes(
         isOwner: user.isOwner,
       },
       admins,
-      posts,
+      posts: postPage.posts,
+      hasMore: postPage.hasMore,
+      oldestCursor: postPage.oldestCursor,
     });
   }
 
@@ -749,12 +991,169 @@ export async function handleExploreRoutes(
     return jsonResponse({ myReaction, reactions });
   }
 
-  const suPostDeleteMatch = path.match(/^\/api\/school-updates\/posts\/([^/]+)$/);
-  if (suPostDeleteMatch && method === 'DELETE') {
+  const suPostMatch = path.match(/^\/api\/school-updates\/posts\/([^/]+)$/);
+  if (suPostMatch && method === 'PATCH') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
     const user = auth.user;
-    const postId = decodeURIComponent(suPostDeleteMatch[1]);
+    const postId = decodeURIComponent(suPostMatch[1]);
+
+    if (!(await isSchoolUpdatesAdmin(user))) {
+      return errorResponse('Only the App Owner and School Updates Admins can edit updates.', 403);
+    }
+
+    const { data: post } = await supabase
+      .from('school_updates_posts')
+      .select('*')
+      .eq('id', postId)
+      .maybeSingle();
+    if (!post) return errorResponse('Post not found.', 404);
+
+    const { json, formData, isMultipart } = await parseRequestBody(init);
+    const content = typeof json.content === 'string' ? json.content.trim() : '';
+    if (content.length > 2000) {
+      return errorResponse('Post text cannot exceed 2000 characters.', 400);
+    }
+
+    const oldUrls = parseMediaUrls(
+      typeof post.media_url === 'string' ? post.media_url : null,
+      post.media_urls,
+    );
+    let nextType: 'text' | 'photo' | 'video' =
+      json.type === 'photo' || json.type === 'video' || json.type === 'text'
+        ? json.type
+        : post.type === 'photo' || post.type === 'video'
+          ? post.type
+          : 'text';
+    let finalMediaUrls = oldUrls;
+
+    const hasMediaField = isMultipart || 'existingMediaUrls' in json || 'type' in json;
+    if (hasMediaField) {
+      let keptExistingUrls: string[] = [];
+      if (Array.isArray(json.existingMediaUrls)) {
+        keptExistingUrls = json.existingMediaUrls.filter((u): u is string => typeof u === 'string' && u.length > 0);
+      } else if (typeof json.existingMediaUrls === 'string' && json.existingMediaUrls.trim()) {
+        try {
+          const parsed = JSON.parse(json.existingMediaUrls);
+          if (Array.isArray(parsed)) {
+            keptExistingUrls = parsed.filter((u): u is string => typeof u === 'string' && u.length > 0);
+          }
+        } catch {
+          keptExistingUrls = [];
+        }
+      } else if (!('existingMediaUrls' in json) && !isMultipart) {
+        keptExistingUrls = oldUrls;
+      }
+
+      const uploadedFiles = getFormFiles(formData, 'media');
+      if (nextType === 'text') {
+        keptExistingUrls = [];
+        if (uploadedFiles.length > 0) {
+          return errorResponse('Text posts cannot contain uploaded media.', 400);
+        }
+      } else if (nextType === 'photo') {
+        if (uploadedFiles.some((f) => !isImageMime(f.type))) {
+          return errorResponse('Photos must be JPG, PNG, WebP, or GIF images.', 400);
+        }
+        if (keptExistingUrls.length + uploadedFiles.length > 5) {
+          return errorResponse('You can only keep up to 5 photos.', 400);
+        }
+        if (keptExistingUrls.length + uploadedFiles.length === 0) {
+          nextType = 'text';
+        }
+      } else if (nextType === 'video') {
+        if (uploadedFiles.length > 0) {
+          if (uploadedFiles.length > 1 || !isVideoMime(uploadedFiles[0].type)) {
+            return errorResponse('Please select 1 valid video (MP4, WebM, MOV).', 400);
+          }
+          const dur = validateVideoDurationInput(json.videoDurationSeconds);
+          if (!dur.ok) return errorResponse(dur.error, 400);
+          keptExistingUrls = [];
+        } else if (keptExistingUrls.length === 0) {
+          nextType = 'text';
+        } else {
+          keptExistingUrls = keptExistingUrls.slice(0, 1);
+        }
+      }
+
+      if (nextType === 'text' && !content) {
+        return errorResponse('Update cannot be empty.', 400);
+      }
+
+      const uploadedUrls =
+        uploadedFiles.length > 0 ? await uploadFilesToSupabaseStorage('posts', uploadedFiles) : [];
+      finalMediaUrls = [...keptExistingUrls, ...uploadedUrls];
+
+      const finalSet = new Set(finalMediaUrls);
+      const removed = oldUrls.filter((u) => !finalSet.has(u));
+      if (removed.length > 0) void removeSupabaseStorageUrls(removed);
+    } else if (nextType === 'text' && !content) {
+      return errorResponse('Update cannot be empty.', 400);
+    }
+
+    const primaryUrl = finalMediaUrls[0] ?? null;
+    await supabase
+      .from('school_updates_posts')
+      .update({
+        type: nextType,
+        content,
+        caption: content,
+        media_url: primaryUrl,
+        media_urls: finalMediaUrls,
+      })
+      .eq('id', postId);
+
+    const editedAt = Date.now();
+    const suFlags = await getMetaStoreJson<Partial<SuPostFlagsStore>>(SU_POST_FLAGS_KEY, {});
+    const editedMap =
+      suFlags.editedAtByPostId && typeof suFlags.editedAtByPostId === 'object'
+        ? suFlags.editedAtByPostId
+        : {};
+    editedMap[postId] = editedAt;
+    await setMetaStoreJson(SU_POST_FLAGS_KEY, 'School Updates Flags', {
+      editedAtByPostId: editedMap,
+    });
+
+    const [profilesMap, badgeMap] = await Promise.all([
+      fetchProfilesMap([String(post.author_id)]),
+      getArtistBadgesMap(),
+    ]);
+    const authorProf = profilesMap.get(String(post.author_id));
+    const authorSummary = authorProf
+      ? applyArtistBadgeToUserSummary(formatUserSummary(authorProf), badgeMap)
+      : {
+          id: user.id,
+          fullName: user.fullName,
+          nickname: user.nickname,
+          department: user.department,
+          level: user.level,
+          profilePhoto: user.profilePhoto,
+          isOwner: user.isOwner,
+        };
+
+    return jsonResponse({
+      ok: true,
+      post: {
+        id: postId,
+        authorId: String(post.author_id),
+        type: nextType,
+        content,
+        mediaUrl: primaryUrl,
+        mediaUrls: finalMediaUrls,
+        editedAt,
+        createdAt: Number(post.created_at),
+        reactions: { like: 0, love: 0, fire: 0, wow: 0 },
+        myReaction: null,
+        author: authorSummary,
+      },
+    });
+  }
+
+  if (suPostMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+    const postId = decodeURIComponent(suPostMatch[1]);
 
     const { data: post } = await supabase
       .from('school_updates_posts')
@@ -764,13 +1163,20 @@ export async function handleExploreRoutes(
     if (!post) return errorResponse('Post not found.', 404);
 
     const isAdm = await isSchoolUpdatesAdmin(user);
-    if (!user.isOwner && !(post.author_id === user.id && isAdm)) {
-      return errorResponse('Only the App Owner or posting Admin can delete this update.', 403);
+    if (!isAdm) {
+      return errorResponse('Only the App Owner and School Updates Admins can delete this update.', 403);
     }
 
     await supabase.from('school_updates_posts').delete().eq('id', postId);
     await supabase.from('school_updates_reactions').delete().eq('post_id', postId);
     void removeSupabaseStorageUrls(parseMediaUrls(post.media_url, post.media_urls));
+    void (async () => {
+      const suFlags = await getMetaStoreJson<Partial<SuPostFlagsStore>>(SU_POST_FLAGS_KEY, {});
+      if (suFlags.editedAtByPostId && suFlags.editedAtByPostId[postId]) {
+        delete suFlags.editedAtByPostId[postId];
+        await setMetaStoreJson(SU_POST_FLAGS_KEY, 'School Updates Flags', suFlags);
+      }
+    })();
     return jsonResponse({ ok: true });
   }
 
@@ -880,11 +1286,37 @@ export async function handleExploreRoutes(
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
     const blockedSet = await getBlockedUserIdsFor(auth.user.id);
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 30) : 10;
+    const rawUpcomingOffset = Number(url.searchParams.get('upcomingOffset'));
+    const upcomingOffset =
+      Number.isFinite(rawUpcomingOffset) && rawUpcomingOffset >= 0 ? Math.floor(rawUpcomingOffset) : 0;
+    const rawPastOffset = Number(url.searchParams.get('pastOffset'));
+    const pastOffset =
+      Number.isFinite(rawPastOffset) && rawPastOffset >= 0 ? Math.floor(rawPastOffset) : 0;
+
     const allEvents = await hydrateEventsList(auth.user.id, blockedSet);
     const now = Date.now();
-    const upcoming = allEvents.filter((e) => e.eventAt >= now).sort((a, b) => a.eventAt - b.eventAt);
-    const past = allEvents.filter((e) => e.eventAt < now).sort((a, b) => b.eventAt - a.eventAt);
-    return jsonResponse({ upcoming, past });
+    const allUpcoming = allEvents
+      .filter((e) => e.eventAt >= now)
+      .sort((a, b) => a.eventAt - b.eventAt);
+    const allPast = allEvents
+      .filter((e) => e.eventAt < now)
+      .sort((a, b) => b.eventAt - a.eventAt);
+
+    const upcoming = allUpcoming.slice(upcomingOffset, upcomingOffset + limit);
+    const past = allPast.slice(pastOffset, pastOffset + limit);
+    const hasMoreUpcoming = upcomingOffset + upcoming.length < allUpcoming.length;
+    const hasMorePast = pastOffset + past.length < allPast.length;
+
+    return jsonResponse({
+      upcoming,
+      past,
+      hasMoreUpcoming,
+      hasMorePast,
+      totalUpcoming: allUpcoming.length,
+      totalPast: allPast.length,
+    });
   }
 
   if (path === '/api/events' && method === 'POST') {
@@ -1217,16 +1649,32 @@ export async function handleExploreRoutes(
     const currentUserId = auth.user.id;
     const blockedSet = await getBlockedUserIdsFor(currentUserId);
 
-    const { data: gistRows } = await supabase
-      .from('real_gist_posts')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(100);
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 25) : 10;
+    const rawBefore = Number(url.searchParams.get('before'));
+    const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
 
-    const visibleRows = (Array.isArray(gistRows) ? (gistRows as Array<Record<string, unknown>>) : []).filter(
-      (g) => !blockedSet.has(String(g.user_id)),
-    );
-    if (visibleRows.length === 0) return jsonResponse({ posts: [] });
+    let gistQuery = supabase
+      .from('real_gist_posts')
+      .select('id, user_id, content, created_at')
+      .order('created_at', { ascending: false })
+      .limit(limit + 1);
+    if (before !== null) {
+      gistQuery = gistQuery.lt('created_at', before);
+    }
+
+    const { data: gistRows } = await gistQuery;
+    const rawList = Array.isArray(gistRows) ? (gistRows as Array<Record<string, unknown>>) : [];
+    const hasMore = rawList.length > limit;
+    const pagedRaw = hasMore ? rawList.slice(0, limit) : rawList;
+    const oldestCursor = pagedRaw[pagedRaw.length - 1]
+      ? Number(pagedRaw[pagedRaw.length - 1].created_at) || null
+      : null;
+
+    const visibleRows = pagedRaw.filter((g) => !blockedSet.has(String(g.user_id)));
+    if (visibleRows.length === 0) {
+      return jsonResponse({ posts: [], hasMore, oldestCursor });
+    }
 
     const postIds = visibleRows.map((p) => String(p.id));
     const authorIds = visibleRows.map((p) => String(p.user_id));
@@ -1291,7 +1739,7 @@ export async function handleExploreRoutes(
       });
     }
 
-    return jsonResponse({ posts });
+    return jsonResponse({ posts, hasMore, oldestCursor });
   }
 
   if (path === '/api/real-gist' && method === 'POST') {
@@ -1644,6 +2092,89 @@ export async function handleExploreRoutes(
       return b.createdAt - a.createdAt;
     });
 
+    // Hydrate Artist Meet data for Owner Dashboard
+    const artistStore = await getArtistMeetStore();
+    const artistUserIds = new Set<string>([
+      ...Object.keys(artistStore.userStates),
+      ...artistStore.posts.map((p) => p.userId),
+      ...artistStore.boostRequests.map((r) => r.artistUserId),
+      ...artistStore.verificationRequests.map((r) => r.artistUserId),
+    ]);
+    const [artistProfilesMap, artistBadgeMap, hydratedArtistPosts] = await Promise.all([
+      fetchProfilesMap(Array.from(artistUserIds)),
+      getArtistBadgesMap(),
+      hydrateArtistPostsForStore(
+        artistStore,
+        [...artistStore.posts].sort((a, b) => b.createdAt - a.createdAt).slice(0, 60),
+        auth.user.id,
+      ),
+    ]);
+
+    const artistPostById = new Map(artistStore.posts.map((p) => [p.id, p]));
+    const artistBoostRequests: ArtistBoostRequest[] = [];
+    for (const r of artistStore.boostRequests) {
+      const prof = artistProfilesMap.get(r.artistUserId);
+      const post = artistPostById.get(r.postId);
+      if (!prof || !post) continue;
+      artistBoostRequests.push({
+        id: r.id,
+        postId: r.postId,
+        artistUserId: r.artistUserId,
+        postTitle: post.title,
+        postSkill: post.skill,
+        postMediaType: post.mediaType,
+        postMediaUrls: post.mediaUrls,
+        status: r.status,
+        createdAt: r.createdAt,
+        reviewedAt: r.reviewedAt ?? null,
+        artist: applyArtistBadgeToUserSummary(formatUserSummary(prof), artistBadgeMap),
+      });
+    }
+    artistBoostRequests.sort((a, b) => {
+      if (a.status === 'pending' && b.status !== 'pending') return -1;
+      if (a.status !== 'pending' && b.status === 'pending') return 1;
+      return b.createdAt - a.createdAt;
+    });
+
+    const artistVerificationRequests: ArtistVerificationRequest[] = [];
+    for (const r of artistStore.verificationRequests) {
+      const prof = artistProfilesMap.get(r.artistUserId);
+      if (!prof) continue;
+      artistVerificationRequests.push({
+        id: r.id,
+        artistUserId: r.artistUserId,
+        skill: r.skill,
+        note: r.note,
+        status: r.status,
+        createdAt: r.createdAt,
+        reviewedAt: r.reviewedAt ?? null,
+        artist: applyArtistBadgeToUserSummary(formatUserSummary(prof), artistBadgeMap),
+      });
+    }
+    artistVerificationRequests.sort((a, b) => {
+      if (a.status === 'pending' && b.status !== 'pending') return -1;
+      if (a.status !== 'pending' && b.status === 'pending') return 1;
+      return b.createdAt - a.createdAt;
+    });
+
+    const artistAccounts: ArtistAccountSummary[] = [];
+    for (const st of Object.values(artistStore.userStates)) {
+      if (st.role !== 'artist') continue;
+      const prof = artistProfilesMap.get(st.userId);
+      if (!prof) continue;
+      artistAccounts.push({
+        userId: st.userId,
+        role: st.role,
+        primarySkill: st.primarySkill,
+        extraSkills: Array.isArray(st.extraSkills) ? st.extraSkills : [],
+        stageName: st.stageName || formatUserSummary(prof).fullName,
+        isVerified: Boolean(st.isVerified),
+        isDisabled: Boolean(st.isDisabled),
+        postsCount: artistStore.posts.filter((p) => p.userId === st.userId).length,
+        user: applyArtistBadgeToUserSummary(formatUserSummary(prof), artistBadgeMap),
+      });
+    }
+
     return jsonResponse({
       visitsToday: todayVisitsList.length,
       onlineNow: typeof onlineCount === 'number' ? onlineCount : 0,
@@ -1653,6 +2184,10 @@ export async function handleExploreRoutes(
       postsToday: typeof postsTodayCount === 'number' ? postsTodayCount : 0,
       marketplaceItemsToday: typeof marketTodayCount === 'number' ? marketTodayCount : 0,
       boostRequests,
+      artistPosts: hydratedArtistPosts,
+      artistBoostRequests,
+      artistVerificationRequests,
+      artistAccounts,
     });
   }
 
@@ -1951,15 +2486,27 @@ export async function handleExploreRoutes(
     const currentUserId = auth.user.id;
     const blockedSet = await getBlockedUserIdsFor(currentUserId);
 
-    const { data, error } = await supabase
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 25) : 10;
+    const rawBefore = Number(url.searchParams.get('before'));
+    const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
+
+    let query = supabase
       .from('crush_posts')
-      .select('*')
+      .select('id, user_id, author_full_name, author_nickname, author_department, author_level, author_profile_photo, content, media_urls, likes_user_ids, comments, created_at')
       .order('created_at', { ascending: false })
-      .limit(100);
+      .limit(limit + 1);
+    if (before !== null) {
+      query = query.lt('created_at', before);
+    }
+
+    const { data, error } = await query;
 
     if (error) {
       return jsonResponse({
         posts: [],
+        hasMore: false,
+        oldestCursor: null,
         supabaseConnected: false,
         supabaseError: error.message,
         supabaseSetupNeeded: isSupabaseTableMissingError(error),
@@ -1967,9 +2514,14 @@ export async function handleExploreRoutes(
       });
     }
 
-    const rawList = (Array.isArray(data) ? (data as Array<Record<string, unknown>>) : []).filter(
-      (r) => !blockedSet.has(String(r.user_id)),
-    );
+    const rawAll = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+    const hasMore = rawAll.length > limit;
+    const pagedAll = hasMore ? rawAll.slice(0, limit) : rawAll;
+    const oldestCursor = pagedAll[pagedAll.length - 1]
+      ? Number(pagedAll[pagedAll.length - 1].created_at) || null
+      : null;
+
+    const rawList = pagedAll.filter((r) => !blockedSet.has(String(r.user_id)));
     const authorProfiles = await fetchProfilesMap(rawList.map((r) => String(r.user_id)));
 
     const posts: CrushPost[] = rawList.map((r) => {
@@ -2009,6 +2561,8 @@ export async function handleExploreRoutes(
 
     return jsonResponse({
       posts,
+      hasMore,
+      oldestCursor,
       supabaseConnected: true,
       supabaseError: null,
       supabaseSetupNeeded: false,
@@ -2215,18 +2769,30 @@ export async function handleExploreRoutes(
     if (!auth) return errorResponse('Authentication required.', 401);
     const currentUserId = auth.user.id;
 
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 25) : 10;
+    const rawBefore = Number(url.searchParams.get('before'));
+    const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
+
+    let anonQuery = supabase
+      .from('anonymous_posts')
+      .select('id, content, reaction_counts, created_at')
+      .order('created_at', { ascending: false })
+      .limit(limit + 1);
+    if (before !== null) {
+      anonQuery = anonQuery.lt('created_at', before);
+    }
+
     const [{ data, error }, voteStore] = await Promise.all([
-      supabase
-        .from('anonymous_posts')
-        .select('id, content, reaction_counts, created_at')
-        .order('created_at', { ascending: false })
-        .limit(100),
+      anonQuery,
       getMetaStoreJson<AnonVoteStore>(ANON_VOTES_KEY, {}),
     ]);
 
     if (error) {
       return jsonResponse({
         posts: [],
+        hasMore: false,
+        oldestCursor: null,
         supabaseConnected: false,
         supabaseError: error.message,
         supabaseSetupNeeded: isSupabaseTableMissingError(error),
@@ -2234,13 +2800,20 @@ export async function handleExploreRoutes(
       });
     }
 
-    const posts: AnonymousPost[] = [];
-    for (const row of (Array.isArray(data) ? data : []) as Array<{
+    const rawAll = Array.isArray(data) ? data : [];
+    const hasMore = rawAll.length > limit;
+    const pagedAll = (hasMore ? rawAll.slice(0, limit) : rawAll) as Array<{
       id: string;
       content: string;
       reaction_counts: Record<string, number> | null;
       created_at: number;
-    }>) {
+    }>;
+    const oldestCursor = pagedAll[pagedAll.length - 1]
+      ? Number(pagedAll[pagedAll.length - 1].created_at) || null
+      : null;
+
+    const posts: AnonymousPost[] = [];
+    for (const row of pagedAll) {
       const voterHash = await sha256Hex(`${row.id}:${currentUserId}`);
       const voteEntry = voteStore[row.id] || {};
       const myReaction = voteEntry.reactions?.[voterHash] ?? null;
@@ -2265,6 +2838,8 @@ export async function handleExploreRoutes(
 
     return jsonResponse({
       posts,
+      hasMore,
+      oldestCursor,
       supabaseConnected: true,
       supabaseError: null,
       supabaseSetupNeeded: false,
@@ -2405,53 +2980,82 @@ export async function handleExploreRoutes(
     const userId = auth.user.id;
     const category = (url.searchParams.get('category') || '').trim();
     const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 25) : 10;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
 
-    const [{ data: rawRows, error }, blockedSet] = await Promise.all([
-      supabase
-        .from('artist_profiles')
-        .select('*')
-        .order('updated_at', { ascending: false })
-        .limit(300),
+    let query = supabase
+      .from('artist_profiles')
+      .select('id, user_id, stage_name, category, bio, location, cover_photo_url, portfolio_urls, created_at, updated_at')
+      .order('updated_at', { ascending: false })
+      .limit(150);
+
+    if (category && category !== 'All' && isValidArtistCategory(category)) {
+      query = query.eq('category', category);
+    }
+
+    const [{ data: rawRows, error }, blockedSet, { data: myRawArtist }] = await Promise.all([
+      query,
       getBlockedUserIdsFor(userId),
+      offset === 0
+        ? supabase.from('artist_profiles').select('*').eq('user_id', userId).maybeSingle()
+        : Promise.resolve({ data: null }),
     ]);
 
     if (error) {
       return jsonResponse({
         artists: [],
         myArtistProfile: null,
+        hasMore: false,
+        total: 0,
         supabaseArtistTablesMissing: isSupabaseTableMissingError(error),
       });
     }
 
-    const allRows = (Array.isArray(rawRows) ? (rawRows as Array<Record<string, unknown>>) : []).filter(
+    let candidateRows = (Array.isArray(rawRows) ? (rawRows as Array<Record<string, unknown>>) : []).filter(
       (r) => !blockedSet.has(String(r.user_id)),
     );
-    const hydratedAll = await hydrateArtistsList(allRows, userId);
 
-    const filtered = hydratedAll.filter((a) => {
-      if (category && category !== 'All' && isValidArtistCategory(category) && a.category !== category) {
-        return false;
-      }
-      if (q) {
+    if (q) {
+      // Pre-load lightweight author names only if a search query is typed
+      const authorProfiles = await fetchProfilesMap(candidateRows.map((r) => String(r.user_id)));
+      candidateRows = candidateRows.filter((r) => {
+        const prof = authorProfiles.get(String(r.user_id));
         const hay = [
-          a.stageName,
-          a.category,
-          a.location,
-          a.bio,
-          a.user.fullName,
-          a.user.nickname,
+          String(r.stage_name || ''),
+          String(r.category || ''),
+          String(r.location || ''),
+          String(r.bio || ''),
+          String(prof?.full_name || ''),
+          String(prof?.nickname || ''),
         ]
           .join(' ')
           .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+        return hay.includes(q);
+      });
+    }
 
-    const myArtistProfile = hydratedAll.find((a) => a.userId === userId) ?? null;
+    const total = candidateRows.length;
+    const pagedRows = candidateRows.slice(offset, offset + limit);
+    const hasMore = offset + pagedRows.length < total;
+
+    const rowsToHydrate = [...pagedRows];
+    if (myRawArtist && !rowsToHydrate.some((r) => String(r.id) === String(myRawArtist.id))) {
+      rowsToHydrate.push(myRawArtist as Record<string, unknown>);
+    }
+
+    const hydratedAll = await hydrateArtistsList(rowsToHydrate, userId);
+    const pagedIds = new Set(pagedRows.map((r) => String(r.id)));
+    const artists = hydratedAll.filter((a) => pagedIds.has(a.id));
+    const myArtistProfile =
+      offset === 0 ? hydratedAll.find((a) => a.userId === userId) ?? null : null;
+
     return jsonResponse({
-      artists: filtered,
+      artists,
       myArtistProfile,
+      hasMore,
+      total,
       supabaseArtistTablesMissing: false,
     });
   }
@@ -2842,6 +3446,821 @@ export async function handleExploreRoutes(
     );
 
     return jsonResponse({ artist, bookings });
+  }
+
+  // =========================================================================
+  // ARTIST MEET V2 (ONBOARDING, SKILLS, WORK POSTS, BOOST, VERIFY, BOOK, ADMIN)
+  // =========================================================================
+  if (path === '/api/artist-meet/feed' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+
+    const skillFilter = (url.searchParams.get('skill') || '').trim();
+    const priceRange = (url.searchParams.get('priceRange') || 'all').trim();
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    const savedOnly = url.searchParams.get('savedOnly') === '1';
+    const artistUserFilter = (url.searchParams.get('artistUserId') || '').trim();
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 30) : 10;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+    const [store, blockedSet] = await Promise.all([
+      getArtistMeetStore(),
+      getBlockedUserIdsFor(user.id),
+    ]);
+    const onboarding = buildArtistOnboardingState(store, user);
+    const now = Date.now();
+
+    const customSkills = new Set<string>();
+    for (const st of Object.values(store.userStates)) {
+      if (st.role === 'artist' && st.primarySkill) customSkills.add(st.primarySkill);
+      for (const ex of st.extraSkills || []) {
+        if (ex) customSkills.add(ex);
+      }
+    }
+    for (const p of store.posts) {
+      if (p.skill) customSkills.add(p.skill);
+    }
+    const availableSkills = Array.from(new Set<string>([...ARTIST_SKILLS, ...customSkills]));
+
+    // Build filtered posts
+    let candidatePosts = store.posts.filter((p) => {
+      if (blockedSet.has(p.userId)) return false;
+      const authorState = store.userStates[p.userId];
+      if (authorState?.isDisabled) return false;
+      if (savedOnly && !(Array.isArray(p.savedUserIds) && p.savedUserIds.includes(user.id))) {
+        return false;
+      }
+      if (artistUserFilter && p.userId !== artistUserFilter) return false;
+      if (skillFilter && skillFilter !== 'All' && p.skill.toLowerCase() !== skillFilter.toLowerCase()) {
+        return false;
+      }
+      const price = Number(p.priceNgn || 0);
+      if (priceRange === 'under_5k' && !(price > 0 && price < 5000)) return false;
+      if (priceRange === '5k_15k' && !(price >= 5000 && price <= 15000)) return false;
+      if (priceRange === '15k_50k' && !(price > 15000 && price <= 50000)) return false;
+      if (priceRange === '50k_plus' && !(price > 50000)) return false;
+      return true;
+    });
+
+    const authorIdsToCheck = Array.from(new Set(candidatePosts.map((p) => p.userId)));
+    const authorProfilesMap = await fetchProfilesMap(authorIdsToCheck);
+
+    if (q) {
+      candidatePosts = candidatePosts.filter((p) => {
+        const prof = authorProfilesMap.get(p.userId);
+        const st = store.userStates[p.userId];
+        const hay = [
+          p.title,
+          p.skill,
+          p.priceLabel,
+          p.location,
+          p.description,
+          st?.stageName || '',
+          st?.primarySkill || '',
+          ...(st?.extraSkills || []),
+          String(prof?.full_name || ''),
+          String(prof?.nickname || ''),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      });
+    }
+
+    // Sort: active Featured posts at top, then Verified artists, then newest
+    candidatePosts.sort((a, b) => {
+      const aFeat = a.featuredExpiresAt && a.featuredExpiresAt > now ? 1 : 0;
+      const bFeat = b.featuredExpiresAt && b.featuredExpiresAt > now ? 1 : 0;
+      if (aFeat !== bFeat) return bFeat - aFeat;
+      const aVer = store.userStates[a.userId]?.isVerified ? 1 : 0;
+      const bVer = store.userStates[b.userId]?.isVerified ? 1 : 0;
+      if (aVer !== bVer) return bVer - aVer;
+      return b.createdAt - a.createdAt;
+    });
+
+    const totalPosts = candidatePosts.length;
+    const pagedPosts = candidatePosts.slice(offset, offset + limit);
+    const hasMore = offset + pagedPosts.length < totalPosts;
+    const hydratedPosts = await hydrateArtistPostsForStore(store, pagedPosts, user.id);
+
+    // Directory of artists
+    let artistsDirectory: ArtistAccountSummary[] = [];
+    if (offset === 0) {
+      const artistStates = Object.values(store.userStates).filter(
+        (st) => st.role === 'artist' && !st.isDisabled && !blockedSet.has(st.userId),
+      );
+      const [dirProfiles, badgeMap] = await Promise.all([
+        fetchProfilesMap(artistStates.map((s) => s.userId)),
+        getArtistBadgesMap(),
+      ]);
+      artistsDirectory = artistStates
+        .map((st) => {
+          const prof = dirProfiles.get(st.userId);
+          if (!prof) return null;
+          const summary = applyArtistBadgeToUserSummary(formatUserSummary(prof), badgeMap);
+          return {
+            userId: st.userId,
+            role: st.role,
+            primarySkill: st.primarySkill,
+            extraSkills: Array.isArray(st.extraSkills) ? st.extraSkills : [],
+            stageName: st.stageName || summary.fullName,
+            isVerified: Boolean(st.isVerified),
+            isDisabled: Boolean(st.isDisabled),
+            postsCount: store.posts.filter((p) => p.userId === st.userId).length,
+            user: summary,
+          } satisfies ArtistAccountSummary;
+        })
+        .filter((a): a is ArtistAccountSummary => a !== null)
+        .filter((a) => {
+          if (skillFilter && skillFilter !== 'All') {
+            const matchesPrimary = (a.primarySkill || '').toLowerCase() === skillFilter.toLowerCase();
+            const matchesExtra = a.extraSkills.some((s) => s.toLowerCase() === skillFilter.toLowerCase());
+            if (!matchesPrimary && !matchesExtra) return false;
+          }
+          if (q) {
+            const hay = [
+              a.stageName,
+              a.primarySkill || '',
+              ...a.extraSkills,
+              a.user.fullName,
+              a.user.nickname,
+            ]
+              .join(' ')
+              .toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          if (a.isVerified !== b.isVerified) return a.isVerified ? -1 : 1;
+          return b.postsCount - a.postsCount;
+        });
+    }
+
+    return jsonResponse({
+      onboarding,
+      posts: hydratedPosts,
+      hasMore,
+      total: totalPosts,
+      artists: artistsDirectory,
+      availableSkills,
+    });
+  }
+
+  if (path === '/api/artist-meet/onboarding' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+    const { json } = await parseRequestBody(init);
+
+    const role = json.role === 'artist' ? 'artist' : json.role === 'non_artist' ? 'non_artist' : null;
+    if (!role) return errorResponse('Please choose Artist or Non-Artist.', 400);
+
+    const primarySkill = typeof json.primarySkill === 'string' ? json.primarySkill.trim().slice(0, 60) : '';
+    const stageName = typeof json.stageName === 'string' ? json.stageName.trim().slice(0, 80) : '';
+    const location = typeof json.location === 'string' ? json.location.trim().slice(0, 120) : '';
+    const bio = typeof json.bio === 'string' ? json.bio.trim().slice(0, 1000) : '';
+
+    let extraSkills: string[] = [];
+    if (Array.isArray(json.extraSkills)) {
+      extraSkills = json.extraSkills
+        .filter((s): s is string => typeof s === 'string' && s.trim().length >= 2)
+        .map((s) => s.trim().slice(0, 60))
+        .filter((s) => s.toLowerCase() !== primarySkill.toLowerCase())
+        .slice(0, 10);
+    }
+
+    if (role === 'artist' && primarySkill.length < 2) {
+      return errorResponse('Please select or type your primary art or skill.', 400);
+    }
+
+    const store = await getArtistMeetStore();
+    const prev = store.userStates[user.id];
+    const now = Date.now();
+
+    store.userStates[user.id] = {
+      userId: user.id,
+      role,
+      primarySkill: role === 'artist' ? primarySkill : null,
+      extraSkills: role === 'artist' ? Array.from(new Set(extraSkills)) : [],
+      stageName: stageName || prev?.stageName || user.fullName,
+      location: location || prev?.location || 'Kenpoly Campus, Bori',
+      bio: bio || prev?.bio || user.bio || '',
+      isVerified: Boolean(prev?.isVerified),
+      isDisabled: Boolean(prev?.isDisabled),
+      postUpgradeCredits: Number(prev?.postUpgradeCredits || 0),
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
+    };
+
+    await saveArtistMeetStore(store);
+    return jsonResponse({
+      ok: true,
+      onboarding: buildArtistOnboardingState(store, user),
+    });
+  }
+
+  if (path === '/api/artist-meet/posts' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+
+    const store = await getArtistMeetStore();
+    const userState = store.userStates[user.id];
+    if (!userState || userState.role !== 'artist') {
+      return errorResponse(
+        'Only Artists can publish work posts. Non-Artists can browse, like, comment, save, and book artists.',
+        403,
+      );
+    }
+    if (userState.isDisabled) {
+      return errorResponse('Your Artist Meet posting privilege has been turned off by Admin.', 403);
+    }
+
+    const monthlyPostCount = getArtistMonthlyPostCount(store.posts, user.id);
+    const monthlyLimit = FREE_ARTIST_POSTS_PER_MONTH + Number(userState.postUpgradeCredits || 0);
+    if (monthlyPostCount >= monthlyLimit) {
+      return jsonResponse(
+        {
+          error: 'Upgrade to post more',
+          upgradeRequired: true,
+          monthlyPostCount,
+          freeMonthlyLimit: monthlyLimit,
+        },
+        403,
+      );
+    }
+
+    const { json, formData } = await parseRequestBody(init);
+    const uploadedFiles = getFormFiles(formData, 'media');
+    const type =
+      json.type === 'video' ? 'video' : json.type === 'photo' ? 'photo' : uploadedFiles.some((f) => isVideoMime(f.type)) ? 'video' : 'photo';
+
+    const title = typeof json.title === 'string' ? json.title.trim() : '';
+    const skill =
+      typeof json.skill === 'string' && json.skill.trim()
+        ? json.skill.trim().slice(0, 60)
+        : userState.primarySkill || '';
+    const priceLabelRaw = typeof json.priceLabel === 'string' ? json.priceLabel.trim() : '';
+    const rawPriceNgn = Number(json.priceNgn);
+    const parsedFromLabel = Number(priceLabelRaw.replace(/[^0-9]/g, ''));
+    const priceNgn =
+      Number.isFinite(rawPriceNgn) && rawPriceNgn >= 0
+        ? Math.round(rawPriceNgn)
+        : Number.isFinite(parsedFromLabel) && parsedFromLabel > 0
+          ? parsedFromLabel
+          : 0;
+    const priceLabel =
+      priceLabelRaw ||
+      (priceNgn > 0 ? `From ₦${priceNgn.toLocaleString('en-NG')}` : 'Price on request');
+    const location =
+      typeof json.location === 'string' && json.location.trim()
+        ? json.location.trim()
+        : userState.location || 'Kenpoly Campus, Bori';
+    const description = typeof json.description === 'string' ? json.description.trim() : '';
+
+    if (title.length < 2 || title.length > 100) {
+      return errorResponse('Title must be 2 to 100 characters.', 400);
+    }
+    if (!skill) {
+      return errorResponse('Please choose your skill for this post.', 400);
+    }
+    if (location.length < 2 || location.length > 120) {
+      return errorResponse('Location must be 2 to 120 characters.', 400);
+    }
+    if (description.length < 3 || description.length > 1500) {
+      return errorResponse('Description must be 3 to 1500 characters.', 400);
+    }
+    if (uploadedFiles.length === 0) {
+      return errorResponse('Please upload 1–5 photos or 1 short video of your work.', 400);
+    }
+
+    const mediaCheck = validatePostMediaSelection(type, uploadedFiles);
+    if (mediaCheck.ok === false) return errorResponse(mediaCheck.error, 400);
+    if (type === 'video') {
+      const dur = validateVideoDurationInput(json.videoDurationSeconds);
+      if (dur.ok === false) return errorResponse(dur.error, 400);
+    }
+
+    let mediaUrls: string[] = [];
+    try {
+      mediaUrls = await uploadFilesToSupabaseStorage('posts', mediaCheck.selectedFiles);
+    } catch (err) {
+      return errorResponse(err instanceof Error ? err.message : 'Media upload failed.', 400);
+    }
+
+    const now = Date.now();
+    const postId = generateUuid();
+    const newPost: StoredArtistPost = {
+      id: postId,
+      userId: user.id,
+      title,
+      skill,
+      priceLabel,
+      priceNgn,
+      location,
+      description,
+      mediaType: type,
+      mediaUrls,
+      likesUserIds: [],
+      savedUserIds: [],
+      comments: [],
+      featuredExpiresAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    store.posts.unshift(newPost);
+    await saveArtistMeetStore(store);
+
+    const hydrated = await hydrateArtistPostsForStore(store, [newPost], user.id);
+    return jsonResponse(
+      {
+        post: hydrated[0],
+        onboarding: buildArtistOnboardingState(store, user),
+      },
+      201,
+    );
+  }
+
+  const amPostMatch = path.match(/^\/api\/artist-meet\/posts\/([^/]+)$/);
+  if (amPostMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(amPostMatch[1]);
+    const store = await getArtistMeetStore();
+    const idx = store.posts.findIndex((p) => p.id === postId);
+    if (idx < 0) return errorResponse('Artist post not found.', 404);
+    const target = store.posts[idx];
+    if (target.userId !== auth.user.id && !auth.user.isOwner) {
+      return errorResponse('You do not have permission to delete this artist post.', 403);
+    }
+
+    store.posts.splice(idx, 1);
+    store.boostRequests = store.boostRequests.filter((r) => r.postId !== postId);
+    await saveArtistMeetStore(store);
+    void removeSupabaseStorageUrls(target.mediaUrls);
+    return jsonResponse({ ok: true, onboarding: buildArtistOnboardingState(store, auth.user) });
+  }
+
+  const amLikeMatch = path.match(/^\/api\/artist-meet\/posts\/([^/]+)\/like$/);
+  if (amLikeMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(amLikeMatch[1]);
+    const store = await getArtistMeetStore();
+    const post = store.posts.find((p) => p.id === postId);
+    if (!post) return errorResponse('Artist post not found.', 404);
+
+    if (post.userId !== auth.user.id && (await isBlockedEitherWay(auth.user.id, post.userId))) {
+      return errorResponse('Action unavailable.', 403);
+    }
+
+    const likes = Array.isArray(post.likesUserIds) ? [...post.likesUserIds] : [];
+    const idx = likes.indexOf(auth.user.id);
+    let likedByMe = false;
+    if (idx >= 0) {
+      likes.splice(idx, 1);
+      likedByMe = false;
+    } else {
+      likes.push(auth.user.id);
+      likedByMe = true;
+      void createNotification({
+        userId: post.userId,
+        actorId: auth.user.id,
+        type: 'like',
+        entityId: post.id,
+        messageText: `liked your Artist Meet post "${post.title}"`,
+      });
+    }
+    post.likesUserIds = likes;
+    await saveArtistMeetStore(store);
+    return jsonResponse({ likedByMe, likesCount: likes.length });
+  }
+
+  const amSaveMatch = path.match(/^\/api\/artist-meet\/posts\/([^/]+)\/save$/);
+  if (amSaveMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(amSaveMatch[1]);
+    const store = await getArtistMeetStore();
+    const post = store.posts.find((p) => p.id === postId);
+    if (!post) return errorResponse('Artist post not found.', 404);
+
+    const saves = Array.isArray(post.savedUserIds) ? [...post.savedUserIds] : [];
+    const idx = saves.indexOf(auth.user.id);
+    let savedByMe = false;
+    if (idx >= 0) {
+      saves.splice(idx, 1);
+      savedByMe = false;
+    } else {
+      saves.push(auth.user.id);
+      savedByMe = true;
+    }
+    post.savedUserIds = saves;
+    await saveArtistMeetStore(store);
+    return jsonResponse({ savedByMe });
+  }
+
+  const amCommentMatch = path.match(/^\/api\/artist-meet\/posts\/([^/]+)\/comment$/);
+  if (amCommentMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(amCommentMatch[1]);
+    const { json } = await parseRequestBody(init);
+    const content = typeof json.content === 'string' ? json.content.trim() : '';
+    if (!content || content.length > 500) {
+      return errorResponse('Comment must be 1 to 500 characters.', 400);
+    }
+
+    const store = await getArtistMeetStore();
+    const post = store.posts.find((p) => p.id === postId);
+    if (!post) return errorResponse('Artist post not found.', 404);
+    if (post.userId !== auth.user.id && (await isBlockedEitherWay(auth.user.id, post.userId))) {
+      return errorResponse('Action unavailable.', 403);
+    }
+
+    const commentId = generateUuid();
+    const createdAt = Date.now();
+    post.comments = Array.isArray(post.comments) ? post.comments : [];
+    post.comments.push({ id: commentId, userId: auth.user.id, content, createdAt });
+    await saveArtistMeetStore(store);
+
+    void createNotification({
+      userId: post.userId,
+      actorId: auth.user.id,
+      type: 'comment',
+      entityId: post.id,
+      messageText: `commented on your Artist Meet post "${post.title}"`,
+    });
+
+    const badgeMap = await getArtistBadgesMap();
+    const authorSummary = applyArtistBadgeToUserSummary(
+      {
+        id: auth.user.id,
+        fullName: auth.user.fullName,
+        nickname: auth.user.nickname,
+        department: auth.user.department,
+        level: auth.user.level,
+        profilePhoto: auth.user.profilePhoto,
+        isOwner: auth.user.isOwner,
+      },
+      badgeMap,
+    );
+
+    return jsonResponse(
+      {
+        comment: {
+          id: commentId,
+          postId: post.id,
+          userId: auth.user.id,
+          content,
+          createdAt,
+          author: authorSummary,
+        },
+        commentsCount: post.comments.length,
+      },
+      201,
+    );
+  }
+
+  const amBoostMatch = path.match(/^\/api\/artist-meet\/posts\/([^/]+)\/boost$/);
+  if (amBoostMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(amBoostMatch[1]);
+    const store = await getArtistMeetStore();
+    const post = store.posts.find((p) => p.id === postId);
+    if (!post) return errorResponse('Artist post not found.', 404);
+    if (post.userId !== auth.user.id) {
+      return errorResponse('Only the artist who published this work can boost it.', 403);
+    }
+
+    const now = Date.now();
+    const existingPending = store.boostRequests.find(
+      (r) => r.postId === postId && r.status === 'pending',
+    );
+    if (!existingPending) {
+      store.boostRequests.unshift({
+        id: generateUuid(),
+        postId,
+        artistUserId: auth.user.id,
+        status: 'pending',
+        createdAt: now,
+        reviewedAt: null,
+      });
+      await saveArtistMeetStore(store);
+
+      const { data: ownerRows } = await supabase
+        .from('profiles')
+        .select('id')
+        .eq('is_owner', true)
+        .limit(5);
+      if (Array.isArray(ownerRows)) {
+        for (const o of ownerRows as Array<{ id: string }>) {
+          void createNotification({
+            userId: o.id,
+            actorId: auth.user.id,
+            type: 'boost_update',
+            entityId: postId,
+            messageText: `requested 24h Featured Boost for Artist Meet post "${post.title}"`,
+          });
+        }
+      }
+    }
+
+    return jsonResponse({
+      ok: true,
+      boostStatus: 'pending',
+      message: 'Payment coming soon. Contact Admin to activate.',
+    });
+  }
+
+  if (path === '/api/artist-meet/verify-request' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const store = await getArtistMeetStore();
+    const st = store.userStates[auth.user.id];
+    if (!st || st.role !== 'artist') {
+      return errorResponse('Join Artist Meet as an Artist first before applying for verification.', 400);
+    }
+    if (st.isVerified) {
+      return jsonResponse({
+        ok: true,
+        verificationStatus: 'approved',
+        message: 'You are already a Verified Artist.',
+      });
+    }
+
+    const { json } = await parseRequestBody(init);
+    const note = typeof json.note === 'string' ? json.note.trim().slice(0, 300) : '';
+    const existingPending = store.verificationRequests.find(
+      (r) => r.artistUserId === auth.user.id && r.status === 'pending',
+    );
+    if (!existingPending) {
+      store.verificationRequests.unshift({
+        id: generateUuid(),
+        artistUserId: auth.user.id,
+        skill: st.primarySkill || 'Artist',
+        note,
+        status: 'pending',
+        createdAt: Date.now(),
+        reviewedAt: null,
+      });
+      await saveArtistMeetStore(store);
+
+      const { data: ownerRows } = await supabase
+        .from('profiles')
+        .select('id')
+        .eq('is_owner', true)
+        .limit(5);
+      if (Array.isArray(ownerRows)) {
+        for (const o of ownerRows as Array<{ id: string }>) {
+          void createNotification({
+            userId: o.id,
+            actorId: auth.user.id,
+            type: 'artist_booking',
+            entityId: auth.user.id,
+            messageText: `applied for Verified Artist (${st.primarySkill || 'Artist'})`,
+          });
+        }
+      }
+    }
+
+    return jsonResponse({
+      ok: true,
+      verificationStatus: 'pending',
+      message: 'Payment coming soon. Contact Admin to activate.',
+    });
+  }
+
+  if (path === '/api/artist-meet/book' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const requester = auth.user;
+    const { json } = await parseRequestBody(init);
+
+    const artistUserId = typeof json.artistUserId === 'string' ? json.artistUserId.trim() : '';
+    const postId = typeof json.postId === 'string' ? json.postId.trim() : '';
+    const customerName =
+      typeof json.customerName === 'string' && json.customerName.trim()
+        ? json.customerName.trim().slice(0, 100)
+        : requester.fullName;
+    const eventDate = typeof json.eventDate === 'string' ? json.eventDate.trim().slice(0, 80) : '';
+    const service = typeof json.service === 'string' ? json.service.trim().slice(0, 140) : '';
+    const note = typeof json.note === 'string' ? json.note.trim().slice(0, 500) : '';
+
+    if (!artistUserId) return errorResponse('Artist recipient is required.', 400);
+    if (artistUserId === requester.id) {
+      return errorResponse('You cannot book yourself.', 400);
+    }
+    if (!eventDate) return errorResponse('Please enter the booking date.', 400);
+    if (!service) return errorResponse('Please enter the service you want to book.', 400);
+
+    const { data: artistProfileRow } = await supabase
+      .from('profiles')
+      .select('id, full_name, nickname')
+      .eq('id', artistUserId)
+      .maybeSingle();
+    if (!artistProfileRow) return errorResponse('Artist user not found.', 404);
+    if (await isBlockedEitherWay(requester.id, artistUserId)) {
+      return errorResponse('Booking unavailable because a block is active.', 403);
+    }
+
+    const now = Date.now();
+    const store = await getArtistMeetStore();
+    const post = postId ? store.posts.find((p) => p.id === postId) : null;
+
+    const dmLines = [
+      `📅 New Artist Booking Request`,
+      `Name: ${customerName}`,
+      `Date: ${eventDate}`,
+      `Service: ${service}`,
+      ...(post ? [`Work Post: ${post.title} (${post.priceLabel})`] : []),
+      ...(note ? [`Details: ${note}`] : []),
+    ];
+    const dmContent = dmLines.join('\n');
+
+    const { error: msgErr } = await supabase.from('messages').insert({
+      id: generateUuid(),
+      sender_id: requester.id,
+      receiver_id: artistUserId,
+      type: 'text',
+      content: dmContent,
+      media_url: null,
+      media_urls: [],
+      duration_seconds: null,
+      market_item_id: null,
+      is_read: false,
+      deleted_for_sender: false,
+      deleted_for_receiver: false,
+      created_at: now,
+    });
+    if (msgErr) {
+      return errorResponse(msgErr.message || 'Could not send booking DM.', 500);
+    }
+
+    void createNotification({
+      userId: artistUserId,
+      actorId: requester.id,
+      type: 'artist_booking',
+      entityId: postId || artistUserId,
+      messageText: `${customerName} wants to book you for ${service} on ${eventDate}`,
+    });
+
+    return jsonResponse(
+      {
+        ok: true,
+        artistUserId,
+        dmContent,
+        message: 'Booking request sent directly to the Artist via DM!',
+      },
+      201,
+    );
+  }
+
+  // OWNER ARTIST MEET ADMIN CONTROLS
+  const ownerAmPostMatch = path.match(/^\/api\/owner\/artist-meet\/posts\/([^/]+)\/moderate$/);
+  if (ownerAmPostMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) return errorResponse('Owner access required.', 403);
+    const postId = decodeURIComponent(ownerAmPostMatch[1]);
+    const { json } = await parseRequestBody(init);
+    const action = json.action === 'delete' ? 'delete' : json.action === 'approve' ? 'approve' : null;
+    if (!action) return errorResponse('Action must be approve or delete.', 400);
+
+    const store = await getArtistMeetStore();
+    const idx = store.posts.findIndex((p) => p.id === postId);
+    if (idx < 0) return errorResponse('Artist post not found.', 404);
+    const target = store.posts[idx];
+
+    if (action === 'delete') {
+      store.posts.splice(idx, 1);
+      store.boostRequests = store.boostRequests.filter((r) => r.postId !== postId);
+      await saveArtistMeetStore(store);
+      void removeSupabaseStorageUrls(target.mediaUrls);
+      void createNotification({
+        userId: target.userId,
+        actorId: auth.user.id,
+        type: 'admin_announcement',
+        entityId: null,
+        messageText: `Owner removed your Artist Meet post "${target.title}".`,
+      });
+    } else {
+      target.updatedAt = Date.now();
+      await saveArtistMeetStore(store);
+    }
+
+    return jsonResponse({ ok: true, action });
+  }
+
+  const ownerAmBoostMatch = path.match(/^\/api\/owner\/artist-meet\/boost-requests\/([^/]+)\/review$/);
+  if (ownerAmBoostMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) return errorResponse('Owner access required.', 403);
+    const reqId = decodeURIComponent(ownerAmBoostMatch[1]);
+    const { json } = await parseRequestBody(init);
+    const action = json.action === 'approve' ? 'approve' : json.action === 'reject' ? 'reject' : null;
+    if (!action) return errorResponse('Action must be approve or reject.', 400);
+
+    const store = await getArtistMeetStore();
+    const req = store.boostRequests.find((r) => r.id === reqId);
+    if (!req) return errorResponse('Artist boost request not found.', 404);
+
+    const now = Date.now();
+    req.status = action === 'approve' ? 'approved' : 'rejected';
+    req.reviewedAt = now;
+
+    const post = store.posts.find((p) => p.id === req.postId);
+    if (action === 'approve' && post) {
+      post.featuredExpiresAt = now + ARTIST_BOOST_DURATION_MS;
+      post.updatedAt = now;
+    }
+
+    await saveArtistMeetStore(store);
+    void createNotification({
+      userId: req.artistUserId,
+      actorId: auth.user.id,
+      type: 'boost_update',
+      entityId: req.postId,
+      messageText:
+        action === 'approve'
+          ? `approved your 24h Featured Boost for "${post?.title || 'Artist Work'}"!`
+          : `declined your Boost request for "${post?.title || 'Artist Work'}".`,
+    });
+    return jsonResponse({ ok: true, status: req.status });
+  }
+
+  const ownerAmVerifyMatch = path.match(/^\/api\/owner\/artist-meet\/verify-requests\/([^/]+)\/review$/);
+  if (ownerAmVerifyMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) return errorResponse('Owner access required.', 403);
+    const reqId = decodeURIComponent(ownerAmVerifyMatch[1]);
+    const { json } = await parseRequestBody(init);
+    const action = json.action === 'approve' ? 'approve' : json.action === 'reject' ? 'reject' : null;
+    if (!action) return errorResponse('Action must be approve or reject.', 400);
+
+    const store = await getArtistMeetStore();
+    const req = store.verificationRequests.find((r) => r.id === reqId);
+    if (!req) return errorResponse('Verification request not found.', 404);
+
+    const now = Date.now();
+    req.status = action === 'approve' ? 'approved' : 'rejected';
+    req.reviewedAt = now;
+
+    const st = store.userStates[req.artistUserId];
+    if (st) {
+      st.isVerified = action === 'approve';
+      st.updatedAt = now;
+    }
+
+    await saveArtistMeetStore(store);
+    void createNotification({
+      userId: req.artistUserId,
+      actorId: auth.user.id,
+      type: 'admin_announcement',
+      entityId: req.artistUserId,
+      messageText:
+        action === 'approve'
+          ? 'Congratulations! You are now a Verified Artist on Kenpoly.'
+          : 'Your Verified Artist application was not approved.',
+    });
+    return jsonResponse({ ok: true, status: req.status });
+  }
+
+  const ownerAmToggleMatch = path.match(/^\/api\/owner\/artist-meet\/artists\/([^/]+)\/toggle$/);
+  if (ownerAmToggleMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) return errorResponse('Owner access required.', 403);
+    const targetUserId = decodeURIComponent(ownerAmToggleMatch[1]);
+    const { json } = await parseRequestBody(init);
+    const disabled = json.disabled === true;
+
+    const store = await getArtistMeetStore();
+    const st = store.userStates[targetUserId];
+    if (!st) return errorResponse('Artist account not found.', 404);
+
+    st.isDisabled = disabled;
+    st.updatedAt = Date.now();
+    await saveArtistMeetStore(store);
+
+    void createNotification({
+      userId: targetUserId,
+      actorId: auth.user.id,
+      type: 'admin_announcement',
+      entityId: null,
+      messageText: disabled
+        ? 'Your Artist Meet posting access was turned off by the Owner.'
+        : 'Your Artist Meet posting access has been restored by the Owner.',
+    });
+    return jsonResponse({ ok: true, isDisabled: disabled });
   }
 
   return null;

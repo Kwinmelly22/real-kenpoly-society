@@ -106,9 +106,9 @@ export const BOOST_PLANS = {
   '7_days': {
     id: '7_days' as const,
     days: 7,
-    priceNgn: 2000,
-    label: 'Boost for 7 Days = ₦2,000',
-    shortLabel: '7 Days (₦2,000)',
+    priceNgn: 3000,
+    label: 'Boost for 7 Days = ₦3,000',
+    shortLabel: '7 Days (₦3,000)',
   },
 };
 
@@ -127,4 +127,57 @@ export type ArtistCategory = (typeof ARTIST_CATEGORIES)[number];
 export function isValidArtistCategory(value: unknown): value is ArtistCategory {
   return typeof value === 'string' && (ARTIST_CATEGORIES as readonly string[]).includes(value);
 }
+
+export const ARTIST_SKILLS = [
+  'Makeup Artist',
+  'Nail Tech',
+  'Hair Stylist',
+  'Barber',
+  'Tattoo Artist',
+  'Piercing Artist',
+  'Lash Tech',
+  'Brow Tech',
+  'Fashion Designer',
+  'Tailor',
+  'Photographer',
+  'Videographer',
+  'Video Editor',
+  'Graphic Designer',
+  'Painter',
+  'Visual Artist',
+  'Drawing Artist',
+  'Sketch Artist',
+  'Sculptor',
+  'Musician',
+  'Singer',
+  'Rapper',
+  'Producer',
+  'Beat Maker',
+  'DJ',
+  'Dancer',
+  'Choreographer',
+  'Comedian',
+  'MC',
+  'Content Creator',
+  'Influencer',
+  'Event Planner',
+  'Decorator',
+  'Baker',
+  'Cake Artist',
+  'Chef',
+  'Food Vendor',
+  'Henna Artist',
+  'Shoemaker',
+  'Bag Maker',
+] as const;
+
+export type ArtistSkill = (typeof ARTIST_SKILLS)[number];
+
+export const ARTIST_PRICE_RANGES = [
+  { id: 'all', label: 'All Prices' },
+  { id: 'under_5k', label: 'Under ₦5,000' },
+  { id: '5k_15k', label: '₦5,000 - ₦15,000' },
+  { id: '15k_50k', label: '₦15,000 - ₦50,000' },
+  { id: '50k_plus', label: '₦50,000+' },
+] as const;
 

@@ -22,9 +22,12 @@ import {
   OWNER_BIO,
   errorResponse,
   formatPublicUser,
+  getArtistBadgeForUser,
   getAuthUserFromRequest,
   getFormFiles,
   getMetaStoreJson,
+  invalidateAuthCacheByTokenHash,
+  invalidateAuthCacheByUserId,
   jsonResponse,
   notifyDepartmentMembersOnJoin,
   parseMediaUrls,
@@ -37,7 +40,7 @@ import {
   getDepartmentMemberCountStrict,
 } from './groups';
 
-const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
 
 async function createSupabaseSession(userId: string): Promise<string> {
   const token = generateSessionToken();
@@ -59,6 +62,7 @@ async function createSupabaseSession(userId: string): Promise<string> {
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.setItem('kenpoly_session_token', token);
+      window.localStorage.removeItem('kenpoly_explicit_logout');
     } catch {
       // Ignore storage error
     }
@@ -285,11 +289,19 @@ export async function handleAuthRoutes(
 
     const publicUser = formatPublicUser(lookup.profile as RawProfileRow);
     await ensureUserDepartmentMembershipStrict(publicUser);
-    const token = await createSupabaseSession(publicUser.id);
+    const [token, artistBadge] = await Promise.all([
+      createSupabaseSession(publicUser.id),
+      getArtistBadgeForUser(publicUser.id),
+    ]);
 
     return jsonResponse({
       token,
-      user: publicUser,
+      user: {
+        ...publicUser,
+        artistRole: artistBadge.role,
+        artistSkill: artistBadge.skill,
+        artistVerified: artistBadge.verified,
+      },
     });
   }
 
@@ -320,31 +332,72 @@ export async function handleAuthRoutes(
       return errorResponse(updateErr.message || 'Could not reset PIN.', 500);
     }
 
+    invalidateAuthCacheByUserId(String(lookup.profile.id));
     return jsonResponse({ ok: true, nickname: lookup.profile.nickname });
   }
 
   if (path === '/api/auth/signout' && method === 'POST') {
-    const auth = await getAuthUserFromRequest(init?.headers);
-    if (!auth) return errorResponse('Authentication required.', 401);
-    const tokenHash = await sha256Hex(auth.token);
-    await Promise.all([
-      supabase.from('app_sessions').delete().eq('token_hash', tokenHash),
-      supabase.from('profiles').update({ last_seen_at: 0 }).eq('id', auth.user.id),
-    ]);
+    const auth = await getAuthUserFromRequest(init?.headers).catch(() => null);
+    if (auth) {
+      const tokenHash = await sha256Hex(auth.token);
+      invalidateAuthCacheByTokenHash(tokenHash);
+      invalidateAuthCacheByUserId(auth.user.id);
+      await Promise.all([
+        supabase.from('app_sessions').delete().eq('token_hash', tokenHash),
+        supabase.from('profiles').update({ last_seen_at: 0 }).eq('id', auth.user.id),
+      ]);
+    }
     return jsonResponse({ ok: true });
+  }
+
+  if (path === '/api/auth/refresh' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) {
+      return jsonResponse({ error: 'Session not found.', accountDeleted: true }, 401);
+    }
+    const tokenHash = await sha256Hex(auth.token);
+    const now = Date.now();
+    await Promise.allSettled([
+      supabase
+        .from('app_sessions')
+        .update({ expires_at: now + SESSION_TTL_MS })
+        .eq('token_hash', tokenHash),
+      supabase.from('profiles').update({ last_seen_at: now }).eq('id', auth.user.id),
+    ]);
+    const artistBadge = await getArtistBadgeForUser(auth.user.id);
+    return jsonResponse({
+      ok: true,
+      token: auth.token,
+      user: {
+        ...auth.user,
+        artistRole: artistBadge.role,
+        artistSkill: artistBadge.skill,
+        artistVerified: artistBadge.verified,
+      },
+    });
   }
 
   if (path === '/api/auth/me' && method === 'GET') {
     const auth = await getAuthUserFromRequest(init?.headers);
-    if (!auth) return errorResponse('Session expired. Please sign in again.', 401);
+    if (!auth) {
+      return jsonResponse(
+        { error: 'Session not found. Please sign in again.', accountDeleted: true },
+        401,
+      );
+    }
     await ensureUserDepartmentMembershipStrict(auth.user);
-    const departmentMemberCount = await getDepartmentMemberCountStrict(
-      auth.user.department,
-      auth.user.level,
-    );
+    const [departmentMemberCount, artistBadge] = await Promise.all([
+      getDepartmentMemberCountStrict(auth.user.department, auth.user.level),
+      getArtistBadgeForUser(auth.user.id),
+    ]);
     return jsonResponse({
       token: auth.token,
-      user: auth.user,
+      user: {
+        ...auth.user,
+        artistRole: artistBadge.role,
+        artistSkill: artistBadge.skill,
+        artistVerified: artistBadge.verified,
+      },
       departmentMemberCount,
     });
   }
@@ -473,6 +526,7 @@ export async function handleAuthRoutes(
       supabase.from('profiles').delete().eq('id', userId),
     ]);
 
+    invalidateAuthCacheByUserId(userId);
     void removeSupabaseStorageUrls(mediaToDelete);
     return jsonResponse({ ok: true });
   }

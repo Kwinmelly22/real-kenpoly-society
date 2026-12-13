@@ -49,6 +49,10 @@ export async function handleSupabaseApiRequest(
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Unexpected error communicating with Supabase.';
-    return errorResponse(message, 500);
+    const isTransient =
+      message.toLowerCase().includes('temporary connection error') ||
+      message.toLowerCase().includes('failed to fetch') ||
+      message.toLowerCase().includes('network');
+    return errorResponse(message, isTransient ? 503 : 500);
   }
 }

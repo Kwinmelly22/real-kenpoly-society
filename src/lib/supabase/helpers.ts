@@ -343,6 +343,38 @@ export function extractBearerFromHeaders(headers?: HeadersInit): string | null {
 
 const lastSeenTouchMap = new Map<string, number>();
 
+interface AuthCacheEntry {
+  user: User;
+  profileRow: RawProfileRow;
+  expiresAt: number;
+  cachedAt: number;
+}
+
+const AUTH_CACHE_TTL_MS = 45_000;
+const PROFILE_SUMMARY_CACHE_TTL_MS = 45_000;
+const authSessionCache = new Map<string, AuthCacheEntry>();
+const profileSummaryCache = new Map<string, { row: RawProfileRow; cachedAt: number }>();
+
+export function invalidateAuthCacheByTokenHash(tokenHash: string): void {
+  authSessionCache.delete(tokenHash);
+}
+
+export function invalidateAuthCacheByUserId(userId: string): void {
+  profileSummaryCache.delete(userId);
+  for (const [key, entry] of authSessionCache.entries()) {
+    if (entry.user.id === userId) {
+      authSessionCache.delete(key);
+    }
+  }
+}
+
+export function invalidateProfileSummaryCache(userId: string): void {
+  profileSummaryCache.delete(userId);
+}
+
+const FOREVER_EXTENSION_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+const sessionExtendTouchMap = new Map<string, number>();
+
 export async function getAuthUserFromRequest(
   headers?: HeadersInit,
 ): Promise<{ user: User; profileRow: RawProfileRow; token: string } | null> {
@@ -358,14 +390,54 @@ export async function getAuthUserFromRequest(
 
   const tokenHash = await sha256Hex(token);
   const now = Date.now();
+
+  const cached = authSessionCache.get(tokenHash);
+  if (cached && now - cached.cachedAt < AUTH_CACHE_TTL_MS) {
+    const lastTouch = lastSeenTouchMap.get(cached.user.id) || 0;
+    if (now - lastTouch > 60_000) {
+      lastSeenTouchMap.set(cached.user.id, now);
+      void supabase.from('profiles').update({ last_seen_at: now }).eq('id', cached.user.id);
+    }
+    return {
+      user: cached.user,
+      profileRow: cached.profileRow,
+      token,
+    };
+  }
+
   const { data: sess, error: sErr } = await supabase
     .from('app_sessions')
     .select('user_id, expires_at')
     .eq('token_hash', tokenHash)
-    .gt('expires_at', now)
     .maybeSingle();
 
-  if (sErr || !sess?.user_id) return null;
+  if (sErr) {
+    // Transient network / Supabase outage: fall back to cached session if we have one, never invalidate!
+    if (cached) {
+      return {
+        user: cached.user,
+        profileRow: cached.profileRow,
+        token,
+      };
+    }
+    throw new Error(sErr.message || 'Temporary connection error.');
+  }
+
+  if (!sess?.user_id) {
+    authSessionCache.delete(tokenHash);
+    return null;
+  }
+
+  // Auto-extend session expiration silently before it gets close so user stays logged in forever
+  const lastExt = sessionExtendTouchMap.get(tokenHash) || 0;
+  const currentExp = Number(sess.expires_at || 0);
+  if (now - lastExt > 15 * 60 * 1000 || currentExp < now + FOREVER_EXTENSION_MS / 2) {
+    sessionExtendTouchMap.set(tokenHash, now);
+    void supabase
+      .from('app_sessions')
+      .update({ expires_at: now + FOREVER_EXTENSION_MS })
+      .eq('token_hash', tokenHash);
+  }
 
   const { data: profile, error: pErr } = await supabase
     .from('profiles')
@@ -373,17 +445,41 @@ export async function getAuthUserFromRequest(
     .eq('id', sess.user_id)
     .maybeSingle();
 
-  if (pErr || !profile) return null;
+  if (pErr) {
+    if (cached) {
+      return {
+        user: cached.user,
+        profileRow: cached.profileRow,
+        token,
+      };
+    }
+    throw new Error(pErr.message || 'Temporary connection error.');
+  }
+
+  if (!profile) {
+    authSessionCache.delete(tokenHash);
+    return null;
+  }
 
   const profileRow = profile as RawProfileRow;
+  const user = formatPublicUser(profileRow);
+
+  authSessionCache.set(tokenHash, {
+    user,
+    profileRow,
+    expiresAt: now + FOREVER_EXTENSION_MS,
+    cachedAt: now,
+  });
+  profileSummaryCache.set(String(profileRow.id), { row: profileRow, cachedAt: now });
+
   const lastTouch = lastSeenTouchMap.get(profileRow.id) || 0;
-  if (now - lastTouch > 15_000) {
+  if (now - lastTouch > 60_000) {
     lastSeenTouchMap.set(profileRow.id, now);
     void supabase.from('profiles').update({ last_seen_at: now }).eq('id', profileRow.id);
   }
 
   return {
-    user: formatPublicUser(profileRow),
+    user,
     profileRow,
     token,
   };
@@ -394,16 +490,31 @@ export async function fetchProfilesMap(ids: string[]): Promise<Map<string, RawPr
   const map = new Map<string, RawProfileRow>();
   if (uniqueIds.length === 0) return map;
 
+  const now = Date.now();
+  const missingIds: string[] = [];
+  for (const id of uniqueIds) {
+    const cached = profileSummaryCache.get(id);
+    if (cached && now - cached.cachedAt < PROFILE_SUMMARY_CACHE_TTL_MS) {
+      map.set(id, cached.row);
+    } else {
+      missingIds.push(id);
+    }
+  }
+
+  if (missingIds.length === 0) return map;
+
   const chunkSize = 150;
-  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
+  for (let i = 0; i < missingIds.length; i += chunkSize) {
+    const chunk = missingIds.slice(i, i + chunkSize);
     const { data } = await supabase
       .from('profiles')
-      .select('id, full_name, nickname, department, level, bio, profile_picture_url, is_owner, department_unlocked, theme, last_seen_at, created_at')
+      .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
       .in('id', chunk);
     if (Array.isArray(data)) {
       for (const row of data as RawProfileRow[]) {
-        map.set(String(row.id), row);
+        const key = String(row.id);
+        map.set(key, row);
+        profileSummaryCache.set(key, { row, cachedAt: now });
       }
     }
   }
@@ -521,6 +632,75 @@ export async function notifyDepartmentMembersOnJoin(params: {
       }),
     ),
   );
+}
+
+export const POST_FLAGS_KEY = '__meta_post_flags';
+export const SU_POST_FLAGS_KEY = '__meta_su_post_flags';
+export const COMMENT_EXTRAS_KEY = '__meta_comment_extras';
+export const MSG_META_KEY = '__meta_msg_meta';
+export const ARTIST_MEET_STORE_KEY = '__meta_artist_meet';
+
+export interface ArtistBadgeInfo {
+  role: 'artist' | 'non_artist' | null;
+  skill: string | null;
+  verified: boolean;
+}
+
+let artistBadgeCache: { map: Map<string, ArtistBadgeInfo>; cachedAt: number } | null = null;
+
+export function invalidateArtistMeetBadgeCache(): void {
+  artistBadgeCache = null;
+}
+
+export async function getArtistBadgesMap(): Promise<Map<string, ArtistBadgeInfo>> {
+  const now = Date.now();
+  if (artistBadgeCache && now - artistBadgeCache.cachedAt < 30_000) {
+    return artistBadgeCache.map;
+  }
+  const store = await getMetaStoreJson<{
+    userStates?: Record<
+      string,
+      {
+        role?: 'artist' | 'non_artist';
+        primarySkill?: string | null;
+        isVerified?: boolean;
+      }
+    >;
+  }>(ARTIST_MEET_STORE_KEY, {});
+  const map = new Map<string, ArtistBadgeInfo>();
+  if (store && store.userStates && typeof store.userStates === 'object') {
+    for (const [uid, st] of Object.entries(store.userStates)) {
+      if (!st) continue;
+      map.set(uid, {
+        role: st.role === 'artist' ? 'artist' : st.role === 'non_artist' ? 'non_artist' : null,
+        skill: st.role === 'artist' && typeof st.primarySkill === 'string' && st.primarySkill.trim()
+          ? st.primarySkill.trim()
+          : null,
+        verified: Boolean(st.role === 'artist' && st.isVerified),
+      });
+    }
+  }
+  artistBadgeCache = { map, cachedAt: now };
+  return map;
+}
+
+export async function getArtistBadgeForUser(userId: string): Promise<ArtistBadgeInfo> {
+  const map = await getArtistBadgesMap();
+  return map.get(userId) ?? { role: null, skill: null, verified: false };
+}
+
+export function applyArtistBadgeToUserSummary(
+  summary: UserSummary,
+  badgeMap: Map<string, ArtistBadgeInfo>,
+): UserSummary {
+  const badge = badgeMap.get(summary.id);
+  if (!badge) return summary;
+  return {
+    ...summary,
+    artistRole: badge.role,
+    artistSkill: badge.skill,
+    artistVerified: badge.verified,
+  };
 }
 
 // Resilient JSON store inside school_updates_channel for optional tables when not yet created in Supabase SQL Editor

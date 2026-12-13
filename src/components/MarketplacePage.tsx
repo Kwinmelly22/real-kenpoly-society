@@ -17,6 +17,7 @@ import {
   MapPin,
   MessageCircle,
   Plus,
+  RefreshCw,
   Search,
   ShieldAlert,
   ShoppingBag,
@@ -44,6 +45,7 @@ import { Avatar } from './Avatar';
 import {
   FullscreenMediaModal,
   PostVideoPlayer,
+  ProgressiveImage,
   SwipeablePhotoGallery,
 } from './MediaViewer';
 
@@ -86,7 +88,11 @@ export function MarketplacePage({
   const [items, setItems] = useState<MarketplaceItem[]>([]);
   const [myItems, setMyItems] = useState<MarketplaceItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [browseError, setBrowseError] = useState('');
   const [loadingMyItems, setLoadingMyItems] = useState(false);
+  const [myItemsError, setMyItemsError] = useState('');
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -156,43 +162,107 @@ export function MarketplacePage({
 
   const loadBrowseItems = useCallback(async () => {
     setLoading(true);
+    setBrowseError('');
     try {
       const params = new URLSearchParams();
+      params.set('limit', '10');
+      params.set('offset', '0');
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
       if (selectedCategory !== 'All') params.set('category', selectedCategory);
       if (typeof activeRangeMeta.min === 'number') params.set('minPrice', String(activeRangeMeta.min));
       if (typeof activeRangeMeta.max === 'number') params.set('maxPrice', String(activeRangeMeta.max));
-      const qs = params.toString();
       const res = await fetchWithTimeout(
-        `/api/marketplace${qs ? `?${qs}` : ''}`,
+        `/api/marketplace?${params.toString()}`,
         {
           headers: { Authorization: `Bearer ${token}` },
         },
         5000,
       );
       const data = await res.json().catch(() => ({ items: [] }));
+      if (!res.ok) {
+        setBrowseError('Could not load marketplace items. Tap to retry.');
+        return;
+      }
       setItems(Array.isArray(data.items) ? (data.items as MarketplaceItem[]) : []);
+      setHasMore(Boolean(data.hasMore));
     } catch {
-      setItems((prev) => prev);
+      setBrowseError('Could not load marketplace items. Tap to retry.');
     } finally {
       setLoading(false);
     }
   }, [token, searchQuery, selectedCategory, activeRangeMeta]);
 
-  const loadMyListings = useCallback(async () => {
-    setLoadingMyItems(true);
+  const loadMoreBrowseItems = useCallback(async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
     try {
+      const params = new URLSearchParams();
+      params.set('limit', '10');
+      params.set('offset', String(items.length));
+      if (searchQuery.trim()) params.set('q', searchQuery.trim());
+      if (selectedCategory !== 'All') params.set('category', selectedCategory);
+      if (typeof activeRangeMeta.min === 'number') params.set('minPrice', String(activeRangeMeta.min));
+      if (typeof activeRangeMeta.max === 'number') params.set('maxPrice', String(activeRangeMeta.max));
       const res = await fetchWithTimeout(
-        '/api/marketplace?mine=1',
+        `/api/marketplace?${params.toString()}`,
         {
           headers: { Authorization: `Bearer ${token}` },
         },
         5000,
       );
       const data = await res.json().catch(() => ({ items: [] }));
+      if (!res.ok) {
+        onShareToast('Could not load more items. Tap to retry.');
+        return;
+      }
+      const incoming = Array.isArray(data.items) ? (data.items as MarketplaceItem[]) : [];
+      setItems((prev) => {
+        const seen = new Set(prev.map((it) => it.id));
+        const merged = [...prev];
+        for (const it of incoming) {
+          if (!seen.has(it.id)) {
+            seen.add(it.id);
+            merged.push(it);
+          }
+        }
+        return merged;
+      });
+      setHasMore(Boolean(data.hasMore));
+    } catch {
+      onShareToast('Could not load more items. Tap to retry.');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [
+    loadingMore,
+    hasMore,
+    items.length,
+    searchQuery,
+    selectedCategory,
+    activeRangeMeta,
+    token,
+    onShareToast,
+  ]);
+
+  const loadMyListings = useCallback(async () => {
+    setLoadingMyItems(true);
+    setMyItemsError('');
+    try {
+      const res = await fetchWithTimeout(
+        '/api/marketplace?mine=1&limit=25',
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
+      const data = await res.json().catch(() => ({ items: [] }));
+      if (!res.ok) {
+        setMyItemsError('Could not load your listings. Tap to retry.');
+        return;
+      }
       setMyItems(Array.isArray(data.items) ? (data.items as MarketplaceItem[]) : []);
     } catch {
-      setMyItems((prev) => prev);
+      setMyItemsError('Could not load your listings. Tap to retry.');
     } finally {
       setLoadingMyItems(false);
     }
@@ -214,13 +284,15 @@ export function MarketplacePage({
         if (!res.ok || !data.item) {
           setDetailItem(null);
           setDetailError(
-            typeof data.error === 'string' ? data.error : 'Marketplace item not found.',
+            typeof data.error === 'string'
+              ? `${data.error} Tap to retry.`
+              : 'Marketplace item not found. Tap to retry.',
           );
           return;
         }
         setDetailItem(data.item as MarketplaceItem);
       } catch {
-        setDetailError('Network error loading item.');
+        setDetailError('Could not load item. Tap to retry.');
       } finally {
         setLoadingDetail(false);
       }
@@ -742,14 +814,28 @@ export function MarketplacePage({
           </p>
         ) : detailError || !item ? (
           <div className="py-12 px-5 text-center space-y-3">
-            <p className="text-sm font-semibold text-red-600">{detailError || 'Item unavailable.'}</p>
-            <button
-              type="button"
-              onClick={() => setSelectedItemId(null)}
-              className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] text-white text-sm font-semibold cursor-pointer"
-            >
-              Back to Marketplace
-            </button>
+            <p className="text-sm font-semibold text-red-600">
+              {detailError || 'Item unavailable. Tap to retry.'}
+            </p>
+            <div className="flex items-center justify-center gap-2">
+              {selectedItemId && (
+                <button
+                  type="button"
+                  onClick={() => void loadDetailItem(selectedItemId)}
+                  className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw size={14} />
+                  <span>Retry</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedItemId(null)}
+                className="min-h-[44px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white text-sm font-semibold cursor-pointer"
+              >
+                Back to Marketplace
+              </button>
+            </div>
           </div>
         ) : (
           <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
@@ -994,9 +1080,13 @@ export function MarketplacePage({
                             onClick={() => onOpenProfile(order.buyer.id)}
                           />
                           <div className="min-w-0">
-                            <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                            <button
+                              type="button"
+                              onClick={() => onOpenProfile(order.buyer.id)}
+                              className="text-left text-xs font-bold text-[#111111] dark:text-white hover:underline truncate block cursor-pointer"
+                            >
                               {order.buyer.fullName} (@{order.buyer.nickname})
-                            </p>
+                            </button>
                             <p className="text-xs font-semibold text-[#6D28D9] dark:text-[#C4B5FD]">
                               {order.orderType === 'offer'
                                 ? `Offer: ${formatNaira(order.offerPrice)}`
@@ -1365,7 +1455,7 @@ export function MarketplacePage({
                   const label =
                     planKey === '3_days'
                       ? 'Boost for 3 Days = N1,000'
-                      : 'Boost for 7 Days = N2,000';
+                      : 'Boost for 7 Days = N3,000';
                   return (
                     <button
                       key={planKey}
@@ -1562,6 +1652,20 @@ export function MarketplacePage({
             <p className="py-12 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
               Loading items...
             </p>
+          ) : browseError && items.length === 0 ? (
+            <div className="py-10 px-4 text-center space-y-3 rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529]">
+              <p role="alert" className="text-sm font-semibold text-red-600 dark:text-red-400">
+                {browseError}
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadBrowseItems()}
+                className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw size={14} />
+                <span>Retry</span>
+              </button>
+            </div>
           ) : items.length === 0 ? (
             <div className="py-12 px-4 text-center space-y-3 rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529]">
               <ShoppingBag size={32} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
@@ -1583,7 +1687,20 @@ export function MarketplacePage({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-3">
+              {browseError && (
+                <div className="rounded-xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <p className="text-xs font-medium text-red-600 dark:text-red-400">{browseError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadBrowseItems()}
+                    className="min-h-[34px] px-3 rounded-lg bg-[#6D28D9] text-white text-xs font-bold shrink-0 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-3">
               {items.map((item) => (
                 <div
                   key={item.id}
@@ -1610,12 +1727,17 @@ export function MarketplacePage({
                       >
                         <PostVideoPlayer src={item.mediaUrls[0]} compact />
                       </div>
-                    ) : (
-                      <img
+                    ) : item.mediaUrls[0] ? (
+                      <ProgressiveImage
                         src={item.mediaUrls[0]}
                         alt={item.title}
+                        containerClassName="w-full h-full"
                         className="w-full h-full object-cover"
                       />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-[#6D28D9] dark:text-[#C4B5FD]">
+                        <ShoppingBag size={28} />
+                      </div>
                     )}
 
                     {/* Top-Left Status / Sponsored Badge */}
@@ -1679,6 +1801,19 @@ export function MarketplacePage({
                   </div>
                 </div>
               ))}
+              </div>
+              {hasMore && (
+                <div className="pt-1 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => void loadMoreBrowseItems()}
+                    disabled={loadingMore}
+                    className="min-h-[44px] px-6 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
+                  >
+                    {loadingMore ? 'Loading more...' : 'Load more items'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1689,6 +1824,20 @@ export function MarketplacePage({
             <p className="py-10 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
               Loading your listings...
             </p>
+          ) : myItemsError && myItems.length === 0 ? (
+            <div className="py-10 px-4 text-center space-y-3 rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529]">
+              <p role="alert" className="text-sm font-semibold text-red-600 dark:text-red-400">
+                {myItemsError}
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadMyListings()}
+                className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw size={14} />
+                <span>Retry</span>
+              </button>
+            </div>
           ) : myItems.length === 0 ? (
             <div className="py-12 px-4 text-center space-y-3 rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529]">
               <ShoppingBag size={30} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
@@ -1727,10 +1876,11 @@ export function MarketplacePage({
                     className="flex items-center gap-3 cursor-pointer"
                   >
                     {item.mediaType === 'photo' && item.mediaUrls[0] ? (
-                      <img
+                      <ProgressiveImage
                         src={item.mediaUrls[0]}
                         alt={item.title}
-                        className="w-16 h-16 rounded-xl object-cover border border-[#DDD6FE] shrink-0"
+                        containerClassName="w-16 h-16 rounded-xl border border-[#DDD6FE] shrink-0 overflow-hidden"
+                        className="w-16 h-16 object-cover"
                       />
                     ) : (
                       <div className="w-16 h-16 rounded-xl bg-[#6D28D9] text-white flex items-center justify-center shrink-0">

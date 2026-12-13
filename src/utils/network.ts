@@ -1,7 +1,8 @@
 import type { ArtistProfile, DepartmentGroupSummary, Post, User, UserProfile } from '../types';
 import { handleSupabaseApiRequest } from '../lib/supabaseApi';
 
-export const DEFAULT_FETCH_TIMEOUT_MS = 10000;
+export const DEFAULT_FETCH_TIMEOUT_MS = 5000;
+export const FIVE_MINUTE_CACHE_TTL_MS = 5 * 60 * 1000;
 
 function isApiPath(input: RequestInfo | URL): boolean {
   const raw =
@@ -28,7 +29,7 @@ export async function fetchWithTimeout(
     const effectiveTimeout =
       typeof FormData !== 'undefined' && init.body instanceof FormData
         ? Math.max(timeoutMs, 30000)
-        : Math.max(timeoutMs, 10000);
+        : timeoutMs;
     let timer = 0;
     try {
       return await Promise.race([
@@ -132,6 +133,8 @@ const IDB_STORE = 'kv';
 
 const SESSION_KEY = 'active_session';
 const TOKEN_BACKUP_KEY = 'kenpoly_session_token';
+const USER_BACKUP_KEY = 'kenpoly_session_user';
+const LOGGED_OUT_KEY = 'kenpoly_explicit_logout';
 const memoryKv = new Map<string, unknown>();
 
 function readTokenBackup(): string | null {
@@ -143,15 +146,39 @@ function readTokenBackup(): string | null {
   }
 }
 
-function writeTokenBackup(token: string | null) {
+function readUserBackup(): User | null {
+  try {
+    const raw = window.localStorage.getItem(USER_BACKUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as User;
+    return parsed && typeof parsed.id === 'string' && parsed.id.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionBackup(token: string | null, user: User | null) {
   try {
     if (token) {
       window.localStorage.setItem(TOKEN_BACKUP_KEY, token);
+      window.localStorage.removeItem(LOGGED_OUT_KEY);
+      if (user) {
+        window.localStorage.setItem(USER_BACKUP_KEY, JSON.stringify(user));
+      }
     } else {
       window.localStorage.removeItem(TOKEN_BACKUP_KEY);
+      window.localStorage.removeItem(USER_BACKUP_KEY);
     }
   } catch {
     // Ignore storage errors
+  }
+}
+
+export function isExplicitlyLoggedOut(): boolean {
+  try {
+    return window.localStorage.getItem(LOGGED_OUT_KEY) === '1';
+  } catch {
+    return false;
   }
 }
 
@@ -235,31 +262,42 @@ export interface PersistedAppSession {
 }
 
 export async function savePersistedSession(token: string, user: User): Promise<void> {
-  writeTokenBackup(token);
+  writeSessionBackup(token, user);
   await idbSet(SESSION_KEY, { token, user, savedAt: Date.now() } satisfies PersistedAppSession);
 }
 
 export async function loadPersistedSession(): Promise<PersistedAppSession | null> {
+  if (isExplicitlyLoggedOut()) {
+    return null;
+  }
   const fromIdb = await idbGet<PersistedAppSession>(SESSION_KEY);
+  const backupUser = readUserBackup();
   if (fromIdb?.token) {
-    writeTokenBackup(fromIdb.token);
-    return fromIdb;
+    const resolvedUser = fromIdb.user ?? backupUser;
+    writeSessionBackup(fromIdb.token, resolvedUser);
+    return { token: fromIdb.token, user: resolvedUser, savedAt: fromIdb.savedAt || Date.now() };
   }
   const backupToken = readTokenBackup();
   if (backupToken) {
-    return { token: backupToken, user: null, savedAt: Date.now() };
+    return { token: backupToken, user: backupUser, savedAt: Date.now() };
   }
   return null;
 }
 
 export async function clearPersistedSession(): Promise<void> {
-  writeTokenBackup(null);
+  writeSessionBackup(null, null);
+  try {
+    window.localStorage.setItem(LOGGED_OUT_KEY, '1');
+  } catch {
+    // Ignore storage errors
+  }
   await idbDelete(SESSION_KEY);
 }
 
 export interface CachedProfileEntry {
   profile: UserProfile;
   posts: Post[];
+  hasMorePosts?: boolean;
   cachedAt: number;
 }
 
@@ -267,27 +305,201 @@ export async function saveCachedProfile(
   userId: string,
   profile: UserProfile,
   posts: Post[],
+  hasMorePosts = false,
 ): Promise<void> {
   await idbSet(`profile:${userId}`, {
     profile,
     posts,
+    hasMorePosts,
     cachedAt: Date.now(),
   } satisfies CachedProfileEntry);
 }
 
 export async function loadCachedProfile(userId: string): Promise<CachedProfileEntry | null> {
-  return idbGet<CachedProfileEntry>(`profile:${userId}`);
+  const entry = await idbGet<CachedProfileEntry>(`profile:${userId}`);
+  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
+    return null;
+  }
+  return entry;
+}
+
+interface CachedGroupEntry {
+  group: DepartmentGroupSummary;
+  cachedAt: number;
 }
 
 export async function saveCachedGroup(
   userId: string,
   group: DepartmentGroupSummary,
 ): Promise<void> {
-  await idbSet(`group:${userId}`, group);
+  await idbSet(`group:${userId}`, {
+    group,
+    cachedAt: Date.now(),
+  } satisfies CachedGroupEntry);
 }
 
 export async function loadCachedGroup(userId: string): Promise<DepartmentGroupSummary | null> {
-  return idbGet<DepartmentGroupSummary>(`group:${userId}`);
+  const raw = await idbGet<CachedGroupEntry | DepartmentGroupSummary>(`group:${userId}`);
+  if (!raw) return null;
+  if ('cachedAt' in raw && 'group' in raw) {
+    if (Date.now() - raw.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) return null;
+    return raw.group;
+  }
+  return null;
+}
+
+export interface CachedFeedEntry {
+  posts: Post[];
+  hasMore: boolean;
+  nextCursor: number | null;
+  cachedAt: number;
+}
+
+export async function saveCachedFeed(
+  userId: string,
+  posts: Post[],
+  hasMore: boolean,
+  nextCursor: number | null,
+): Promise<void> {
+  await idbSet(`feed:${userId}`, {
+    posts: posts.slice(0, 20),
+    hasMore,
+    nextCursor,
+    cachedAt: Date.now(),
+  } satisfies CachedFeedEntry);
+}
+
+export async function loadCachedFeed(userId: string): Promise<CachedFeedEntry | null> {
+  const entry = await idbGet<CachedFeedEntry>(`feed:${userId}`);
+  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
+    return null;
+  }
+  return entry;
+}
+
+export interface CachedStatusesEntry<TGroup = unknown> {
+  myGroup: TGroup | null;
+  groups: TGroup[];
+  cachedAt: number;
+}
+
+export async function saveCachedStatuses<TGroup = unknown>(
+  userId: string,
+  myGroup: TGroup | null,
+  groups: TGroup[],
+): Promise<void> {
+  await idbSet(`statuses:${userId}`, {
+    myGroup,
+    groups,
+    cachedAt: Date.now(),
+  } satisfies CachedStatusesEntry<TGroup>);
+}
+
+export async function loadCachedStatuses<TGroup = unknown>(
+  userId: string,
+): Promise<CachedStatusesEntry<TGroup> | null> {
+  const entry = await idbGet<CachedStatusesEntry<TGroup>>(`statuses:${userId}`);
+  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
+    return null;
+  }
+  return entry;
+}
+
+export interface CachedThreadsEntry<TThread = unknown> {
+  threads: TThread[];
+  hasMore: boolean;
+  cachedAt: number;
+}
+
+export async function saveCachedThreads<TThread = unknown>(
+  userId: string,
+  threads: TThread[],
+  hasMore = false,
+): Promise<void> {
+  await idbSet(`threads:${userId}`, {
+    threads: threads.slice(0, 20),
+    hasMore,
+    cachedAt: Date.now(),
+  } satisfies CachedThreadsEntry<TThread>);
+}
+
+export async function loadCachedThreads<TThread = unknown>(
+  userId: string,
+): Promise<CachedThreadsEntry<TThread> | null> {
+  const entry = await idbGet<CachedThreadsEntry<TThread>>(`threads:${userId}`);
+  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
+    return null;
+  }
+  return entry;
+}
+
+export interface CachedGroupMessagesEntry<TMessage = unknown> {
+  group: DepartmentGroupSummary | null;
+  messages: TMessage[];
+  hasMore: boolean;
+  oldestCursor: number | null;
+  cachedAt: number;
+}
+
+export async function saveCachedGroupMessages<TMessage = unknown>(
+  userId: string,
+  groupKey: string,
+  group: DepartmentGroupSummary | null,
+  messages: TMessage[],
+  hasMore: boolean,
+  oldestCursor: number | null,
+): Promise<void> {
+  await idbSet(`group_msgs:${userId}:${groupKey}`, {
+    group,
+    messages: messages.slice(-30),
+    hasMore,
+    oldestCursor,
+    cachedAt: Date.now(),
+  } satisfies CachedGroupMessagesEntry<TMessage>);
+}
+
+export async function loadCachedGroupMessages<TMessage = unknown>(
+  userId: string,
+  groupKey: string,
+): Promise<CachedGroupMessagesEntry<TMessage> | null> {
+  const entry = await idbGet<CachedGroupMessagesEntry<TMessage>>(`group_msgs:${userId}:${groupKey}`);
+  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
+    return null;
+  }
+  return entry;
+}
+
+export interface CachedDmMessagesEntry<TMessage = unknown> {
+  messages: TMessage[];
+  hasMore: boolean;
+  oldestCursor: number | null;
+  cachedAt: number;
+}
+
+export async function saveCachedDmMessages<TMessage = unknown>(
+  userId: string,
+  chatRoomId: string,
+  messages: TMessage[],
+  hasMore: boolean,
+  oldestCursor: number | null,
+): Promise<void> {
+  await idbSet(`dm_msgs:${userId}:${chatRoomId}`, {
+    messages: messages.slice(-30),
+    hasMore,
+    oldestCursor,
+    cachedAt: Date.now(),
+  } satisfies CachedDmMessagesEntry<TMessage>);
+}
+
+export async function loadCachedDmMessages<TMessage = unknown>(
+  userId: string,
+  chatRoomId: string,
+): Promise<CachedDmMessagesEntry<TMessage> | null> {
+  const entry = await idbGet<CachedDmMessagesEntry<TMessage>>(`dm_msgs:${userId}:${chatRoomId}`);
+  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
+    return null;
+  }
+  return entry;
 }
 
 const SUPABASE_HEALTH_KEY = 'supabase_health';
@@ -317,12 +529,32 @@ export async function loadCachedSupabaseHealth(): Promise<CachedSupabaseHealth |
   return idbGet<CachedSupabaseHealth>(SUPABASE_HEALTH_KEY);
 }
 
-const ARTISTS_CACHE_KEY = 'artist_meet_list';
+const ARTISTS_CACHE_KEY = 'artist_meet_list_v2';
 
-export async function saveCachedArtists(artists: ArtistProfile[]): Promise<void> {
-  await idbSet(ARTISTS_CACHE_KEY, artists);
+export interface CachedArtistsEntry {
+  artists: ArtistProfile[];
+  myArtistProfile: ArtistProfile | null;
+  hasMore: boolean;
+  cachedAt: number;
 }
 
-export async function loadCachedArtists(): Promise<ArtistProfile[] | null> {
-  return idbGet<ArtistProfile[]>(ARTISTS_CACHE_KEY);
+export async function saveCachedArtists(
+  artists: ArtistProfile[],
+  myArtistProfile: ArtistProfile | null = null,
+  hasMore = false,
+): Promise<void> {
+  await idbSet(ARTISTS_CACHE_KEY, {
+    artists: artists.slice(0, 20),
+    myArtistProfile,
+    hasMore,
+    cachedAt: Date.now(),
+  } satisfies CachedArtistsEntry);
+}
+
+export async function loadCachedArtists(): Promise<CachedArtistsEntry | null> {
+  const entry = await idbGet<CachedArtistsEntry>(ARTISTS_CACHE_KEY);
+  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
+    return null;
+  }
+  return entry;
 }

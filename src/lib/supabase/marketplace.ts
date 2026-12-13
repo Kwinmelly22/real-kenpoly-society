@@ -213,12 +213,16 @@ export async function handleMarketplaceRoutes(
     const sponsoredOnly = url.searchParams.get('sponsoredOnly') === '1';
     const minPrice = Number(url.searchParams.get('minPrice'));
     const maxPrice = Number(url.searchParams.get('maxPrice'));
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 25) : 10;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
 
     let query = supabase
       .from('marketplace_items')
-      .select('*')
+      .select('id, seller_id, title, price_ngn, category, description, location, media_type, media_urls, status, reserved_for_user_id, boost_plan, boost_expires_at, created_at, updated_at')
       .order('created_at', { ascending: false })
-      .limit(200);
+      .limit(150);
 
     if (mineOnly) {
       query = query.eq('seller_id', currentUserId);
@@ -266,8 +270,11 @@ export async function handleMarketplaceRoutes(
       return Number(b.created_at) - Number(a.created_at);
     });
 
-    const items = await hydrateMarketplaceItemsList(rows.slice(0, 120), currentUserId);
-    return jsonResponse({ items });
+    const total = rows.length;
+    const pagedRows = sponsoredOnly ? rows.slice(0, limit) : rows.slice(offset, offset + limit);
+    const hasMore = sponsoredOnly ? false : offset + pagedRows.length < total;
+    const items = await hydrateMarketplaceItemsList(pagedRows, currentUserId);
+    return jsonResponse({ items, hasMore, total });
   }
 
   if (path === '/api/marketplace' && method === 'POST') {
@@ -724,7 +731,7 @@ export async function handleMarketplaceRoutes(
     if (!ownerRow) return errorResponse('App owner account not found.', 404);
 
     const planMeta = BOOST_PLANS[planRaw];
-    const planPhrase = planMeta.id === '3_days' ? '3 Days - N1,000' : '7 Days - N2,000';
+    const planPhrase = planMeta.id === '3_days' ? '3 Days - N1,000' : '7 Days - N3,000';
     const now = Date.now();
     const requestId = generateUuid();
 

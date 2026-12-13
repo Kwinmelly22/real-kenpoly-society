@@ -20,7 +20,7 @@ import { compressImageFile } from '../utils/imageCompress';
 import { fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
-import { FullscreenMediaModal } from './MediaViewer';
+import { FullscreenMediaModal, ProgressiveImage } from './MediaViewer';
 
 interface EventsPageProps {
   token: string;
@@ -64,7 +64,10 @@ export function EventsPage({
   const [tab, setTab] = useState<EventsTab>('upcoming');
   const [upcomingEvents, setUpcomingEvents] = useState<CampusEvent[]>([]);
   const [pastEvents, setPastEvents] = useState<CampusEvent[]>([]);
+  const [hasMoreUpcoming, setHasMoreUpcoming] = useState(false);
+  const [hasMorePast, setHasMorePast] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
 
   // Selected event detail view
@@ -97,23 +100,77 @@ export function EventsPage({
     setError('');
     try {
       const res = await fetchWithTimeout(
-        '/api/events',
+        '/api/events?limit=10&upcomingOffset=0&pastOffset=0',
         { headers: { Authorization: `Bearer ${token}` } },
         5000,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setError(data.error || 'Could not load events.');
+        setError(
+          data.error ? `${data.error} Tap to retry.` : 'Could not load events. Tap to retry.',
+        );
         return;
       }
       setUpcomingEvents(Array.isArray(data.upcoming) ? (data.upcoming as CampusEvent[]) : []);
       setPastEvents(Array.isArray(data.past) ? (data.past as CampusEvent[]) : []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not connect to load events.');
+      setHasMoreUpcoming(Boolean(data.hasMoreUpcoming));
+      setHasMorePast(Boolean(data.hasMorePast));
+    } catch {
+      setError('Could not load events. Tap to retry.');
     } finally {
       setLoading(false);
     }
   }, [token]);
+
+  const loadMoreEvents = useCallback(async () => {
+    if (loadingMore) return;
+    const isUpcoming = tab === 'upcoming';
+    if (isUpcoming && !hasMoreUpcoming) return;
+    if (!isUpcoming && !hasMorePast) return;
+    setLoadingMore(true);
+    try {
+      const upcomingOffset = isUpcoming ? upcomingEvents.length : 0;
+      const pastOffset = !isUpcoming ? pastEvents.length : 0;
+      const res = await fetchWithTimeout(
+        `/api/events?limit=10&upcomingOffset=${upcomingOffset}&pastOffset=${pastOffset}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShareToast('Could not load more events. Tap to retry.');
+        return;
+      }
+      if (isUpcoming) {
+        const incoming = Array.isArray(data.upcoming) ? (data.upcoming as CampusEvent[]) : [];
+        setUpcomingEvents((prev) => {
+          const seen = new Set(prev.map((e) => e.id));
+          return [...prev, ...incoming.filter((e) => !seen.has(e.id))];
+        });
+        setHasMoreUpcoming(Boolean(data.hasMoreUpcoming));
+      } else {
+        const incoming = Array.isArray(data.past) ? (data.past as CampusEvent[]) : [];
+        setPastEvents((prev) => {
+          const seen = new Set(prev.map((e) => e.id));
+          return [...prev, ...incoming.filter((e) => !seen.has(e.id))];
+        });
+        setHasMorePast(Boolean(data.hasMorePast));
+      }
+    } catch {
+      onShareToast('Could not load more events. Tap to retry.');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [
+    loadingMore,
+    tab,
+    hasMoreUpcoming,
+    hasMorePast,
+    upcomingEvents.length,
+    pastEvents.length,
+    token,
+    onShareToast,
+  ]);
 
   const openEventDetail = useCallback(
     async (eventId: string, preview?: CampusEvent) => {
@@ -476,9 +533,11 @@ export function EventsPage({
           onClick={() => setZoomPhoto([selectedEvent.photoUrl])}
           className="block w-full bg-[#FAF8FF] dark:bg-[#110D1B] cursor-pointer"
         >
-          <img
+          <ProgressiveImage
             src={selectedEvent.photoUrl}
             alt={selectedEvent.title}
+            eager
+            containerClassName="w-full max-h-[420px]"
             className="w-full max-h-[420px] object-cover"
           />
         </button>
@@ -779,10 +838,11 @@ export function EventsPage({
               onClick={() => openEventDetail(ev.id, ev)}
               className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden hover:border-[#C4B5FD] dark:hover:border-[#4C3978] transition-colors cursor-pointer"
             >
-              <img
+              <ProgressiveImage
                 src={ev.photoUrl}
                 alt={ev.title}
-                className="w-full h-48 sm:h-56 object-cover bg-[#FAF8FF] dark:bg-[#1B1529]"
+                containerClassName="w-full h-48 sm:h-56"
+                className="w-full h-48 sm:h-56 object-cover"
               />
 
               <div className="p-4 space-y-3">
@@ -877,6 +937,19 @@ export function EventsPage({
               </div>
             </article>
           ))}
+
+          {(tab === 'upcoming' ? hasMoreUpcoming : hasMorePast) && (
+            <div className="pt-1 flex justify-center">
+              <button
+                type="button"
+                onClick={() => void loadMoreEvents()}
+                disabled={loadingMore}
+                className="min-h-[44px] px-6 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
+              >
+                {loadingMore ? 'Loading more...' : 'Load more events'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 

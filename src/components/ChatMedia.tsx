@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Camera,
+  Check,
+  CornerUpLeft,
+  Edit3,
   Mic,
   Pause,
   Play,
@@ -900,6 +903,244 @@ export function ChatComposer({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+interface MessageReplyBarProps {
+  senderName: string;
+  previewText: string;
+  onCancel: () => void;
+}
+
+export function MessageReplyBar({ senderName, previewText, onCancel }: MessageReplyBarProps) {
+  return (
+    <div className="px-3.5 py-2 border-t border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] flex items-center justify-between gap-2">
+      <div className="min-w-0 flex-1 pl-2.5 border-l-2 border-[#6D28D9] dark:border-[#A78BFA]">
+        <p className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] truncate">
+          Replying to {senderName}
+        </p>
+        <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+          {previewText || 'Media message'}
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={onCancel}
+        aria-label="Cancel reply"
+        className="min-w-[36px] min-h-[36px] rounded-lg flex items-center justify-center text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#231B36] shrink-0 cursor-pointer"
+      >
+        <X size={16} />
+      </button>
+    </div>
+  );
+}
+
+interface MessageEditBarProps {
+  initialText: string;
+  busy: boolean;
+  onCancel: () => void;
+  onSave: (nextText: string) => Promise<void> | void;
+}
+
+export function MessageEditBar({
+  initialText,
+  busy,
+  onCancel,
+  onSave,
+}: MessageEditBarProps) {
+  const [text, setText] = useState(initialText);
+
+  useEffect(() => {
+    setText(initialText);
+  }, [initialText]);
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = text.trim();
+    if (!trimmed || busy) return;
+    void onSave(trimmed);
+  }
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="border-t border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 space-y-2"
+    >
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] inline-flex items-center gap-1.5">
+          <Edit3 size={13} />
+          <span>Edit Message</span>
+        </span>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="text-xs font-semibold text-zinc-500 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+        >
+          Cancel
+        </button>
+      </div>
+      <div className="flex items-center gap-2">
+        <input
+          type="text"
+          maxLength={1000}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="Edit message..."
+          autoFocus
+          className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] px-3.5 py-2 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+        />
+        <button
+          type="submit"
+          disabled={busy || !text.trim()}
+          className="min-h-[44px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+        >
+          <Check size={15} />
+          <span>{busy ? 'Saving...' : 'Save'}</span>
+        </button>
+      </div>
+    </form>
+  );
+}
+
+interface MessageActionModalProps {
+  isOpen: boolean;
+  previewText: string;
+  canEdit: boolean;
+  canDelete: boolean;
+  onClose: () => void;
+  onReply: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}
+
+export function MessageActionModal({
+  isOpen,
+  previewText,
+  canEdit,
+  canDelete,
+  onClose,
+  onReply,
+  onEdit,
+  onDelete,
+}: MessageActionModalProps) {
+  if (!isOpen) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Message actions"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full sm:max-w-xs bg-white dark:bg-[#161221] rounded-t-3xl sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 space-y-2 shadow-2xl"
+      >
+        <p className="px-2 py-1 text-xs text-[#5B4B75] dark:text-[#B8AECB] truncate border-b border-[#F3EEFF] dark:border-[#2C2342]">
+          {previewText || 'Media message'}
+        </p>
+
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onReply();
+          }}
+          className="w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-left text-sm font-semibold text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
+        >
+          <CornerUpLeft size={17} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+          <span>Reply</span>
+        </button>
+
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onEdit();
+            }}
+            className="w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-left text-sm font-semibold text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
+          >
+            <Edit3 size={17} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+            <span>Edit</span>
+          </button>
+        )}
+
+        {canDelete && (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onDelete();
+            }}
+            className="w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-left text-sm font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+          >
+            <Trash2 size={17} />
+            <span>Delete</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-xs font-semibold text-[#5B4B75] dark:text-[#B8AECB] cursor-pointer"
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface MessageDeleteConfirmModalProps {
+  isOpen: boolean;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export function MessageDeleteConfirmModal({
+  isOpen,
+  busy,
+  onCancel,
+  onConfirm,
+}: MessageDeleteConfirmModalProps) {
+  if (!isOpen) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="w-full max-w-sm bg-white dark:bg-[#161221] rounded-3xl border border-[#EDE9FE] dark:border-[#2C2342] p-6 space-y-4 shadow-xl">
+        <h2 className="font-display text-lg font-bold text-[#111111] dark:text-white">
+          Delete Message?
+        </h2>
+        <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">
+          This message will be deleted for everyone.
+        </p>
+        <div className="flex items-center gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={busy}
+            className="flex-1 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-sm font-semibold text-[#111111] dark:text-white cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={busy}
+            className="flex-1 min-h-[44px] rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"
+          >
+            {busy ? 'Deleting...' : 'Delete'}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

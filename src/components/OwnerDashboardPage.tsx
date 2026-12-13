@@ -3,13 +3,18 @@ import {
   Activity,
   ArrowLeft,
   Award,
+  BadgeCheck,
   Check,
   Crown,
   Eye,
   FileText,
   Flame,
   MessageCircle,
+  Palette,
+  Power,
+  RefreshCw,
   ShoppingBag,
+  Trash2,
   UserPlus,
   Users,
   X,
@@ -19,7 +24,7 @@ import type { OwnerDashboardStats, UserSummary } from '../types';
 import { fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
-import { FullscreenMediaModal } from './MediaViewer';
+import { FullscreenMediaModal, ProgressiveImage } from './MediaViewer';
 
 interface OwnerDashboardPageProps {
   token: string;
@@ -68,7 +73,7 @@ export function OwnerDashboardPage({
         setStats(data as OwnerDashboardStats);
       } catch (err) {
         if (!silent) {
-          setError(err instanceof Error ? err.message : 'Network error loading dashboard stats.');
+          setError('Could not load Owner Dashboard. Tap to retry.');
         }
       } finally {
         if (!silent) setLoading(false);
@@ -80,8 +85,9 @@ export function OwnerDashboardPage({
   useEffect(() => {
     loadStats(false);
     const interval = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       loadStats(true);
-    }, 4000);
+    }, 12000);
     return () => window.clearInterval(interval);
   }, [loadStats]);
 
@@ -89,7 +95,7 @@ export function OwnerDashboardPage({
     if (reviewBusyId) return;
     setReviewBusyId(requestId);
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/owner/boost-requests/${encodeURIComponent(requestId)}/review`,
         {
           method: 'POST',
@@ -99,6 +105,7 @@ export function OwnerDashboardPage({
           },
           body: JSON.stringify({ action }),
         },
+        5000,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -111,6 +118,134 @@ export function OwnerDashboardPage({
           : 'Boost rejected and seller notified.',
       );
       await loadStats(true);
+    } catch {
+      onShareToast('Network timeout. Tap to retry.');
+    } finally {
+      setReviewBusyId(null);
+    }
+  }
+
+  async function handleReviewArtistBoost(requestId: string, action: 'approve' | 'reject') {
+    if (reviewBusyId) return;
+    setReviewBusyId(`am_boost_${requestId}`);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/owner/artist-meet/boost-requests/${encodeURIComponent(requestId)}/review`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action }),
+        },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Could not review request.');
+        return;
+      }
+      onShareToast(
+        action === 'approve'
+          ? 'Artist work featured for 24 hours!'
+          : 'Artist boost request rejected.',
+      );
+      await loadStats(true);
+    } catch {
+      onShareToast('Network timeout. Tap to retry.');
+    } finally {
+      setReviewBusyId(null);
+    }
+  }
+
+  async function handleReviewArtistVerify(requestId: string, action: 'approve' | 'reject') {
+    if (reviewBusyId) return;
+    setReviewBusyId(`am_verify_${requestId}`);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/owner/artist-meet/verify-requests/${encodeURIComponent(requestId)}/review`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action }),
+        },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Verification review failed.');
+        return;
+      }
+      onShareToast(
+        action === 'approve' ? 'Artist Verified checkmark granted!' : 'Verification request rejected.',
+      );
+      await loadStats(true);
+    } catch {
+      onShareToast('Network timeout. Tap to retry.');
+    } finally {
+      setReviewBusyId(null);
+    }
+  }
+
+  async function handleModerateArtistPost(postId: string, action: 'approve' | 'delete') {
+    if (reviewBusyId) return;
+    setReviewBusyId(`am_post_${postId}`);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/owner/artist-meet/posts/${encodeURIComponent(postId)}/moderate`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action }),
+        },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Moderation failed.');
+        return;
+      }
+      onShareToast(action === 'delete' ? 'Artist post deleted.' : 'Artist post approved.');
+      await loadStats(true);
+    } catch {
+      onShareToast('Network timeout. Tap to retry.');
+    } finally {
+      setReviewBusyId(null);
+    }
+  }
+
+  async function handleToggleArtistAccount(userId: string, disabled: boolean) {
+    if (reviewBusyId) return;
+    setReviewBusyId(`am_artist_${userId}`);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/owner/artist-meet/artists/${encodeURIComponent(userId)}/toggle`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ disabled }),
+        },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Action failed.');
+        return;
+      }
+      onShareToast(disabled ? 'Artist account turned off.' : 'Artist account enabled.');
+      await loadStats(true);
+    } catch {
+      onShareToast('Network timeout. Tap to retry.');
     } finally {
       setReviewBusyId(null);
     }
@@ -150,15 +285,25 @@ export function OwnerDashboardPage({
       ) : error || !stats ? (
         <div className="py-12 px-6 text-center space-y-3">
           <p role="alert" className="text-sm font-bold text-red-600">
-            {error || 'Owner access required.'}
+            {error || 'Owner access required. Tap to retry.'}
           </p>
-          <button
-            type="button"
-            onClick={onBack}
-            className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] text-white text-sm font-semibold cursor-pointer"
-          >
-            Go Back
-          </button>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => loadStats(false)}
+              className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw size={15} />
+              <span>Retry</span>
+            </button>
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-h-[44px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#5B21B6] dark:text-[#C4B5FD] text-sm font-semibold cursor-pointer"
+            >
+              Go Back
+            </button>
+          </div>
         </div>
       ) : (
         <div className="p-4 space-y-5">
@@ -346,10 +491,11 @@ export function OwnerDashboardPage({
                         className="w-full flex items-center gap-3 p-2.5 rounded-xl bg-white dark:bg-[#161221] border border-[#EDE9FE] dark:border-[#2C2342] text-left cursor-pointer"
                       >
                         {req.item.mediaType === 'photo' && req.item.mediaUrls[0] ? (
-                          <img
+                          <ProgressiveImage
                             src={req.item.mediaUrls[0]}
                             alt={req.item.title}
-                            className="w-14 h-14 rounded-lg object-cover shrink-0"
+                            containerClassName="w-14 h-14 rounded-lg shrink-0"
+                            className="w-full h-full object-cover"
                           />
                         ) : (
                           <div className="w-14 h-14 rounded-lg bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
@@ -383,10 +529,11 @@ export function OwnerDashboardPage({
                             onClick={() => setReceiptViewerImages([req.receiptUrl!])}
                             className="inline-flex items-center gap-2 text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] cursor-pointer"
                           >
-                            <img
+                            <ProgressiveImage
                               src={req.receiptUrl}
                               alt="Transfer receipt"
-                              className="w-16 h-16 rounded-xl object-cover border border-[#DDD6FE]"
+                              containerClassName="w-16 h-16 rounded-xl border border-[#DDD6FE] shrink-0"
+                              className="w-full h-full object-cover"
                             />
                             <span className="underline">Tap to view full receipt</span>
                           </button>
@@ -429,6 +576,295 @@ export function OwnerDashboardPage({
                     </div>
                   );
                 })}
+              </div>
+            )}
+          </div>
+
+          {/* Artist Meet Boost Requests */}
+          <div className="space-y-3 pt-2 border-t border-[#EDE9FE] dark:border-[#2C2342]">
+            <div className="flex items-center gap-2">
+              <Flame size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+              <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                Artist Boost Requests ({(stats.artistBoostRequests || []).length})
+              </h2>
+            </div>
+
+            {(stats.artistBoostRequests || []).length === 0 ? (
+              <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-6 text-center">
+                <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                  No Artist Boost requests yet.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(stats.artistBoostRequests || []).map((req) => (
+                  <div
+                    key={req.id}
+                    className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile(req.artist.id)}
+                        className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                      >
+                        <Avatar src={req.artist.profilePhoto} alt={req.artist.fullName} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#111111] dark:text-white truncate hover:underline">
+                            {req.artist.fullName} (@{req.artist.nickname})
+                          </p>
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                            {req.postTitle} · {req.postSkill} · {formatRelativeTime(req.createdAt)}
+                          </p>
+                        </div>
+                      </button>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                          req.status === 'approved'
+                            ? 'bg-[#6D28D9] text-white'
+                            : req.status === 'rejected'
+                              ? 'bg-red-600 text-white'
+                              : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD]'
+                        }`}
+                      >
+                        {req.status}
+                      </span>
+                    </div>
+
+                    {req.status === 'pending' && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === `am_boost_${req.id}`}
+                          onClick={() => void handleReviewArtistBoost(req.id, 'approve')}
+                          className="flex-1 min-h-[38px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <Check size={14} />
+                          <span>Approve 24h Featured</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === `am_boost_${req.id}`}
+                          onClick={() => void handleReviewArtistBoost(req.id, 'reject')}
+                          className="flex-1 min-h-[38px] rounded-xl border border-red-200 dark:border-red-900 bg-white dark:bg-[#161221] text-red-600 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <X size={14} />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Artist Verification Requests */}
+          <div className="space-y-3 pt-2 border-t border-[#EDE9FE] dark:border-[#2C2342]">
+            <div className="flex items-center gap-2">
+              <BadgeCheck size={18} className="text-blue-600" />
+              <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                Verified Artist Applications ({(stats.artistVerificationRequests || []).length})
+              </h2>
+            </div>
+
+            {(stats.artistVerificationRequests || []).length === 0 ? (
+              <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-6 text-center">
+                <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                  No Artist Verification applications yet.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(stats.artistVerificationRequests || []).map((req) => (
+                  <div
+                    key={req.id}
+                    className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile(req.artist.id)}
+                        className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                      >
+                        <Avatar src={req.artist.profilePhoto} alt={req.artist.fullName} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#111111] dark:text-white truncate hover:underline">
+                            {req.artist.fullName} (@{req.artist.nickname})
+                          </p>
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                            Skill: {req.skill} · {formatRelativeTime(req.createdAt)}
+                          </p>
+                        </div>
+                      </button>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                          req.status === 'approved'
+                            ? 'bg-blue-600 text-white'
+                            : req.status === 'rejected'
+                              ? 'bg-red-600 text-white'
+                              : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD]'
+                        }`}
+                      >
+                        {req.status}
+                      </span>
+                    </div>
+
+                    {req.status === 'pending' && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === `am_verify_${req.id}`}
+                          onClick={() => void handleReviewArtistVerify(req.id, 'approve')}
+                          className="flex-1 min-h-[38px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <Check size={14} />
+                          <span>Verify Artist</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === `am_verify_${req.id}`}
+                          onClick={() => void handleReviewArtistVerify(req.id, 'reject')}
+                          className="flex-1 min-h-[38px] rounded-xl border border-red-200 dark:border-red-900 bg-white dark:bg-[#161221] text-red-600 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <X size={14} />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Artist Meet Work Posts Moderation */}
+          <div className="space-y-3 pt-2 border-t border-[#EDE9FE] dark:border-[#2C2342]">
+            <div className="flex items-center gap-2">
+              <Palette size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+              <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                Artist Meet Posts ({(stats.artistPosts || []).length})
+              </h2>
+            </div>
+
+            {(stats.artistPosts || []).length === 0 ? (
+              <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-6 text-center">
+                <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                  No Artist Meet work posts yet.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(stats.artistPosts || []).slice(0, 20).map((post) => (
+                  <div
+                    key={post.id}
+                    className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {post.mediaType === 'photo' && post.mediaUrls[0] ? (
+                        <ProgressiveImage
+                          src={post.mediaUrls[0]}
+                          alt={post.title}
+                          containerClassName="w-12 h-12 rounded-lg shrink-0"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-12 h-12 rounded-lg bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
+                          <Palette size={16} />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                          {post.title} ({post.priceLabel})
+                        </p>
+                        <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                          {post.author.fullName} · {post.skill} · {formatRelativeTime(post.createdAt)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={reviewBusyId === `am_post_${post.id}`}
+                        onClick={() => void handleModerateArtistPost(post.id, 'approve')}
+                        aria-label="Approve post"
+                        className="min-h-[34px] px-2.5 rounded-lg bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Check size={13} />
+                        <span>Approve</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={reviewBusyId === `am_post_${post.id}`}
+                        onClick={() => void handleModerateArtistPost(post.id, 'delete')}
+                        aria-label="Delete post"
+                        className="min-h-[34px] px-2.5 rounded-lg bg-red-600 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 size={13} />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Artist Accounts Control (Turn Off / Enable) */}
+          <div className="space-y-3 pt-2 border-t border-[#EDE9FE] dark:border-[#2C2342]">
+            <div className="flex items-center gap-2">
+              <Power size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+              <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                Artist Accounts ({(stats.artistAccounts || []).length})
+              </h2>
+            </div>
+
+            {(stats.artistAccounts || []).length === 0 ? (
+              <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-6 text-center">
+                <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                  No registered artists yet.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {(stats.artistAccounts || []).map((artist) => (
+                  <div
+                    key={artist.userId}
+                    className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 flex items-center justify-between gap-3"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenProfile(artist.userId)}
+                      className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                    >
+                      <Avatar src={artist.user.profilePhoto} alt={artist.user.fullName} size="sm" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[#111111] dark:text-white flex items-center gap-1 truncate hover:underline">
+                          <span className="truncate">{artist.stageName || artist.user.fullName}</span>
+                          {artist.isVerified && <BadgeCheck size={13} className="text-blue-600 shrink-0" />}
+                        </p>
+                        <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                          {artist.primarySkill || 'Artist'} · {artist.postsCount} posts
+                          {artist.isDisabled ? ' · Turned Off' : ''}
+                        </p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={reviewBusyId === `am_artist_${artist.userId}`}
+                      onClick={() => void handleToggleArtistAccount(artist.userId, !artist.isDisabled)}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-bold cursor-pointer shrink-0 ${
+                        artist.isDisabled
+                          ? 'bg-[#6D28D9] text-white'
+                          : 'border border-red-200 dark:border-red-900 bg-white dark:bg-[#161221] text-red-600'
+                      }`}
+                    >
+                      {artist.isDisabled ? 'Enable Artist' : 'Turn Off Artist'}
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>

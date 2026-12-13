@@ -25,7 +25,13 @@ import type {
   UserStatusGroup,
   UserSummary,
 } from '../types';
-import { fetchWithTimeout } from '../utils/network';
+import {
+  fetchWithTimeout,
+  loadCachedFeed,
+  loadCachedStatuses,
+  saveCachedFeed,
+  saveCachedStatuses,
+} from '../utils/network';
 import { AddStatusModal } from './AddStatusModal';
 import { ArtistMeetPage } from './ArtistMeetPage';
 import { Avatar } from './Avatar';
@@ -42,7 +48,7 @@ import { EventsPage } from './EventsPage';
 import { ExplorePage } from './ExplorePage';
 import { HomePostBox } from './HomePostBox';
 import { MarketplacePage } from './MarketplacePage';
-import { setFeedVideosSuspended } from './MediaViewer';
+import { ProgressiveImage, setFeedVideosSuspended } from './MediaViewer';
 import { NotificationsPage } from './NotificationsPage';
 import { OwnerDashboardPage } from './OwnerDashboardPage';
 import { PhotoViewerModal, type PhotoTarget } from './PhotoViewerModal';
@@ -69,7 +75,7 @@ type SubView =
   | { type: 'settings' }
   | { type: 'edit-profile' }
   | { type: 'blocked-users' }
-  | { type: 'chat'; partner: UserSummary | null; marketItem?: MarketplaceItem | null }
+  | { type: 'chat'; partner: UserSummary | null; chatId?: string | null; marketItem?: MarketplaceItem | null }
   | { type: 'department-group-chat' }
   | { type: 'department-group-info' }
   | { type: 'school-updates' }
@@ -110,13 +116,18 @@ export function HomePage({
     initialLegalPage ? [{ type: 'legal', page: initialLegalPage }] : [],
   );
   const [posts, setPosts] = useState<Post[]>([]);
+  const [hasMorePosts, setHasMorePosts] = useState(false);
+  const [nextCursor, setNextCursor] = useState<number | null>(null);
+  const [loadingMorePosts, setLoadingMorePosts] = useState(false);
   const [sponsoredMarkets, setSponsoredMarkets] = useState<MarketplaceItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [feedError, setFeedError] = useState('');
   const [composerOpen, setComposerOpen] = useState(false);
+  const [editingPost, setEditingPost] = useState<Post | null>(null);
   const [toastMessage, setToastMessage] = useState('');
   const [photoTarget, setPhotoTarget] = useState<PhotoTarget | null>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const [profileRefreshKey, setProfileRefreshKey] = useState(0);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [unreadMessages, setUnreadMessages] = useState(0);
@@ -187,24 +198,27 @@ export function HomePage({
   }, [token]);
 
   useEffect(() => {
-    void fetchUnreadCounts();
+    // Only poll unread counts while on top-level tabs and visible
+    if (currentSubView !== null) return;
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       void fetchUnreadCounts();
-    }, 8000);
+    }, 30000);
     return () => window.clearInterval(interval);
-  }, [fetchUnreadCounts]);
+  }, [fetchUnreadCounts, currentSubView]);
 
-  // Real-time visit tracking, 20s heartbeat, and immediate leave on tab close/unload
+  // Real-time visit tracking (deferred so feed loads first), 60s heartbeat, and leave on unload
   useEffect(() => {
-    fetchWithTimeout(
-      '/api/analytics/visit',
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      },
-      5000,
-    ).catch(() => {});
+    const visitTimer = window.setTimeout(() => {
+      fetchWithTimeout(
+        '/api/analytics/visit',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      ).catch(() => {});
+    }, 1500);
 
     const hb = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
@@ -216,7 +230,7 @@ export function HomePage({
         },
         5000,
       ).catch(() => {});
-    }, 20000);
+    }, 60000);
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -251,6 +265,7 @@ export function HomePage({
     window.addEventListener('beforeunload', handleLeave);
 
     return () => {
+      window.clearTimeout(visitTimer);
       window.clearInterval(hb);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('pagehide', handleLeave);
@@ -265,33 +280,54 @@ export function HomePage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        15000,
       );
       if (!res.ok) return;
       const data = await res.json().catch(() => ({}));
-      setMyStatusGroup((data.myGroup as UserStatusGroup | null) ?? null);
-      setStatusGroups(Array.isArray(data.groups) ? (data.groups as UserStatusGroup[]) : []);
+      const myGrp = (data.myGroup as UserStatusGroup | null) ?? null;
+      const grps = Array.isArray(data.groups) ? (data.groups as UserStatusGroup[]) : [];
+      setMyStatusGroup(myGrp);
+      setStatusGroups(grps);
+      void saveCachedStatuses(user.id, myGrp, grps);
     } catch {
-      // Keep existing statuses on transient network issue / timeout
+      // Keep existing/cached statuses on transient network issue / timeout
     } finally {
       setStatusesLoading(false);
     }
-  }, [token]);
+  }, [token, user.id]);
 
   const fetchFeed = useCallback(
     async (isRefresh = false) => {
-      if (isRefresh) {
-        setRefreshing(true);
+      let hasCachedData = false;
+      if (!isRefresh) {
+        const [cachedFeed, cachedStatuses] = await Promise.all([
+          loadCachedFeed(user.id),
+          loadCachedStatuses<UserStatusGroup>(user.id),
+        ]);
+        if (cachedStatuses) {
+          setMyStatusGroup(cachedStatuses.myGroup);
+          setStatusGroups(cachedStatuses.groups);
+          setStatusesLoading(false);
+        }
+        if (cachedFeed && cachedFeed.posts.length > 0) {
+          hasCachedData = true;
+          setPosts(cachedFeed.posts);
+          setHasMorePosts(cachedFeed.hasMore);
+          setNextCursor(cachedFeed.nextCursor);
+          setLoading(false);
+        } else {
+          setLoading(true);
+        }
       } else {
-        setLoading(true);
+        setRefreshing(true);
       }
       setFeedError('');
 
-      // Load statuses and sponsored markets independently so nothing blocks posts
+      // Load statuses, unread counts, and sponsored markets independently so nothing blocks posts
       void fetchStatuses();
       void fetchUnreadCounts();
       fetchWithTimeout(
-        '/api/marketplace?sponsoredOnly=1',
+        '/api/marketplace?sponsoredOnly=1&limit=10',
         { headers: { Authorization: `Bearer ${token}` } },
         5000,
       )
@@ -307,33 +343,93 @@ export function HomePage({
 
       try {
         const res = await fetchWithTimeout(
-          '/api/posts',
+          '/api/posts?limit=10',
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          5000,
+          15000,
         );
 
         if (!res.ok) {
-          setFeedError('Could not load campus feed. Tap Retry.');
+          if (!hasCachedData || isRefresh) {
+            setFeedError('Could not load campus feed. Tap to retry.');
+          }
           return;
         }
 
         const data = await res.json().catch(() => ({ posts: [] }));
-        setPosts(Array.isArray(data.posts) ? (data.posts as Post[]) : []);
+        const freshPosts = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+        const more = Boolean(data.hasMore);
+        const cursor = typeof data.nextCursor === 'number' ? data.nextCursor : null;
+        setPosts(freshPosts);
+        setHasMorePosts(more);
+        setNextCursor(cursor);
+        void saveCachedFeed(user.id, freshPosts, more, cursor);
       } catch {
-        setFeedError('Could not load campus feed. Tap Retry.');
+        if (!hasCachedData || isRefresh) {
+          setFeedError('Loading took too long. Tap to retry.');
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [token, fetchStatuses, fetchUnreadCounts],
+    [token, user.id, fetchStatuses, fetchUnreadCounts],
   );
+
+  const loadMoreFeedPosts = useCallback(async () => {
+    if (loadingMorePosts || !hasMorePosts || !nextCursor) return;
+    setLoadingMorePosts(true);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/posts?limit=10&before=${encodeURIComponent(String(nextCursor))}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        15000,
+      );
+      if (!res.ok) {
+        setFeedError('Could not load more posts. Tap to retry.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      const olderPosts = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+      const more = Boolean(data.hasMore);
+      const cursor = typeof data.nextCursor === 'number' ? data.nextCursor : null;
+      setPosts((prev) => {
+        const existingIds = new Set(prev.map((p) => p.id));
+        const uniqueOlder = olderPosts.filter((p) => !existingIds.has(p.id));
+        return [...prev, ...uniqueOlder];
+      });
+      setHasMorePosts(more);
+      setNextCursor(cursor);
+    } catch {
+      setFeedError('Could not load more posts. Tap to retry.');
+    } finally {
+      setLoadingMorePosts(false);
+    }
+  }, [loadingMorePosts, hasMorePosts, nextCursor, token]);
 
   useEffect(() => {
     void fetchFeed(false);
   }, [fetchFeed]);
+
+  // Auto-load next 10 posts when scrolling near the bottom of Home Feed
+  useEffect(() => {
+    if (activeTab !== 'home' || currentSubView !== null || !hasMorePosts || loading) return;
+    const el = loadMoreSentinelRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadMoreFeedPosts();
+        }
+      },
+      { rootMargin: '250px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [activeTab, currentSubView, hasMorePosts, loading, loadMoreFeedPosts]);
 
   // Pause feed videos immediately when modals open
   useEffect(() => {
@@ -447,6 +543,40 @@ export function HomePage({
     setSubViewStack([{ type: 'chat', partner: null }]);
   }
 
+  async function openDirectChat(partner: UserSummary, marketItem?: MarketplaceItem | null) {
+    if (!partner?.id) return;
+    const pair = [user.id, partner.id].sort();
+    let chatId = `${pair[0]}__${pair[1]}`;
+    let resolvedPartner = partner;
+    try {
+      const res = await fetchWithTimeout(
+        `/api/messages/room/${encodeURIComponent(partner.id)}`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        15000,
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (typeof data.chatRoomId === 'string' && data.chatRoomId) {
+          chatId = data.chatRoomId;
+        }
+        if (data.partner) {
+          resolvedPartner = data.partner as UserSummary;
+        }
+      }
+    } catch {
+      // Fall back to deterministic room ID so chat still opens cleanly
+    }
+    pushSubView({
+      type: 'chat',
+      partner: resolvedPartner,
+      chatId,
+      marketItem: marketItem ?? null,
+    });
+  }
+
   function openNotificationsPage() {
     if (currentSubView?.type === 'notifications') return;
     resetLegalUrlIfNeeded();
@@ -530,9 +660,26 @@ export function HomePage({
     fetchFeed(true);
   }
 
-  function handlePostUpdated(postId: string, caption: string) {
-    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, caption } : p)));
+  function handlePostUpdated(updatedPost: Post) {
+    setPosts((prev) => prev.map((p) => (p.id === updatedPost.id ? updatedPost : p)));
     setProfileRefreshKey((k) => k + 1);
+    showToast('Post updated.');
+  }
+
+  function handlePostPinned(postId: string, isPinned: boolean) {
+    setPosts((prev) => {
+      const now = Date.now();
+      const updated = prev.map((p) =>
+        p.id === postId ? { ...p, isPinned, pinnedAt: isPinned ? now : null } : p,
+      );
+      return [...updated].sort((a, b) => {
+        const aPin = a.isPinned ? 1 : 0;
+        const bPin = b.isPinned ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        if (aPin && bPin) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
+        return b.createdAt - a.createdAt;
+      });
+    });
   }
 
   function handlePostDeleted(postId: string) {
@@ -588,7 +735,7 @@ export function HomePage({
             refreshKey={profileRefreshKey}
             onBack={popSubView}
             onOpenSettings={() => pushSubView({ type: 'settings' })}
-            onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
+            onOpenChat={(partner) => void openDirectChat(partner)}
             onOpenProfile={openUserProfile}
             onOpenPhoto={setPhotoTarget}
             onShareToast={showToast}
@@ -655,6 +802,7 @@ export function HomePage({
             currentUser={user}
             token={token}
             initialPartner={currentSubView.partner}
+            initialChatId={currentSubView.chatId ?? null}
             initialMarketItem={currentSubView.marketItem ?? null}
             canGoBack
             onBack={popSubView}
@@ -729,9 +877,7 @@ export function HomePage({
             initialItemId={currentSubView.itemId ?? null}
             onBack={popSubView}
             onOpenProfile={openUserProfile}
-            onOpenChat={(partner, marketItem) =>
-              pushSubView({ type: 'chat', partner, marketItem: marketItem ?? null })
-            }
+            onOpenChat={(partner, marketItem) => void openDirectChat(partner, marketItem ?? null)}
             onShareToast={showToast}
           />
         );
@@ -743,7 +889,7 @@ export function HomePage({
             token={token}
             onBack={popSubView}
             onOpenProfile={openUserProfile}
-            onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
+            onOpenChat={(partner) => void openDirectChat(partner)}
             onOpenMarketItem={(itemId) => pushSubView({ type: 'marketplace', itemId })}
             onShareToast={showToast}
           />
@@ -781,7 +927,7 @@ export function HomePage({
             initialArtistId={currentSubView.artistId ?? null}
             onBack={popSubView}
             onOpenProfile={openUserProfile}
-            onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
+            onOpenChat={(partner) => void openDirectChat(partner)}
             onShareToast={showToast}
           />
         );
@@ -795,7 +941,7 @@ export function HomePage({
             onNotificationsCleared={() => setUnreadNotifications(0)}
             onOpenProfile={openUserProfile}
             onOpenPost={(postId) => pushSubView({ type: 'post', postId })}
-            onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
+            onOpenChat={(partner) => void openDirectChat(partner)}
             onOpenGroupChat={() => pushSubView({ type: 'department-group-chat' })}
             onOpenSchoolUpdates={() => pushSubView({ type: 'school-updates' })}
             onOpenEvent={(eventId) => pushSubView({ type: 'events', eventId })}
@@ -836,7 +982,7 @@ export function HomePage({
           refreshKey={profileRefreshKey}
           onBack={() => selectTab('home')}
           onOpenSettings={() => pushSubView({ type: 'settings' })}
-          onOpenChat={(partner) => pushSubView({ type: 'chat', partner })}
+          onOpenChat={(partner) => void openDirectChat(partner)}
           onOpenProfile={openUserProfile}
           onOpenPhoto={setPhotoTarget}
           onShareToast={showToast}
@@ -1040,9 +1186,10 @@ export function HomePage({
                 >
                   <div className="relative h-28 bg-zinc-900">
                     {item.mediaType === 'photo' && item.mediaUrls[0] ? (
-                      <img
+                      <ProgressiveImage
                         src={item.mediaUrls[0]}
                         alt={item.title}
+                        containerClassName="w-full h-full"
                         className="w-full h-full object-cover"
                       />
                     ) : (
@@ -1095,6 +1242,20 @@ export function HomePage({
               Loading campus feed...
             </p>
           </div>
+        ) : posts.length === 0 && feedError ? (
+          <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-6 py-12 text-center space-y-3">
+            <p className="font-display text-base font-semibold text-zinc-900 dark:text-white">
+              Tap to retry
+            </p>
+            <button
+              type="button"
+              onClick={() => fetchFeed(false)}
+              className="min-h-[44px] px-5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <RefreshCw size={16} />
+              <span>Retry</span>
+            </button>
+          </div>
         ) : posts.length === 0 ? (
           <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-6 py-14 text-center">
             <p className="font-display text-base font-semibold text-zinc-900 dark:text-white">
@@ -1122,10 +1283,25 @@ export function HomePage({
                 onCommentAdded={handleCommentAdded}
                 onPostUpdated={handlePostUpdated}
                 onPostDeleted={handlePostDeleted}
+                onPostPinned={handlePostPinned}
+                onRequestEdit={(p) => setEditingPost(p)}
                 onShareToast={showToast}
                 onOpenProfile={openUserProfile}
               />
             ))}
+
+            {hasMorePosts && (
+              <div ref={loadMoreSentinelRef} className="py-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => void loadMoreFeedPosts()}
+                  disabled={loadingMorePosts}
+                  className="min-h-[44px] px-5 rounded-xl bg-white dark:bg-[#14121B] border border-[#DDD6FE] dark:border-[#2E2544] text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#FAF8FF] dark:hover:bg-[#1B1628] disabled:opacity-60 cursor-pointer"
+                >
+                  {loadingMorePosts ? 'Loading more posts...' : 'Load more posts'}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1469,12 +1645,17 @@ export function HomePage({
         </div>
       )}
 
-      {/* Create Post Modal */}
+      {/* Create / Edit Post Modal */}
       <CreatePostModal
-        isOpen={composerOpen}
+        isOpen={composerOpen || Boolean(editingPost)}
         token={token}
-        onClose={() => setComposerOpen(false)}
+        editingPost={editingPost}
+        onClose={() => {
+          setComposerOpen(false);
+          setEditingPost(null);
+        }}
         onCreated={handlePostCreated}
+        onUpdated={handlePostUpdated}
       />
 
       {/* Add 24h Status Modal */}

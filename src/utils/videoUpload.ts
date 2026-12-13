@@ -123,9 +123,10 @@ export async function uploadFormDataWithProgress<T = Record<string, unknown>>(pa
   url: string;
   token: string;
   formData: FormData;
+  method?: 'POST' | 'PATCH' | 'PUT';
   onProgress?: (percent: number) => void;
 }): Promise<UploadProgressResponse<T>> {
-  const { url, token, formData, onProgress } = params;
+  const { url, token, formData, method = 'POST', onProgress } = params;
 
   if (url.startsWith('/api/')) {
     let pct = 12;
@@ -137,7 +138,7 @@ export async function uploadFormDataWithProgress<T = Record<string, unknown>>(pa
 
     try {
       const res = await handleSupabaseApiRequest(url, {
-        method: 'POST',
+        method,
         headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
@@ -155,7 +156,7 @@ export async function uploadFormDataWithProgress<T = Record<string, unknown>>(pa
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', url, true);
+    xhr.open(method, url, true);
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
     if (onProgress) {

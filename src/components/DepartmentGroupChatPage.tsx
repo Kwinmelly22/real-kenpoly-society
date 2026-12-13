@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, CheckCheck, Clock, RefreshCw, Users } from 'lucide-react';
 import type {
   DepartmentGroupMessage,
@@ -8,13 +8,27 @@ import type {
 import {
   fetchWithTimeout,
   loadCachedGroup,
+  loadCachedGroupMessages,
   saveCachedGroup,
+  saveCachedGroupMessages,
 } from '../utils/network';
 import { formatClockTime } from '../utils/time';
 import { uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
-import { ChatComposer, VoiceNotePlayer } from './ChatMedia';
-import { FullscreenMediaModal, PostVideoPlayer, SwipeablePhotoGallery } from './MediaViewer';
+import {
+  ChatComposer,
+  MessageActionModal,
+  MessageDeleteConfirmModal,
+  MessageEditBar,
+  MessageReplyBar,
+  VoiceNotePlayer,
+} from './ChatMedia';
+import {
+  FullscreenMediaModal,
+  PostVideoPlayer,
+  ProgressiveImage,
+  SwipeablePhotoGallery,
+} from './MediaViewer';
 
 interface DepartmentGroupChatPageProps {
   currentUser: User;
@@ -33,13 +47,30 @@ export function DepartmentGroupChatPage({
 }: DepartmentGroupChatPageProps) {
   const [group, setGroup] = useState<DepartmentGroupSummary | null>(null);
   const [messages, setMessages] = useState<DepartmentGroupMessage[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [oldestCursor, setOldestCursor] = useState<number | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [viewerImages, setViewerImages] = useState<string[] | null>(null);
   const [viewerIndex, setViewerIndex] = useState(0);
+  const [actionMessage, setActionMessage] = useState<DepartmentGroupMessage | null>(null);
+  const [replyingToMsg, setReplyingToMsg] = useState<DepartmentGroupMessage | null>(null);
+  const [editingMsg, setEditingMsg] = useState<DepartmentGroupMessage | null>(null);
+  const [editMsgBusy, setEditMsgBusy] = useState(false);
+  const [confirmDeleteMsg, setConfirmDeleteMsg] = useState<DepartmentGroupMessage | null>(null);
+  const [deleteMsgBusy, setDeleteMsgBusy] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const prevCountRef = useRef<number>(0);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const scrollActionRef = useRef<'bottom' | 'preserve' | 'none'>('none');
+  const prevScrollHeightRef = useRef<number>(0);
+  const prevScrollTopRef = useRef<number>(0);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const messagesLengthRef = useRef(0);
+  messagesLengthRef.current = messages.length;
+  const groupKey = `${currentUser.department}::${currentUser.level}`;
 
   useEffect(() => {
     void loadCachedGroup(currentUser.id).then((cached) => {
@@ -52,69 +83,278 @@ export function DepartmentGroupChatPage({
         setGroup(cached);
       }
     });
-  }, [currentUser.department, currentUser.departmentUnlocked, currentUser.id, currentUser.level]);
+    void loadCachedGroupMessages<DepartmentGroupMessage>(currentUser.id, groupKey).then(
+      (cachedMsgs) => {
+        if (cachedMsgs && cachedMsgs.messages.length > 0 && !currentUser.departmentUnlocked) {
+          if (cachedMsgs.group) setGroup(cachedMsgs.group);
+          scrollActionRef.current = 'bottom';
+          setMessages(cachedMsgs.messages);
+          setHasMoreMessages(Boolean(cachedMsgs.hasMore));
+          setOldestCursor(cachedMsgs.oldestCursor ?? null);
+          setLoading(false);
+        }
+      },
+    );
+  }, [currentUser.department, currentUser.departmentUnlocked, currentUser.id, currentUser.level, groupKey]);
 
   const loadMessages = useCallback(
     async (silent = false) => {
-      if (!silent) setLoading(true);
+      if (!silent && messagesLengthRef.current === 0) {
+        setLoading(true);
+      }
       try {
         const res = await fetchWithTimeout(
-          '/api/department-group/messages',
+          '/api/department-group/messages?limit=30',
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          8000,
+          15000,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           if (!silent) {
-            setError(typeof data.error === 'string' ? data.error : 'No group yet');
+            setError(typeof data.error === 'string' ? data.error : 'Could not load group chat. Tap to retry.');
           }
           return;
         }
         setError('');
+        let nextGroup: DepartmentGroupSummary | null = null;
         if (data.group) {
-          const nextGroup = data.group as DepartmentGroupSummary;
+          nextGroup = data.group as DepartmentGroupSummary;
           setGroup(nextGroup);
           void saveCachedGroup(currentUser.id, nextGroup);
         }
         const serverMessages = Array.isArray(data.messages)
           ? (data.messages as DepartmentGroupMessage[])
           : [];
-        setMessages((prev) => {
-          const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
-          return [...serverMessages, ...pendingLocal];
-        });
+        const more = Boolean(data.hasMore);
+        const cursor = typeof data.oldestCursor === 'number' ? data.oldestCursor : null;
+
+        if (!silent) {
+          setHasMoreMessages(more);
+          setOldestCursor(cursor);
+          scrollActionRef.current = 'bottom';
+          setMessages((prev) => {
+            const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
+            return [...serverMessages, ...pendingLocal];
+          });
+        } else {
+          const el = containerRef.current;
+          const nearBottom = el ? el.scrollHeight - el.scrollTop - el.clientHeight < 140 : true;
+          setMessages((prev) => {
+            const serverIds = new Set(serverMessages.map((m) => m.id));
+            const minServerTs = serverMessages[0]?.createdAt ?? Number.MAX_SAFE_INTEGER;
+            const olderLoaded = prev.filter(
+              (m) =>
+                m.deliveryStatus !== 'sending' &&
+                !serverIds.has(m.id) &&
+                m.createdAt < minServerTs,
+            );
+            const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
+            const next = [...olderLoaded, ...serverMessages, ...pendingLocal];
+            if (next.length > prev.length && nearBottom) {
+              scrollActionRef.current = 'bottom';
+            }
+            return next;
+          });
+        }
+
+        void saveCachedGroupMessages(
+          currentUser.id,
+          nextGroup?.groupKey || groupKey,
+          nextGroup,
+          serverMessages,
+          more,
+          cursor,
+        );
       } catch (err) {
         if (!silent) {
           setError(
-            err instanceof Error ? err.message : 'Network error. Could not load group chat.',
+            err instanceof Error
+              ? `${err.message} Tap to retry.`
+              : 'Network error. Could not load group chat. Tap to retry.',
           );
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [currentUser.id, token],
+    [currentUser.id, groupKey, token],
   );
+
+  const loadOlderMessages = useCallback(async () => {
+    if (loadingOlder || !hasMoreMessages || !oldestCursor) return;
+    const el = containerRef.current;
+    if (el) {
+      prevScrollHeightRef.current = el.scrollHeight;
+      prevScrollTopRef.current = el.scrollTop;
+    }
+    setLoadingOlder(true);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/department-group/messages?limit=30&before=${oldestCursor}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        15000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const olderMsgs = Array.isArray(data.messages)
+        ? (data.messages as DepartmentGroupMessage[])
+        : [];
+      setHasMoreMessages(Boolean(data.hasMore));
+      setOldestCursor(typeof data.oldestCursor === 'number' ? data.oldestCursor : null);
+      if (olderMsgs.length > 0) {
+        scrollActionRef.current = 'preserve';
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          return [...olderMsgs.filter((m) => !seen.has(m.id)), ...prev];
+        });
+      }
+    } catch {
+      // Non-blocking older fetch
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [hasMoreMessages, loadingOlder, oldestCursor, token]);
 
   useEffect(() => {
     void loadMessages(false);
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       void loadMessages(true);
-    }, 3500);
+    }, 4000);
     return () => window.clearInterval(interval);
-  }, [loadMessages]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser.id, token]);
 
-  useEffect(() => {
-    if (messages.length !== prevCountRef.current) {
-      prevCountRef.current = messages.length;
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  useLayoutEffect(() => {
+    const action = scrollActionRef.current;
+    if (action === 'none') return;
+    scrollActionRef.current = 'none';
+    if (action === 'preserve') {
+      const el = containerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight - prevScrollHeightRef.current + prevScrollTopRef.current;
+      }
+      return;
     }
-  }, [messages.length]);
+    if (action === 'bottom') {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
+  }, [messages]);
+
+  function startBubblePress(msg: DepartmentGroupMessage, clientX: number, clientY: number) {
+    if (msg.isDeleted || msg.deliveryStatus === 'sending') return;
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+    }
+    longPressStartRef.current = { x: clientX, y: clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      setActionMessage(msg);
+    }, 450);
+  }
+
+  function moveBubblePress(clientX: number, clientY: number) {
+    if (!longPressStartRef.current || longPressTimerRef.current === null) return;
+    const dx = Math.abs(clientX - longPressStartRef.current.x);
+    const dy = Math.abs(clientY - longPressStartRef.current.y);
+    if (dx > 10 || dy > 10) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }
+
+  function cancelBubblePress() {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  }
+
+  async function handleSaveEditMessage(nextText: string) {
+    if (!editingMsg || editMsgBusy) return;
+    setEditMsgBusy(true);
+    setError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/department-group/messages/${encodeURIComponent(editingMsg.id)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ content: nextText }),
+        },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.message) {
+        setError(typeof data.error === 'string' ? data.error : 'Could not edit message.');
+        return;
+      }
+      const updated: DepartmentGroupMessage = {
+        ...(data.message as DepartmentGroupMessage),
+        deliveryStatus: 'delivered',
+      };
+      setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setEditingMsg(null);
+    } catch {
+      setError('Network error. Could not edit message.');
+    } finally {
+      setEditMsgBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteMessage() {
+    if (!confirmDeleteMsg || deleteMsgBusy) return;
+    setDeleteMsgBusy(true);
+    setError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/department-group/messages/${encodeURIComponent(confirmDeleteMsg.id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(typeof data.error === 'string' ? data.error : 'Could not delete message.');
+        return;
+      }
+      const deletedId = confirmDeleteMsg.id;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === deletedId
+            ? {
+                ...(data.message ? (data.message as DepartmentGroupMessage) : m),
+                content: 'This message was deleted',
+                type: 'text',
+                mediaUrl: null,
+                mediaUrls: [],
+                isDeleted: true,
+                deliveryStatus: 'delivered',
+              }
+            : m,
+        ),
+      );
+      setConfirmDeleteMsg(null);
+    } catch {
+      setError('Network error. Could not delete message.');
+    } finally {
+      setDeleteMsgBusy(false);
+    }
+  }
 
   async function handleSendText(text: string) {
+    const replySnapshot = replyingToMsg;
+    setReplyingToMsg(null);
     const tempId = `temp-${Date.now()}-${Math.random()}`;
     const optimistic: DepartmentGroupMessage = {
       id: tempId,
@@ -127,6 +367,15 @@ export function DepartmentGroupChatPage({
       durationSeconds: null,
       deliveryStatus: 'sending',
       createdAt: Date.now(),
+      replyTo: replySnapshot
+        ? {
+            id: replySnapshot.id,
+            senderId: replySnapshot.senderId,
+            senderName: replySnapshot.sender.fullName,
+            type: replySnapshot.type,
+            content: replySnapshot.content || 'Media message',
+          }
+        : null,
       sender: {
         id: currentUser.id,
         fullName: currentUser.fullName,
@@ -137,6 +386,7 @@ export function DepartmentGroupChatPage({
         isOwner: currentUser.isOwner,
       },
     };
+    scrollActionRef.current = 'bottom';
     setMessages((prev) => [...prev, optimistic]);
     setError('');
 
@@ -149,9 +399,13 @@ export function DepartmentGroupChatPage({
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ type: 'text', content: text }),
+          body: JSON.stringify({
+            type: 'text',
+            content: text,
+            replyToMessageId: replySnapshot?.id ?? null,
+          }),
         },
-        8000,
+        5000,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.message) {
@@ -178,6 +432,8 @@ export function DepartmentGroupChatPage({
     durationSeconds?: number;
     onProgress?: (percent: number) => void;
   }) {
+    const replySnapshot = replyingToMsg;
+    setReplyingToMsg(null);
     const tempId = `temp-${Date.now()}-${Math.random()}`;
     const localPreviewUrls = params.files.map((f) => URL.createObjectURL(f));
     const optimistic: DepartmentGroupMessage = {
@@ -191,6 +447,15 @@ export function DepartmentGroupChatPage({
       durationSeconds: params.durationSeconds ?? null,
       deliveryStatus: 'sending',
       createdAt: Date.now(),
+      replyTo: replySnapshot
+        ? {
+            id: replySnapshot.id,
+            senderId: replySnapshot.senderId,
+            senderName: replySnapshot.sender.fullName,
+            type: replySnapshot.type,
+            content: replySnapshot.content || 'Media message',
+          }
+        : null,
       sender: {
         id: currentUser.id,
         fullName: currentUser.fullName,
@@ -201,6 +466,7 @@ export function DepartmentGroupChatPage({
         isOwner: currentUser.isOwner,
       },
     };
+    scrollActionRef.current = 'bottom';
     setMessages((prev) => [...prev, optimistic]);
     setError('');
 
@@ -208,6 +474,7 @@ export function DepartmentGroupChatPage({
       const formData = new FormData();
       formData.append('type', params.type);
       if (params.caption) formData.append('content', params.caption);
+      if (replySnapshot?.id) formData.append('replyToMessageId', replySnapshot.id);
       if (typeof params.durationSeconds === 'number') {
         if (params.type === 'video') {
           formData.append('videoDurationSeconds', String(params.durationSeconds));
@@ -273,7 +540,7 @@ export function DepartmentGroupChatPage({
           className="flex-1 min-w-0 flex items-center gap-3 text-left rounded-xl py-1 px-1 hover:bg-[#FAF8FF] dark:hover:bg-[#1E1730] transition-colors cursor-pointer"
         >
           {group?.groupPhoto ? (
-            <img
+            <ProgressiveImage
               src={group.groupPhoto}
               alt={groupTitle}
               className="w-11 h-11 rounded-full object-cover border border-[#DDD6FE] dark:border-[#34294D] shrink-0"
@@ -296,8 +563,28 @@ export function DepartmentGroupChatPage({
       </div>
 
       {/* Messages Canvas (Newest at Bottom) */}
-      <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#FAF8FF] dark:bg-[#0D0B14]">
-        {loading ? (
+      <div
+        ref={containerRef}
+        onScroll={(e) => {
+          if (e.currentTarget.scrollTop < 60 && hasMoreMessages && !loadingOlder && !loading) {
+            void loadOlderMessages();
+          }
+        }}
+        className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#FAF8FF] dark:bg-[#0D0B14]"
+      >
+        {hasMoreMessages && !loading && (
+          <div className="text-center pb-1">
+            <button
+              type="button"
+              disabled={loadingOlder}
+              onClick={() => void loadOlderMessages()}
+              className="min-h-[34px] px-4 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
+            >
+              {loadingOlder ? 'Loading older...' : 'Load older messages'}
+            </button>
+          </div>
+        )}
+        {loading && messages.length === 0 ? (
           <p className="py-10 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
             Loading group chat...
           </p>
@@ -354,7 +641,16 @@ export function DepartmentGroupChatPage({
                 )}
 
                 <div
-                  className={`max-w-[78%] rounded-2xl px-3.5 py-2.5 text-sm break-words shadow-xs ${
+                  onPointerDown={(e) => startBubblePress(m, e.clientX, e.clientY)}
+                  onPointerMove={(e) => moveBubblePress(e.clientX, e.clientY)}
+                  onPointerUp={cancelBubblePress}
+                  onPointerCancel={cancelBubblePress}
+                  onContextMenu={(e) => {
+                    if (m.isDeleted || m.deliveryStatus === 'sending') return;
+                    e.preventDefault();
+                    setActionMessage(m);
+                  }}
+                  className={`max-w-[78%] rounded-2xl px-3.5 py-2.5 text-sm break-words shadow-xs select-none ${
                     mine
                       ? 'bg-[#6D28D9] text-white rounded-br-xs'
                       : 'bg-white dark:bg-[#27272A] text-[#111111] dark:text-white border border-[#EDE9FE] dark:border-[#3F3F46] rounded-bl-xs'
@@ -371,51 +667,71 @@ export function DepartmentGroupChatPage({
                     <span>{mine ? currentUser.fullName : m.sender.fullName}</span>
                   </button>
 
-                  {/* Media Content */}
-                  {photoList.length > 0 && (
-                    <div className="mb-1.5">
-                      <SwipeablePhotoGallery
-                        images={photoList}
-                        altPrefix={m.content || 'Group chat photo'}
-                        compact
-                        roundedClass="rounded-xl"
-                        onOpenFullscreen={(idx) => {
-                          setViewerImages(photoList);
-                          setViewerIndex(idx);
-                        }}
-                      />
-                    </div>
+                  {m.isDeleted ? (
+                    <p className="italic opacity-80">This message was deleted</p>
+                  ) : (
+                    <>
+                      {m.replyTo && (
+                        <div
+                          className={`mb-2 pl-2.5 border-l-2 rounded-r-lg py-1 pr-2 text-xs ${
+                            mine
+                              ? 'border-white/75 bg-white/15 text-white'
+                              : 'border-[#6D28D9] dark:border-[#A78BFA] bg-[#FAF8FF] dark:bg-[#1E182D] text-[#4B4458] dark:text-[#D0C7E2]'
+                          }`}
+                        >
+                          <p className="font-bold text-[11px] truncate">{m.replyTo.senderName}</p>
+                          <p className="truncate opacity-90">{m.replyTo.content}</p>
+                        </div>
+                      )}
+
+                      {/* Media Content */}
+                      {photoList.length > 0 && (
+                        <div className="mb-1.5">
+                          <SwipeablePhotoGallery
+                            images={photoList}
+                            altPrefix={m.content || 'Group chat photo'}
+                            compact
+                            roundedClass="rounded-xl"
+                            onOpenFullscreen={(idx) => {
+                              setViewerImages(photoList);
+                              setViewerIndex(idx);
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      {m.type === 'video' && m.mediaUrl && (
+                        <div className="mb-1.5">
+                          <PostVideoPlayer
+                            src={m.mediaUrl}
+                            compact
+                            roundedClass="rounded-xl"
+                            isUploading={m.deliveryStatus === 'sending'}
+                          />
+                        </div>
+                      )}
+
+                      {m.type === 'voice' && m.mediaUrl && (
+                        <VoiceNotePlayer
+                          src={m.mediaUrl}
+                          durationSeconds={m.durationSeconds}
+                          isMine={mine}
+                        />
+                      )}
+
+                      {m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>}
+                    </>
                   )}
 
-                  {m.type === 'video' && m.mediaUrl && (
-                    <div className="mb-1.5">
-                      <PostVideoPlayer
-                        src={m.mediaUrl}
-                        compact
-                        roundedClass="rounded-xl"
-                        isUploading={m.deliveryStatus === 'sending'}
-                      />
-                    </div>
-                  )}
-
-                  {m.type === 'voice' && m.mediaUrl && (
-                    <VoiceNotePlayer
-                      src={m.mediaUrl}
-                      durationSeconds={m.durationSeconds}
-                      isMine={mine}
-                    />
-                  )}
-
-                  {m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>}
-
-                  {/* Time + Delivery state */}
+                  {/* Time + Edited + Delivery state */}
                   <div
                     className={`mt-1 flex items-center justify-end gap-1.5 text-[10px] tabular-nums ${
                       mine ? 'text-[#EDE9FE]' : 'text-[#5B4B75] dark:text-zinc-300'
                     }`}
                   >
+                    {m.editedAt && !m.isDeleted && <span>Edited ·</span>}
                     <span>{formatClockTime(m.createdAt)}</span>
-                    {mine && (
+                    {mine && !m.isDeleted && (
                       <span className="inline-flex items-center gap-0.5">
                         {m.deliveryStatus === 'sending' ? (
                           <>
@@ -456,12 +772,69 @@ export function DepartmentGroupChatPage({
         </p>
       )}
 
-      {/* WhatsApp-style Composer */}
-      <ChatComposer
-        placeholder={`Message ${groupTitle}...`}
-        disabled={Boolean(error && messages.length === 0)}
-        onSendText={handleSendText}
-        onSendMedia={handleSendMedia}
+      {/* WhatsApp-style Composer OR Edit Bar */}
+      {editingMsg ? (
+        <MessageEditBar
+          initialText={editingMsg.content}
+          busy={editMsgBusy}
+          onCancel={() => setEditingMsg(null)}
+          onSave={handleSaveEditMessage}
+        />
+      ) : (
+        <>
+          {replyingToMsg && (
+            <MessageReplyBar
+              senderName={replyingToMsg.sender.fullName}
+              previewText={replyingToMsg.content || 'Media message'}
+              onCancel={() => setReplyingToMsg(null)}
+            />
+          )}
+          <ChatComposer
+            placeholder={`Message ${groupTitle}...`}
+            disabled={Boolean(error && messages.length === 0)}
+            onSendText={handleSendText}
+            onSendMedia={handleSendMedia}
+          />
+        </>
+      )}
+
+      <MessageActionModal
+        isOpen={Boolean(actionMessage)}
+        previewText={actionMessage?.content || 'Media message'}
+        canEdit={Boolean(
+          actionMessage &&
+            actionMessage.senderId === currentUser.id &&
+            !actionMessage.isDeleted &&
+            actionMessage.type === 'text',
+        )}
+        canDelete={Boolean(
+          actionMessage &&
+            !actionMessage.isDeleted &&
+            (actionMessage.senderId === currentUser.id || currentUser.isOwner),
+        )}
+        onClose={() => setActionMessage(null)}
+        onReply={() => {
+          if (actionMessage) {
+            setEditingMsg(null);
+            setReplyingToMsg(actionMessage);
+          }
+        }}
+        onEdit={() => {
+          if (actionMessage) {
+            setReplyingToMsg(null);
+            setEditingMsg(actionMessage);
+          }
+        }}
+        onDelete={() => {
+          if (actionMessage) setConfirmDeleteMsg(actionMessage);
+        }}
+      />
+
+      <MessageDeleteConfirmModal
+        isOpen={Boolean(confirmDeleteMsg)}
+        busy={deleteMsgBusy}
+        onCancel={() => setConfirmDeleteMsg(null)}
+        onConfirm={() => void handleConfirmDeleteMessage()}
       />
 
       <FullscreenMediaModal

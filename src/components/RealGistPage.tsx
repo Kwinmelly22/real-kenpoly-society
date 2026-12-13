@@ -27,6 +27,9 @@ export function RealGistPage({
 }: RealGistPageProps) {
   const [posts, setPosts] = useState<RealGistPost[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [oldestCursor, setOldestCursor] = useState<string | null>(null);
   const [error, setError] = useState('');
 
   // Text-only composer
@@ -45,22 +48,50 @@ export function RealGistPage({
     setError('');
     try {
       const res = await fetchWithTimeout(
-        '/api/real-gist',
+        '/api/real-gist?limit=10',
         { headers: { Authorization: `Bearer ${token}` } },
         5000,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setError(data.error || 'Could not load Real Gist.');
+        setError(data.error ? `${data.error} Tap to retry.` : 'Could not load Real Gist. Tap to retry.');
         return;
       }
       setPosts(Array.isArray(data.posts) ? (data.posts as RealGistPost[]) : []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not connect to load Real Gist.');
+      setHasMore(Boolean(data.hasMore));
+      setOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+    } catch {
+      setError('Could not load Real Gist. Tap to retry.');
     } finally {
       setLoading(false);
     }
   }, [token]);
+
+  async function loadMorePosts() {
+    if (loadingMore || !hasMore || !oldestCursor) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/real-gist?limit=10&before=${encodeURIComponent(oldestCursor)}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        5000,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const incoming = Array.isArray(data.posts) ? (data.posts as RealGistPost[]) : [];
+      setPosts((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const unique = incoming.filter((p) => !seen.has(p.id));
+        return [...prev, ...unique];
+      });
+      setHasMore(Boolean(data.hasMore));
+      setOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+    } catch {
+      // Ignore transient pagination errors
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   useEffect(() => {
     loadPosts();
@@ -215,7 +246,7 @@ export function RealGistPage({
               value={content}
               onChange={(e) => setContent(e.target.value)}
               placeholder="Share real gist around Kenpoly (text only)..."
-              className="flex-1 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-sm text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+              className="flex-1 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
             />
           </div>
 
@@ -438,7 +469,7 @@ export function RealGistPage({
                           }))
                         }
                         placeholder="Write a comment..."
-                        className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-xs text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                        className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                       />
                       <button
                         type="submit"
@@ -454,6 +485,19 @@ export function RealGistPage({
               </article>
             );
           })}
+
+          {hasMore && (
+            <div className="pt-1 flex justify-center">
+              <button
+                type="button"
+                onClick={loadMorePosts}
+                disabled={loadingMore}
+                className="min-h-[44px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] disabled:opacity-50 cursor-pointer"
+              >
+                {loadingMore ? 'Loading...' : 'Load older gist'}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

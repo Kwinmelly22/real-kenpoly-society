@@ -35,9 +35,11 @@ export function Avatar({ src, alt, size = 'md', onClick, className = '' }: Avata
       <img
         src={src}
         alt={alt}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className={`${SIZE_CLASSES[size]} rounded-full object-cover ring-1 ring-black/10 dark:ring-white/15 bg-zinc-100 dark:bg-[#1C1926] shrink-0 ${className}`}
+        className={`${SIZE_CLASSES[size]} rounded-full object-cover ring-1 ring-black/10 dark:ring-white/15 bg-[#EFE9FE] dark:bg-[#1C1926] shrink-0 ${className}`}
       />
     ) : (
       <div

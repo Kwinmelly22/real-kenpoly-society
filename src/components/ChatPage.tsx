@@ -1,6 +1,8 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent,
@@ -14,11 +16,13 @@ import {
   Flame,
   MapPin,
   MessageCircle,
+  RefreshCw,
   Search,
   ShoppingBag,
   Trash2,
   X,
 } from 'lucide-react';
+import { supabase } from '../lib/supabase';
 import type {
   BoostPlanId,
   ChatMessage,
@@ -28,11 +32,29 @@ import type {
   UserSummary,
 } from '../types';
 import { formatClockTime, formatDuration, formatRelativeTime } from '../utils/time';
-import { fetchWithTimeout } from '../utils/network';
+import {
+  fetchWithTimeout,
+  loadCachedDmMessages,
+  loadCachedThreads,
+  saveCachedDmMessages,
+  saveCachedThreads,
+} from '../utils/network';
 import { uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
-import { ChatComposer, VoiceNotePlayer } from './ChatMedia';
-import { FullscreenMediaModal, PostVideoPlayer, SwipeablePhotoGallery } from './MediaViewer';
+import {
+  ChatComposer,
+  MessageActionModal,
+  MessageDeleteConfirmModal,
+  MessageEditBar,
+  MessageReplyBar,
+  VoiceNotePlayer,
+} from './ChatMedia';
+import {
+  FullscreenMediaModal,
+  PostVideoPlayer,
+  ProgressiveImage,
+  SwipeablePhotoGallery,
+} from './MediaViewer';
 
 interface ChatPendingBoost {
   id: string;
@@ -50,6 +72,7 @@ interface ChatPageProps {
   currentUser: User;
   token: string;
   initialPartner: UserSummary | null;
+  initialChatId?: string | null;
   initialMarketItem?: MarketplaceItem | null;
   canGoBack?: boolean;
   onBack: () => void;
@@ -60,6 +83,9 @@ interface ChatPageProps {
 
 function formatThreadPreview(message: ChatMessage, currentUserId: string): string {
   const prefix = message.senderId === currentUserId ? 'You: ' : '';
+  if (message.isDeleted) {
+    return `${prefix}This message was deleted`;
+  }
   if (message.type === 'voice') {
     return `${prefix}Voice note (${formatDuration(message.durationSeconds)})`;
   }
@@ -244,10 +270,22 @@ function SwipeableThreadRow({
   );
 }
 
+const DM_TIMEOUT_MS = 15000;
+
+function extractPartnerFromChatId(chatId: string | null | undefined, currentUserId: string): string | null {
+  if (!chatId) return null;
+  const parts = chatId.split('__').filter(Boolean);
+  if (parts.length !== 2) return null;
+  if (parts[0] === currentUserId && parts[1] !== currentUserId) return parts[1];
+  if (parts[1] === currentUserId && parts[0] !== currentUserId) return parts[0];
+  return null;
+}
+
 export function ChatPage({
   currentUser,
   token,
   initialPartner,
+  initialChatId = null,
   initialMarketItem = null,
   canGoBack = true,
   onBack,
@@ -255,6 +293,12 @@ export function ChatPage({
   onOpenMarketItem,
   onUnreadMessagesChanged,
 }: ChatPageProps) {
+  const initialPartnerId =
+    initialPartner?.id || extractPartnerFromChatId(initialChatId, currentUser.id) || null;
+  const [inDirectChat, setInDirectChat] = useState<boolean>(
+    Boolean(initialPartner !== null || initialChatId !== null),
+  );
+  const [activePartnerId, setActivePartnerId] = useState<string | null>(initialPartnerId);
   const [selectedPartner, setSelectedPartner] = useState<UserSummary | null>(initialPartner);
   const [pinnedMarketItem, setPinnedMarketItem] = useState<MarketplaceItem | null>(
     initialMarketItem,
@@ -263,7 +307,12 @@ export function ChatPage({
   const [pendingBoosts, setPendingBoosts] = useState<ChatPendingBoost[]>([]);
   const [boostActionBusy, setBoostActionBusy] = useState<string | null>(null);
   const [threads, setThreads] = useState<ChatThread[]>([]);
+  const [hasMoreThreads, setHasMoreThreads] = useState(false);
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [oldestCursor, setOldestCursor] = useState<number | null>(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [loadingThreads, setLoadingThreads] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState('');
@@ -275,112 +324,458 @@ export function ChatPage({
   const [searchResults, setSearchResults] = useState<UserSummary[]>([]);
   const [searching, setSearching] = useState(false);
 
-  // Swipe-left delete state
+  // Swipe-left delete & message long-press actions state
   const [swipedThreadId, setSwipedThreadId] = useState<string | null>(null);
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<UserSummary | null>(null);
   const [deletingChat, setDeletingChat] = useState(false);
+  const [actionMessage, setActionMessage] = useState<ChatMessage | null>(null);
+  const [replyingToMsg, setReplyingToMsg] = useState<ChatMessage | null>(null);
+  const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
+  const [editMsgBusy, setEditMsgBusy] = useState(false);
+  const [confirmDeleteMsg, setConfirmDeleteMsg] = useState<ChatMessage | null>(null);
+  const [deleteMsgBusy, setDeleteMsgBusy] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const prevMsgCountRef = useRef<number>(0);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const scrollActionRef = useRef<'bottom' | 'preserve' | 'none'>('none');
+  const prevScrollHeightRef = useRef<number>(0);
+  const prevScrollTopRef = useRef<number>(0);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Stable refs so callbacks/props never trigger re-fetch loops
+  const onUnreadRef = useRef(onUnreadMessagesChanged);
+  onUnreadRef.current = onUnreadMessagesChanged;
+  const initialMarketItemRef = useRef(initialMarketItem);
+  initialMarketItemRef.current = initialMarketItem;
+  const isFetchingRoomRef = useRef<string | null>(null);
+  const isFetchingThreadsRef = useRef(false);
+  const mountedRef = useRef(true);
+  const messagesCountRef = useRef(0);
+  messagesCountRef.current = messages.length;
+  const hasMoreMessagesRef = useRef(false);
+  hasMoreMessagesRef.current = hasMoreMessages;
+  const oldestCursorRef = useRef<number | null>(null);
+  oldestCursorRef.current = oldestCursor;
 
   useEffect(() => {
-    setSelectedPartner(initialPartner);
-    setPinnedMarketItem(initialMarketItem);
-  }, [initialPartner, initialMarketItem]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  const loadThreads = useCallback(async () => {
-    setLoadingThreads(true);
-    setError('');
-    try {
-      const res = await fetchWithTimeout(
-        '/api/messages',
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        },
-        5000,
-      );
-      const data = await res.json().catch(() => ({ threads: [] }));
-      setThreads(Array.isArray(data.threads) ? (data.threads as ChatThread[]) : []);
-    } catch {
-      setError('Could not load messages.');
-    } finally {
-      setLoadingThreads(false);
+  // Sync only when external initialPartner id or initialChatId actually changes
+  const propPartnerId =
+    initialPartner?.id || extractPartnerFromChatId(initialChatId, currentUser.id) || null;
+  const hasExternalDmTrigger = Boolean(initialPartner !== null || initialChatId !== null);
+
+  useEffect(() => {
+    setInDirectChat(hasExternalDmTrigger);
+    setActivePartnerId(propPartnerId);
+    if (initialPartner) {
+      setSelectedPartner(initialPartner);
+    } else if (!hasExternalDmTrigger) {
+      setSelectedPartner(null);
     }
-  }, [token]);
+    setPinnedMarketItem(initialMarketItemRef.current);
+  }, [hasExternalDmTrigger, propPartnerId, initialPartner?.id]);
 
-  const loadConversation = useCallback(
-    async (partnerId: string, silent = false) => {
-      if (!silent) setLoadingMessages(true);
-      if (!silent) setError('');
+  // Deterministic, stable DM chat ID derived ONCE from sorted participant IDs
+  const chatRoomId = useMemo(() => {
+    if (!inDirectChat || !activePartnerId || !currentUser.id || activePartnerId === currentUser.id) {
+      return null;
+    }
+    const pair = [currentUser.id, activePartnerId].sort();
+    return `${pair[0]}__${pair[1]}`;
+  }, [inDirectChat, activePartnerId, currentUser.id]);
+
+  const loadThreads = useCallback(
+    async (offset = 0) => {
+      if (offset === 0 && isFetchingThreadsRef.current) return;
+      if (offset === 0) isFetchingThreadsRef.current = true;
+      let hasCached = false;
+      if (offset === 0) {
+        const cached = await loadCachedThreads<ChatThread>(currentUser.id).catch(() => null);
+        if (cached?.threads) {
+          hasCached = true;
+          setThreads(cached.threads);
+          setHasMoreThreads(Boolean(cached.hasMore));
+          setLoadingThreads(false);
+        } else {
+          setLoadingThreads(true);
+        }
+      } else {
+        setLoadingMoreThreads(true);
+      }
+      setError('');
+
       try {
-        const itemParam = initialMarketItem?.id
-          ? `?marketItemId=${encodeURIComponent(initialMarketItem.id)}`
-          : '';
         const res = await fetchWithTimeout(
-          `/api/messages/${encodeURIComponent(partnerId)}${itemParam}`,
+          `/api/messages?limit=20&offset=${offset}`,
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          5000,
+          DM_TIMEOUT_MS,
         );
+        const data = await res.json().catch(() => ({ threads: [] }));
+        if (!res.ok) {
+          if (!hasCached || offset > 0) {
+            setError(typeof data.error === 'string' ? data.error : 'Could not load messages.');
+          }
+          return;
+        }
+        const incoming = Array.isArray(data.threads) ? (data.threads as ChatThread[]) : [];
+        const more = Boolean(data.hasMore);
+        if (offset === 0) {
+          setThreads(incoming);
+          setHasMoreThreads(more);
+          void saveCachedThreads(currentUser.id, incoming, more);
+        } else {
+          setThreads((prev) => {
+            const seen = new Set(prev.map((t) => t.user.id));
+            return [...prev, ...incoming.filter((t) => !seen.has(t.user.id))];
+          });
+          setHasMoreThreads(more);
+        }
+      } catch {
+        if (!hasCached || offset > 0) {
+          setError('Could not load messages. Tap to retry.');
+        }
+      } finally {
+        if (offset === 0) {
+          isFetchingThreadsRef.current = false;
+          setLoadingThreads(false);
+        } else {
+          setLoadingMoreThreads(false);
+        }
+      }
+    },
+    [currentUser.id, token],
+  );
+
+  const loadConversation = useCallback(
+    async (partnerId: string, roomId: string, forceRefresh = false) => {
+      if (!partnerId || !roomId) return;
+      if (isFetchingRoomRef.current === roomId) return;
+      isFetchingRoomRef.current = roomId;
+
+      let hasCached = false;
+      if (!forceRefresh) {
+        const cached = await loadCachedDmMessages<ChatMessage>(currentUser.id, roomId).catch(
+          () => null,
+        );
+        if (cached && cached.messages.length > 0 && mountedRef.current) {
+          hasCached = true;
+          scrollActionRef.current = 'bottom';
+          setMessages(cached.messages);
+          setHasMoreMessages(Boolean(cached.hasMore));
+          setOldestCursor(cached.oldestCursor ?? null);
+          setLoadingMessages(false);
+        } else if (mountedRef.current) {
+          setMessages([]);
+          setHasMoreMessages(false);
+          setOldestCursor(null);
+          setLoadingMessages(true);
+        }
+      } else if (mountedRef.current && messagesCountRef.current === 0) {
+        setLoadingMessages(true);
+      }
+      if (mountedRef.current) setError('');
+
+      try {
+        const params = new URLSearchParams({ limit: '30' });
+        const marketItem = initialMarketItemRef.current;
+        if (marketItem?.id) {
+          params.set('marketItemId', marketItem.id);
+        }
+        const res = await fetchWithTimeout(
+          `/api/messages/${encodeURIComponent(partnerId)}?${params.toString()}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          DM_TIMEOUT_MS,
+        );
+        if (!mountedRef.current) return;
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          if (!silent) {
-            setError(typeof data.error === 'string' ? data.error : 'Cannot load conversation.');
-            setMessages([]);
+          if (!hasCached) {
+            setError(
+              typeof data.error === 'string'
+                ? data.error
+                : 'Could not load chat. Tap to retry.',
+            );
           }
           return;
         }
         if (data.otherUser) {
-          setSelectedPartner(data.otherUser as UserSummary);
+          const incomingHeader = data.otherUser as UserSummary;
+          setSelectedPartner((prev) => {
+            if (
+              prev &&
+              prev.id === incomingHeader.id &&
+              prev.fullName === incomingHeader.fullName &&
+              prev.nickname === incomingHeader.nickname &&
+              prev.profilePhoto === incomingHeader.profilePhoto
+            ) {
+              return prev;
+            }
+            return incomingHeader;
+          });
         }
         if (data.activeMarketItem) {
           setPinnedMarketItem(data.activeMarketItem as MarketplaceItem);
-        } else if (!initialMarketItem) {
+        } else if (!initialMarketItemRef.current) {
           setPinnedMarketItem(null);
         }
         setPendingBoosts(
           Array.isArray(data.pendingBoosts) ? (data.pendingBoosts as ChatPendingBoost[]) : [],
         );
+        const more = Boolean(data.hasMore);
+        const cursor = typeof data.oldestCursor === 'number' ? data.oldestCursor : null;
+        setHasMoreMessages(more);
+        setOldestCursor(cursor);
+
         const serverMsgs = Array.isArray(data.messages)
           ? (data.messages as ChatMessage[]).map((m) => ({
               ...m,
               deliveryStatus: 'delivered' as const,
             }))
           : [];
+
+        scrollActionRef.current = 'bottom';
         setMessages((prev) => {
           const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
           return [...serverMsgs, ...pendingLocal];
         });
-        onUnreadMessagesChanged?.();
+        void saveCachedDmMessages(currentUser.id, roomId, serverMsgs, more, cursor);
+        onUnreadRef.current?.();
       } catch {
-        if (!silent) setError('Network error.');
+        if (mountedRef.current && !hasCached) {
+          setError('Could not load chat. Tap to retry.');
+        }
       } finally {
-        if (!silent) setLoadingMessages(false);
+        if (isFetchingRoomRef.current === roomId) {
+          isFetchingRoomRef.current = null;
+        }
+        if (mountedRef.current) {
+          setLoadingMessages(false);
+        }
       }
     },
-    [token, onUnreadMessagesChanged, initialMarketItem],
+    [currentUser.id, token],
   );
 
-  useEffect(() => {
-    if (selectedPartner) {
-      loadConversation(selectedPartner.id, false);
-      const interval = window.setInterval(() => {
-        if (document.visibilityState === 'hidden') return;
-        loadConversation(selectedPartner.id, true);
-      }, 3500);
-      return () => window.clearInterval(interval);
-    } else {
-      loadThreads();
+  const loadOlderMessages = useCallback(async () => {
+    if (!activePartnerId || loadingOlderMessages || !hasMoreMessages || !oldestCursor) return;
+    const container = messagesContainerRef.current;
+    if (container) {
+      prevScrollHeightRef.current = container.scrollHeight;
+      prevScrollTopRef.current = container.scrollTop;
     }
-  }, [selectedPartner, loadConversation, loadThreads]);
+    setLoadingOlderMessages(true);
+    try {
+      const params = new URLSearchParams({
+        limit: '30',
+        before: String(oldestCursor),
+      });
+      const res = await fetchWithTimeout(
+        `/api/messages/${encodeURIComponent(activePartnerId)}?${params.toString()}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DM_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const olderMsgs = Array.isArray(data.messages)
+        ? (data.messages as ChatMessage[]).map((m) => ({
+            ...m,
+            deliveryStatus: 'delivered' as const,
+          }))
+        : [];
+      setHasMoreMessages(Boolean(data.hasMore));
+      setOldestCursor(typeof data.oldestCursor === 'number' ? data.oldestCursor : null);
+      if (olderMsgs.length > 0) {
+        scrollActionRef.current = 'preserve';
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          return [...olderMsgs.filter((m) => !seen.has(m.id)), ...prev];
+        });
+      }
+    } catch {
+      // Allow retrying by scrolling again or tapping Load older messages
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }, [activePartnerId, hasMoreMessages, loadingOlderMessages, oldestCursor, token]);
 
+  // Fetch conversation ONCE when entering a stable DM room, OR threads once when viewing inbox
   useEffect(() => {
-    if (messages.length !== prevMsgCountRef.current) {
-      prevMsgCountRef.current = messages.length;
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (!inDirectChat) {
+      void loadThreads(0);
+      return;
     }
-  }, [messages.length]);
+    if (!chatRoomId || !activePartnerId) {
+      // Missing/invalid DM ID: do not loop or fetch repeatedly
+      setLoadingMessages(false);
+      setMessages([]);
+      setError('Chat not found. Tap to retry.');
+      return;
+    }
+    void loadConversation(activePartnerId, chatRoomId, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inDirectChat, chatRoomId, activePartnerId, currentUser.id, token]);
+
+  // Single scoped Supabase Realtime subscription for the active DM room (appends ONLY new messages; no polling refetch)
+  useEffect(() => {
+    if (!inDirectChat || !chatRoomId || !activePartnerId) return;
+    let active = true;
+
+    const channel = supabase
+      .channel(`dm-${chatRoomId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'messages' },
+        (payload) => {
+          if (!active) return;
+          const row = (
+            payload.eventType === 'DELETE' ? payload.old : payload.new
+          ) as Record<string, unknown> | null;
+          if (!row) return;
+
+          const rowId = typeof row.id === 'string' ? row.id : '';
+          const senderId = typeof row.sender_id === 'string' ? row.sender_id : '';
+          const receiverId = typeof row.receiver_id === 'string' ? row.receiver_id : '';
+
+          if (payload.eventType === 'DELETE') {
+            if (!rowId) return;
+            setMessages((prev) => prev.filter((m) => m.id !== rowId));
+            return;
+          }
+
+          const belongsToRoom =
+            (senderId === currentUser.id && receiverId === activePartnerId) ||
+            (senderId === activePartnerId && receiverId === currentUser.id);
+          if (!belongsToRoom || !rowId) return;
+
+          const deletedForMe =
+            (senderId === currentUser.id && Boolean(row.deleted_for_sender)) ||
+            (receiverId === currentUser.id && Boolean(row.deleted_for_receiver));
+          if (deletedForMe) {
+            setMessages((prev) => prev.filter((m) => m.id !== rowId));
+            return;
+          }
+
+          void (async () => {
+            try {
+              const singleRes = await fetchWithTimeout(
+                `/api/messages/single/${encodeURIComponent(rowId)}`,
+                { headers: { Authorization: `Bearer ${token}` } },
+                10000,
+              );
+              const singleData = await singleRes.json().catch(() => ({}));
+              const hydrated: ChatMessage = singleRes.ok && singleData.message
+                ? { ...(singleData.message as ChatMessage), deliveryStatus: 'delivered' }
+                : {
+                    id: rowId,
+                    senderId,
+                    receiverId,
+                    type: String(row.type || 'text') as ChatMessage['type'],
+                    content: String(row.content || ''),
+                    mediaUrl: typeof row.media_url === 'string' ? row.media_url : null,
+                    mediaUrls: Array.isArray(row.media_urls)
+                      ? (row.media_urls as string[])
+                      : [],
+                    durationSeconds:
+                      row.duration_seconds !== null && row.duration_seconds !== undefined
+                        ? Number(row.duration_seconds)
+                        : null,
+                    marketItemId:
+                      typeof row.market_item_id === 'string' ? row.market_item_id : null,
+                    isRead: Boolean(row.is_read),
+                    deliveryStatus: 'delivered',
+                    createdAt: Number(row.created_at) || Date.now(),
+                  };
+
+              if (!active) return;
+              const container = messagesContainerRef.current;
+              const nearBottom = container
+                ? container.scrollHeight - container.scrollTop - container.clientHeight < 140
+                : true;
+
+              setMessages((prev) => {
+                const idx = prev.findIndex((m) => m.id === hydrated.id);
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = hydrated;
+                  return next;
+                }
+                if (payload.eventType === 'INSERT') {
+                  // Avoid duplicating an optimistic message sent from this client tab
+                  const optimisticMatch =
+                    senderId === currentUser.id &&
+                    prev.some(
+                      (m) =>
+                        m.deliveryStatus === 'sending' &&
+                        m.type === hydrated.type &&
+                        m.content === hydrated.content &&
+                        Math.abs(m.createdAt - hydrated.createdAt) < 15000,
+                    );
+                  if (optimisticMatch) return prev;
+                  if (nearBottom) {
+                    scrollActionRef.current = 'bottom';
+                  }
+                  const next = [...prev, hydrated];
+                  void saveCachedDmMessages(
+                    currentUser.id,
+                    chatRoomId,
+                    next,
+                    hasMoreMessagesRef.current,
+                    oldestCursorRef.current,
+                  );
+                  return next;
+                }
+                return prev;
+              });
+
+              if (payload.eventType === 'INSERT' && senderId === activePartnerId) {
+                void supabase
+                  .from('messages')
+                  .update({ is_read: true })
+                  .eq('id', rowId)
+                  .eq('receiver_id', currentUser.id);
+                onUnreadRef.current?.();
+              }
+            } catch {
+              // Ignore transient realtime single-message fetch failure
+            }
+          })();
+        },
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      void supabase.removeChannel(channel);
+    };
+  }, [inDirectChat, chatRoomId, activePartnerId, currentUser.id, token]);
+
+  useLayoutEffect(() => {
+    const action = scrollActionRef.current;
+    if (action === 'none') return;
+    scrollActionRef.current = 'none';
+    if (action === 'preserve') {
+      const el = messagesContainerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight - prevScrollHeightRef.current + prevScrollTopRef.current;
+      }
+      return;
+    }
+    if (action === 'bottom') {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
+  }, [messages]);
 
   // Real user search by Full Name or Nickname
   useEffect(() => {
@@ -445,7 +840,7 @@ export function ChatPage({
   }
 
   async function handleRespondToMarketOrder(orderId: string, action: 'accept' | 'reject') {
-    if (orderActionBusy || !selectedPartner) return;
+    if (orderActionBusy || !activePartnerId || !chatRoomId) return;
     setOrderActionBusy(orderId);
     setError('');
     try {
@@ -456,7 +851,7 @@ export function ChatPage({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ action }),
-      });
+      }, DM_TIMEOUT_MS);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(typeof data.error === 'string' ? data.error : 'Could not respond to order.');
@@ -465,7 +860,7 @@ export function ChatPage({
       if (data.item) {
         setPinnedMarketItem(data.item as MarketplaceItem);
       }
-      await loadConversation(selectedPartner.id, true);
+      await loadConversation(activePartnerId, chatRoomId, true);
     } catch {
       setError('Network error. Please try again.');
     } finally {
@@ -474,7 +869,7 @@ export function ChatPage({
   }
 
   async function handleReviewBoostInChat(requestId: string, action: 'approve' | 'reject') {
-    if (boostActionBusy || !selectedPartner || !currentUser.isOwner) return;
+    if (boostActionBusy || !activePartnerId || !chatRoomId || !currentUser.isOwner) return;
     setBoostActionBusy(requestId);
     setError('');
     try {
@@ -485,7 +880,7 @@ export function ChatPage({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ action }),
-      });
+      }, DM_TIMEOUT_MS);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(typeof data.error === 'string' ? data.error : 'Could not update boost request.');
@@ -495,7 +890,7 @@ export function ChatPage({
         setPinnedMarketItem(data.item as MarketplaceItem);
       }
       setPendingBoosts((prev) => prev.filter((b) => b.id !== requestId));
-      await loadConversation(selectedPartner.id, true);
+      await loadConversation(activePartnerId, chatRoomId, true);
     } catch {
       setError('Network error. Please try again.');
     } finally {
@@ -503,13 +898,123 @@ export function ChatPage({
     }
   }
 
+  function startBubblePress(msg: ChatMessage, clientX: number, clientY: number) {
+    if (msg.isDeleted || msg.deliveryStatus === 'sending') return;
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+    }
+    longPressStartRef.current = { x: clientX, y: clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      setActionMessage(msg);
+    }, 450);
+  }
+
+  function moveBubblePress(clientX: number, clientY: number) {
+    if (!longPressStartRef.current || longPressTimerRef.current === null) return;
+    const dx = Math.abs(clientX - longPressStartRef.current.x);
+    const dy = Math.abs(clientY - longPressStartRef.current.y);
+    if (dx > 10 || dy > 10) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }
+
+  function cancelBubblePress() {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  }
+
+  async function handleSaveEditMessage(nextText: string) {
+    if (!activePartnerId || !editingMsg || editMsgBusy) return;
+    setEditMsgBusy(true);
+    setError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/messages/${encodeURIComponent(activePartnerId)}/${encodeURIComponent(editingMsg.id)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ content: nextText }),
+        },
+        DM_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.message) {
+        setError(typeof data.error === 'string' ? data.error : 'Could not edit message.');
+        return;
+      }
+      const updated: ChatMessage = {
+        ...(data.message as ChatMessage),
+        deliveryStatus: 'delivered',
+      };
+      setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setEditingMsg(null);
+    } catch {
+      setError('Network error. Could not edit message.');
+    } finally {
+      setEditMsgBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteMessage() {
+    if (!activePartnerId || !confirmDeleteMsg || deleteMsgBusy) return;
+    setDeleteMsgBusy(true);
+    setError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/messages/${encodeURIComponent(activePartnerId)}/${encodeURIComponent(confirmDeleteMsg.id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DM_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(typeof data.error === 'string' ? data.error : 'Could not delete message.');
+        return;
+      }
+      const deletedId = confirmDeleteMsg.id;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === deletedId
+            ? {
+                ...(data.message ? (data.message as ChatMessage) : m),
+                content: 'This message was deleted',
+                type: 'text',
+                mediaUrl: null,
+                mediaUrls: [],
+                isDeleted: true,
+                deliveryStatus: 'delivered',
+              }
+            : m,
+        ),
+      );
+      setConfirmDeleteMsg(null);
+    } catch {
+      setError('Network error. Could not delete message.');
+    } finally {
+      setDeleteMsgBusy(false);
+    }
+  }
+
   async function handleSendText(text: string) {
-    if (!selectedPartner) return;
+    if (!activePartnerId) return;
+    const partnerName = selectedPartner?.fullName || 'Student';
+    const replySnapshot = replyingToMsg;
+    setReplyingToMsg(null);
     const tempId = `temp-${Date.now()}-${Math.random()}`;
     const optimistic: ChatMessage = {
       id: tempId,
       senderId: currentUser.id,
-      receiverId: selectedPartner.id,
+      receiverId: activePartnerId,
       type: 'text',
       content: text,
       mediaUrl: null,
@@ -519,23 +1024,39 @@ export function ChatPage({
       isRead: false,
       deliveryStatus: 'sending',
       createdAt: Date.now(),
+      replyTo: replySnapshot
+        ? {
+            id: replySnapshot.id,
+            senderId: replySnapshot.senderId,
+            senderName:
+              replySnapshot.senderId === currentUser.id ? currentUser.fullName : partnerName,
+            type: replySnapshot.type,
+            content: replySnapshot.content || 'Media message',
+          }
+        : null,
     };
+    scrollActionRef.current = 'bottom';
     setMessages((prev) => [...prev, optimistic]);
     setError('');
 
     try {
-      const res = await fetchWithTimeout(`/api/messages/${encodeURIComponent(selectedPartner.id)}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+      const res = await fetchWithTimeout(
+        `/api/messages/${encodeURIComponent(activePartnerId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            type: 'text',
+            content: text,
+            marketItemId: pinnedMarketItem?.id ?? null,
+            replyToMessageId: replySnapshot?.id ?? null,
+          }),
         },
-        body: JSON.stringify({
-          type: 'text',
-          content: text,
-          marketItemId: pinnedMarketItem?.id ?? null,
-        }),
-      });
+        DM_TIMEOUT_MS,
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.message) {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
@@ -546,7 +1067,16 @@ export function ChatPage({
         ...(data.message as ChatMessage),
         deliveryStatus: 'delivered',
       };
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
+      setMessages((prev) => {
+        const hasReal = prev.some((m) => m.id === saved.id);
+        const next = hasReal
+          ? prev.filter((m) => m.id !== tempId).map((m) => (m.id === saved.id ? saved : m))
+          : prev.map((m) => (m.id === tempId ? saved : m));
+        if (chatRoomId) {
+          void saveCachedDmMessages(currentUser.id, chatRoomId, next, hasMoreMessages, oldestCursor);
+        }
+        return next;
+      });
     } catch {
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
       setError('Network error. Please try again.');
@@ -561,13 +1091,16 @@ export function ChatPage({
     durationSeconds?: number;
     onProgress?: (percent: number) => void;
   }) {
-    if (!selectedPartner) return;
+    if (!activePartnerId) return;
+    const partnerName = selectedPartner?.fullName || 'Student';
+    const replySnapshot = replyingToMsg;
+    setReplyingToMsg(null);
     const tempId = `temp-${Date.now()}-${Math.random()}`;
     const localPreviewUrls = params.files.map((f) => URL.createObjectURL(f));
     const optimistic: ChatMessage = {
       id: tempId,
       senderId: currentUser.id,
-      receiverId: selectedPartner.id,
+      receiverId: activePartnerId,
       type: params.type,
       content: params.caption || '',
       mediaUrl: localPreviewUrls[0] ?? null,
@@ -577,7 +1110,18 @@ export function ChatPage({
       isRead: false,
       deliveryStatus: 'sending',
       createdAt: Date.now(),
+      replyTo: replySnapshot
+        ? {
+            id: replySnapshot.id,
+            senderId: replySnapshot.senderId,
+            senderName:
+              replySnapshot.senderId === currentUser.id ? currentUser.fullName : partnerName,
+            type: replySnapshot.type,
+            content: replySnapshot.content || 'Media message',
+          }
+        : null,
     };
+    scrollActionRef.current = 'bottom';
     setMessages((prev) => [...prev, optimistic]);
     setError('');
 
@@ -586,6 +1130,7 @@ export function ChatPage({
       formData.append('type', params.type);
       if (params.caption) formData.append('content', params.caption);
       if (pinnedMarketItem?.id) formData.append('marketItemId', pinnedMarketItem.id);
+      if (replySnapshot?.id) formData.append('replyToMessageId', replySnapshot.id);
       if (typeof params.durationSeconds === 'number') {
         if (params.type === 'video') {
           formData.append('videoDurationSeconds', String(params.durationSeconds));
@@ -601,7 +1146,7 @@ export function ChatPage({
         message?: ChatMessage;
         error?: string;
       }>({
-        url: `/api/messages/${encodeURIComponent(selectedPartner.id)}`,
+        url: `/api/messages/${encodeURIComponent(activePartnerId)}`,
         token,
         formData,
         onProgress: params.onProgress,
@@ -617,7 +1162,16 @@ export function ChatPage({
         ...data.message,
         deliveryStatus: 'delivered',
       };
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
+      setMessages((prev) => {
+        const hasReal = prev.some((m) => m.id === saved.id);
+        const next = hasReal
+          ? prev.filter((m) => m.id !== tempId).map((m) => (m.id === saved.id ? saved : m))
+          : prev.map((m) => (m.id === tempId ? saved : m));
+        if (chatRoomId) {
+          void saveCachedDmMessages(currentUser.id, chatRoomId, next, hasMoreMessages, oldestCursor);
+        }
+        return next;
+      });
     } catch {
       localPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
@@ -625,7 +1179,23 @@ export function ChatPage({
     }
   }
 
-  if (!selectedPartner) {
+  function openPartnerConversation(partner: UserSummary) {
+    setSelectedPartner(partner);
+    setActivePartnerId(partner.id);
+    setInDirectChat(true);
+    setError('');
+    // Ensure DM room exists silently if not already cached
+    void fetchWithTimeout(
+      `/api/messages/room/${encodeURIComponent(partner.id)}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      },
+      DM_TIMEOUT_MS,
+    ).catch(() => {});
+  }
+
+  if (!inDirectChat) {
     const hasSearch = searchQuery.trim().length > 0;
 
     return (
@@ -696,7 +1266,7 @@ export function ChatPage({
                         type="button"
                         onClick={() => {
                           setSearchQuery('');
-                          setSelectedPartner(result);
+                          openPartnerConversation(result);
                         }}
                         className="flex-1 min-w-0 text-left cursor-pointer"
                       >
@@ -720,19 +1290,22 @@ export function ChatPage({
 
         {/* Real Chat Threads List with Swipe-Left to Delete */}
         <div>
-          {loadingThreads ? (
-            <p className="py-10 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-              Loading messages...
-            </p>
-          ) : error ? (
+          {loadingThreads && threads.length === 0 ? (
+            <div className="p-4 space-y-3" aria-label="Loading chats">
+              <div className="h-14 rounded-2xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              <div className="h-14 rounded-2xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              <div className="h-14 rounded-2xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            </div>
+          ) : error && threads.length === 0 ? (
             <div role="alert" className="py-10 px-6 text-center space-y-3">
               <p className="text-sm font-semibold text-red-600">{error}</p>
               <button
                 type="button"
-                onClick={() => loadThreads()}
-                className="min-h-[40px] px-4 rounded-xl bg-[#5B21B6] hover:bg-[#4C1D95] text-white text-xs font-semibold cursor-pointer"
+                onClick={() => void loadThreads(0)}
+                className="min-h-[44px] px-5 rounded-xl bg-[#5B21B6] hover:bg-[#4C1D95] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                Retry
+                <RefreshCw size={14} />
+                <span>Retry</span>
               </button>
             </div>
           ) : threads.length === 0 ? (
@@ -746,22 +1319,49 @@ export function ChatPage({
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
-              {threads.map((thread) => (
-                <SwipeableThreadRow
-                  key={thread.user.id}
-                  thread={thread}
-                  currentUserId={currentUser.id}
-                  isSwipedOpen={swipedThreadId === thread.user.id}
-                  onSetSwipedOpen={(open) =>
-                    setSwipedThreadId(open ? thread.user.id : null)
-                  }
-                  onOpenThread={() => setSelectedPartner(thread.user)}
-                  onOpenProfile={() => onOpenProfile(thread.user.id)}
-                  onRequestDelete={() => setConfirmDeleteUser(thread.user)}
-                />
-              ))}
-            </div>
+            <>
+              {error && (
+                <div role="alert" className="px-4 py-2.5 bg-[#FAF8FF] dark:bg-[#1B1529] border-b border-[#EDE9FE] dark:border-[#2C2342] flex items-center justify-between gap-2">
+                  <p className="text-xs font-medium text-zinc-600 dark:text-zinc-300">{error}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadThreads(0)}
+                    className="min-h-[34px] px-3 rounded-lg bg-[#5B21B6] text-white text-xs font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw size={12} />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              )}
+              <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
+                {threads.map((thread) => (
+                  <SwipeableThreadRow
+                    key={thread.user.id}
+                    thread={thread}
+                    currentUserId={currentUser.id}
+                    isSwipedOpen={swipedThreadId === thread.user.id}
+                    onSetSwipedOpen={(open) =>
+                      setSwipedThreadId(open ? thread.user.id : null)
+                    }
+                    onOpenThread={() => openPartnerConversation(thread.user)}
+                    onOpenProfile={() => onOpenProfile(thread.user.id)}
+                    onRequestDelete={() => setConfirmDeleteUser(thread.user)}
+                  />
+                ))}
+              </div>
+              {hasMoreThreads && (
+                <div className="p-3 border-t border-[#F3EEFF] dark:border-[#2C2342] text-center">
+                  <button
+                    type="button"
+                    disabled={loadingMoreThreads}
+                    onClick={() => void loadThreads(threads.length)}
+                    className="min-h-[42px] px-5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
+                  >
+                    {loadingMoreThreads ? 'Loading...' : 'Load more chats'}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -808,19 +1408,25 @@ export function ChatPage({
     );
   }
 
+  const displayName = selectedPartner?.fullName || 'Student';
+  const displayNickname = selectedPartner?.nickname || 'student';
+
   return (
     <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] flex flex-col h-[calc(100vh-132px)] lg:h-[calc(100vh-110px)] min-h-[440px] overflow-hidden">
-      {/* Chat Header */}
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342]">
+      {/* Chat Header — Always rendered immediately without flickering */}
+      <div className="flex items-center gap-3 px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342] shrink-0">
         <button
           type="button"
           onClick={() => {
-            if (initialPartner) {
+            if (initialPartner || initialChatId) {
               onBack();
             } else {
+              setInDirectChat(false);
+              setActivePartnerId(null);
               setSelectedPartner(null);
               setPinnedMarketItem(null);
-              loadThreads();
+              setMessages([]);
+              setError('');
             }
           }}
           aria-label="Back to messages"
@@ -830,26 +1436,32 @@ export function ChatPage({
         </button>
 
         <Avatar
-          src={selectedPartner.profilePhoto}
-          alt={selectedPartner.fullName}
+          src={selectedPartner?.profilePhoto ?? null}
+          alt={displayName}
           size="md"
-          onClick={() => onOpenProfile(selectedPartner.id)}
+          onClick={() => {
+            if (activePartnerId) onOpenProfile(activePartnerId);
+          }}
         />
 
         <div className="min-w-0 flex-1">
           <button
             type="button"
-            onClick={() => onOpenProfile(selectedPartner.id)}
+            onClick={() => {
+              if (activePartnerId) onOpenProfile(activePartnerId);
+            }}
             className="block text-left text-sm font-bold text-[#111111] dark:text-white hover:underline truncate cursor-pointer"
           >
-            {selectedPartner.fullName}
+            {displayName}
           </button>
           <button
             type="button"
-            onClick={() => onOpenProfile(selectedPartner.id)}
+            onClick={() => {
+              if (activePartnerId) onOpenProfile(activePartnerId);
+            }}
             className="block text-left text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] hover:underline truncate cursor-pointer"
           >
-            @{selectedPartner.nickname}
+            @{displayNickname}
           </button>
         </div>
       </div>
@@ -864,7 +1476,7 @@ export function ChatPage({
               className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer"
             >
               {pinnedMarketItem.mediaType === 'photo' && pinnedMarketItem.mediaUrls[0] ? (
-                <img
+                <ProgressiveImage
                   src={pinnedMarketItem.mediaUrls[0]}
                   alt={pinnedMarketItem.title}
                   className="w-12 h-12 rounded-xl object-cover border border-[#DDD6FE] dark:border-[#34294D] shrink-0"
@@ -914,9 +1526,10 @@ export function ChatPage({
           {/* Pending Buyer Orders/Offers for Seller right inside Chat */}
           {pinnedMarketItem.sellerId === currentUser.id &&
             pinnedMarketItem.status !== 'sold' &&
+            activePartnerId &&
             pinnedMarketItem.orders &&
             pinnedMarketItem.orders
-              .filter((o) => o.status === 'pending' && o.buyerId === selectedPartner.id)
+              .filter((o) => o.status === 'pending' && o.buyerId === activePartnerId)
               .map((order) => (
                 <div
                   key={order.id}
@@ -962,7 +1575,7 @@ export function ChatPage({
                     <Flame size={14} className="shrink-0" />
                     <span className="truncate">
                       Boost Request: {req.itemTitle} (
-                      {req.plan === '3_days' ? '3 Days - N1,000' : '7 Days - N2,000'})
+                      {req.plan === '3_days' ? '3 Days - N1,000' : '7 Days - N3,000'})
                     </span>
                   </p>
                   <p className="text-[11px] text-zinc-600 dark:text-zinc-300">
@@ -996,18 +1609,65 @@ export function ChatPage({
       )}
 
       {/* Messages Area */}
-      <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#FAF8FF] dark:bg-[#0D0B14]">
-        {loadingMessages ? (
-          <p className="py-8 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-            Loading chat...
-          </p>
+      <div
+        ref={messagesContainerRef}
+        onScroll={(e) => {
+          if (
+            e.currentTarget.scrollTop < 60 &&
+            hasMoreMessages &&
+            !loadingOlderMessages &&
+            !loadingMessages
+          ) {
+            void loadOlderMessages();
+          }
+        }}
+        className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#FAF8FF] dark:bg-[#0D0B14]"
+      >
+        {hasMoreMessages && !loadingMessages && (
+          <div className="text-center pb-1">
+            <button
+              type="button"
+              disabled={loadingOlderMessages}
+              onClick={() => void loadOlderMessages()}
+              className="min-h-[34px] px-4 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
+            >
+              {loadingOlderMessages ? 'Loading older...' : 'Load older messages'}
+            </button>
+          </div>
+        )}
+        {loadingMessages && messages.length === 0 ? (
+          <div className="py-3 space-y-3" aria-label="Loading chat messages">
+            <div className="flex justify-start">
+              <div className="h-11 w-48 rounded-2xl rounded-bl-xs bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            </div>
+            <div className="flex justify-end">
+              <div className="h-12 w-56 rounded-2xl rounded-br-xs bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            </div>
+            <div className="flex justify-start">
+              <div className="h-10 w-40 rounded-2xl rounded-bl-xs bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            </div>
+          </div>
         ) : error && messages.length === 0 ? (
-          <p role="alert" className="py-8 text-center text-sm font-semibold text-red-600">
-            {error}
-          </p>
+          <div role="alert" className="py-8 px-4 text-center space-y-3">
+            <p className="text-sm font-semibold text-red-600">{error}</p>
+            <button
+              type="button"
+              onClick={() => {
+                if (activePartnerId && chatRoomId) {
+                  void loadConversation(activePartnerId, chatRoomId, true);
+                } else {
+                  setError('Chat not found.');
+                }
+              }}
+              className="min-h-[42px] px-5 rounded-xl bg-[#5B21B6] hover:bg-[#4C1D95] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw size={14} />
+              <span>Retry</span>
+            </button>
+          </div>
         ) : messages.length === 0 ? (
           <p className="py-8 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-            No messages yet. Say hello to @{selectedPartner.nickname}.
+            No messages yet. Say Hi
           </p>
         ) : (
           messages.map((m) => {
@@ -1024,56 +1684,85 @@ export function ChatPage({
             return (
               <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
                 <div
-                  className={`max-w-[78%] rounded-2xl px-3.5 py-2.5 text-sm break-words shadow-xs ${
+                  onPointerDown={(e) => startBubblePress(m, e.clientX, e.clientY)}
+                  onPointerMove={(e) => moveBubblePress(e.clientX, e.clientY)}
+                  onPointerUp={cancelBubblePress}
+                  onPointerCancel={cancelBubblePress}
+                  onContextMenu={(e) => {
+                    if (m.isDeleted || m.deliveryStatus === 'sending') return;
+                    e.preventDefault();
+                    setActionMessage(m);
+                  }}
+                  className={`max-w-[78%] rounded-2xl px-3.5 py-2.5 text-sm break-words shadow-xs select-none ${
                     mine
                       ? 'bg-[#6D28D9] text-white rounded-br-xs'
                       : 'bg-white dark:bg-[#27272A] text-[#111111] dark:text-white border border-[#EDE9FE] dark:border-[#3F3F46] rounded-bl-xs'
                   }`}
                 >
-                  {photoList.length > 0 && (
-                    <div className="mb-1.5">
-                      <SwipeablePhotoGallery
-                        images={photoList}
-                        altPrefix={m.content || 'Chat photo'}
-                        compact
-                        roundedClass="rounded-xl"
-                        onOpenFullscreen={(idx) => {
-                          setViewerImages(photoList);
-                          setViewerIndex(idx);
-                        }}
-                      />
-                    </div>
+                  {m.isDeleted ? (
+                    <p className="italic opacity-80">This message was deleted</p>
+                  ) : (
+                    <>
+                      {m.replyTo && (
+                        <div
+                          className={`mb-2 pl-2.5 border-l-2 rounded-r-lg py-1 pr-2 text-xs ${
+                            mine
+                              ? 'border-white/75 bg-white/15 text-white'
+                              : 'border-[#6D28D9] dark:border-[#A78BFA] bg-[#FAF8FF] dark:bg-[#1E182D] text-[#4B4458] dark:text-[#D0C7E2]'
+                          }`}
+                        >
+                          <p className="font-bold text-[11px] truncate">{m.replyTo.senderName}</p>
+                          <p className="truncate opacity-90">{m.replyTo.content}</p>
+                        </div>
+                      )}
+
+                      {photoList.length > 0 && (
+                        <div className="mb-1.5">
+                          <SwipeablePhotoGallery
+                            images={photoList}
+                            altPrefix={m.content || 'Chat photo'}
+                            compact
+                            roundedClass="rounded-xl"
+                            onOpenFullscreen={(idx) => {
+                              setViewerImages(photoList);
+                              setViewerIndex(idx);
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      {m.type === 'video' && m.mediaUrl && (
+                        <div className="mb-1.5">
+                          <PostVideoPlayer
+                            src={m.mediaUrl}
+                            compact
+                            roundedClass="rounded-xl"
+                            isUploading={m.deliveryStatus === 'sending'}
+                          />
+                        </div>
+                      )}
+
+                      {m.type === 'voice' && m.mediaUrl && (
+                        <VoiceNotePlayer
+                          src={m.mediaUrl}
+                          durationSeconds={m.durationSeconds}
+                          isMine={mine}
+                        />
+                      )}
+
+                      {m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>}
+                    </>
                   )}
 
-                  {m.type === 'video' && m.mediaUrl && (
-                    <div className="mb-1.5">
-                      <PostVideoPlayer
-                        src={m.mediaUrl}
-                        compact
-                        roundedClass="rounded-xl"
-                        isUploading={m.deliveryStatus === 'sending'}
-                      />
-                    </div>
-                  )}
-
-                  {m.type === 'voice' && m.mediaUrl && (
-                    <VoiceNotePlayer
-                      src={m.mediaUrl}
-                      durationSeconds={m.durationSeconds}
-                      isMine={mine}
-                    />
-                  )}
-
-                  {m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>}
-
-                  {/* Time + Sending/Delivered State */}
+                  {/* Time + Edited + Sending/Delivered State */}
                   <div
                     className={`mt-1 flex items-center justify-end gap-1.5 text-[10px] tabular-nums ${
                       mine ? 'text-[#EDE9FE]' : 'text-[#5B4B75] dark:text-zinc-300'
                     }`}
                   >
+                    {m.editedAt && !m.isDeleted && <span>Edited ·</span>}
                     <span>{formatClockTime(m.createdAt)}</span>
-                    {mine && (
+                    {mine && !m.isDeleted && (
                       <span className="inline-flex items-center gap-0.5">
                         {m.deliveryStatus === 'sending' ? (
                           <>
@@ -1103,11 +1792,70 @@ export function ChatPage({
         </p>
       )}
 
-      {/* Rich Media Chat Composer */}
-      <ChatComposer
-        placeholder={`Message @${selectedPartner.nickname}...`}
-        onSendText={handleSendText}
-        onSendMedia={handleSendMedia}
+      {/* Rich Media Chat Composer OR Edit Bar */}
+      {editingMsg ? (
+        <MessageEditBar
+          initialText={editingMsg.content}
+          busy={editMsgBusy}
+          onCancel={() => setEditingMsg(null)}
+          onSave={handleSaveEditMessage}
+        />
+      ) : (
+        <>
+          {replyingToMsg && (
+            <MessageReplyBar
+              senderName={
+                replyingToMsg.senderId === currentUser.id
+                  ? currentUser.fullName
+                  : displayName
+              }
+              previewText={replyingToMsg.content || 'Media message'}
+              onCancel={() => setReplyingToMsg(null)}
+            />
+          )}
+          <ChatComposer
+            placeholder={`Message @${displayNickname}...`}
+            onSendText={handleSendText}
+            onSendMedia={handleSendMedia}
+          />
+        </>
+      )}
+
+      <MessageActionModal
+        isOpen={Boolean(actionMessage)}
+        previewText={actionMessage?.content || 'Media message'}
+        canEdit={Boolean(
+          actionMessage &&
+            actionMessage.senderId === currentUser.id &&
+            !actionMessage.isDeleted &&
+            actionMessage.type === 'text',
+        )}
+        canDelete={Boolean(
+          actionMessage && actionMessage.senderId === currentUser.id && !actionMessage.isDeleted,
+        )}
+        onClose={() => setActionMessage(null)}
+        onReply={() => {
+          if (actionMessage) {
+            setEditingMsg(null);
+            setReplyingToMsg(actionMessage);
+          }
+        }}
+        onEdit={() => {
+          if (actionMessage) {
+            setReplyingToMsg(null);
+            setEditingMsg(actionMessage);
+          }
+        }}
+        onDelete={() => {
+          if (actionMessage) setConfirmDeleteMsg(actionMessage);
+        }}
+      />
+
+      <MessageDeleteConfirmModal
+        isOpen={Boolean(confirmDeleteMsg)}
+        busy={deleteMsgBusy}
+        onCancel={() => setConfirmDeleteMsg(null)}
+        onConfirm={() => void handleConfirmDeleteMessage()}
       />
 
       <FullscreenMediaModal

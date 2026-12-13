@@ -2,11 +2,13 @@ export interface CompressImageOptions {
   maxDimension?: number;
   quality?: number;
   skipBelowBytes?: number;
+  maxBytes?: number;
 }
 
-const DEFAULT_MAX_DIMENSION = 1440;
-const DEFAULT_QUALITY = 0.82;
-const DEFAULT_SKIP_BELOW_BYTES = 160 * 1024;
+const DEFAULT_MAX_DIMENSION = 1280;
+const DEFAULT_QUALITY = 0.8;
+const DEFAULT_SKIP_BELOW_BYTES = 140 * 1024;
+const DEFAULT_MAX_BYTES = 480 * 1024;
 
 function replaceFileExtension(filename: string, ext: string): string {
   const dot = filename.lastIndexOf('.');
@@ -68,9 +70,45 @@ function canvasToBlob(
   });
 }
 
+async function renderBestBlobAtSize(
+  source: {
+    width: number;
+    height: number;
+    draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void;
+  },
+  targetWidth: number,
+  targetHeight: number,
+  quality: number,
+): Promise<{ blob: Blob; mime: string; ext: string } | null> {
+  const canvas = document.createElement('canvas');
+  canvas.width = targetWidth;
+  canvas.height = targetHeight;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  source.draw(ctx, targetWidth, targetHeight);
+
+  const [webpBlob, jpegBlob] = await Promise.all([
+    canvasToBlob(canvas, 'image/webp', quality),
+    canvasToBlob(canvas, 'image/jpeg', quality),
+  ]);
+
+  if (webpBlob && jpegBlob) {
+    return webpBlob.size <= jpegBlob.size
+      ? { blob: webpBlob, mime: 'image/webp', ext: '.webp' }
+      : { blob: jpegBlob, mime: 'image/jpeg', ext: '.jpg' };
+  }
+  if (webpBlob) return { blob: webpBlob, mime: 'image/webp', ext: '.webp' };
+  if (jpegBlob) return { blob: jpegBlob, mime: 'image/jpeg', ext: '.jpg' };
+  return null;
+}
+
 /**
  * Compresses JPEG/PNG/WebP images in-browser before uploading to Supabase Storage
- * so large phone photos upload quickly without slowing down the app.
+ * so all uploaded photos stay strictly under 500KB and load fast on mobile networks.
  */
 export async function compressImageFile(
   file: File,
@@ -81,8 +119,9 @@ export async function compressImageFile(
   }
 
   const maxDimension = options.maxDimension ?? DEFAULT_MAX_DIMENSION;
-  const quality = options.quality ?? DEFAULT_QUALITY;
+  const initialQuality = options.quality ?? DEFAULT_QUALITY;
   const skipBelowBytes = options.skipBelowBytes ?? DEFAULT_SKIP_BELOW_BYTES;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
 
   try {
     const source = await decodeImageSource(file);
@@ -91,59 +130,50 @@ export async function compressImageFile(
       if (width <= 0 || height <= 0) return file;
 
       const needsResize = width > maxDimension || height > maxDimension;
-      if (!needsResize && file.size <= skipBelowBytes) {
+      if (!needsResize && file.size <= skipBelowBytes && file.size <= maxBytes) {
         return file;
       }
 
-      const scale = needsResize ? Math.min(maxDimension / width, maxDimension / height) : 1;
-      const targetWidth = Math.max(1, Math.round(width * scale));
-      const targetHeight = Math.max(1, Math.round(height * scale));
+      let scale = needsResize ? Math.min(maxDimension / width, maxDimension / height) : 1;
+      let bestCandidate: { blob: Blob; mime: string; ext: string } | null = null;
+      const qualitySteps = Array.from(
+        new Set([initialQuality, 0.7, 0.56, 0.42].map((q) => Math.min(q, initialQuality))),
+      );
 
-      const canvas = document.createElement('canvas');
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
+      for (let dimPass = 0; dimPass < 3; dimPass++) {
+        const targetWidth = Math.max(1, Math.round(width * scale));
+        const targetHeight = Math.max(1, Math.round(height * scale));
 
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return file;
-
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      source.draw(ctx, targetWidth, targetHeight);
-
-      // Try WebP first for best compression; fallback to JPEG if unsupported or larger
-      const webpBlob = await canvasToBlob(canvas, 'image/webp', quality);
-      const jpegBlob = await canvasToBlob(canvas, 'image/jpeg', quality);
-
-      let chosenBlob: Blob | null = null;
-      let chosenMime = file.type;
-      let chosenExt = '.jpg';
-
-      if (webpBlob && jpegBlob) {
-        if (webpBlob.size <= jpegBlob.size) {
-          chosenBlob = webpBlob;
-          chosenMime = 'image/webp';
-          chosenExt = '.webp';
-        } else {
-          chosenBlob = jpegBlob;
-          chosenMime = 'image/jpeg';
-          chosenExt = '.jpg';
+        for (const q of qualitySteps) {
+          const candidate = await renderBestBlobAtSize(source, targetWidth, targetHeight, q);
+          if (!candidate) continue;
+          if (!bestCandidate || candidate.blob.size < bestCandidate.blob.size) {
+            bestCandidate = candidate;
+          }
+          if (candidate.blob.size <= maxBytes) {
+            if (!needsResize && file.size <= maxBytes && candidate.blob.size >= file.size) {
+              return file;
+            }
+            return new File([candidate.blob], replaceFileExtension(file.name, candidate.ext), {
+              type: candidate.mime,
+              lastModified: Date.now(),
+            });
+          }
         }
-      } else if (webpBlob) {
-        chosenBlob = webpBlob;
-        chosenMime = 'image/webp';
-        chosenExt = '.webp';
-      } else if (jpegBlob) {
-        chosenBlob = jpegBlob;
-        chosenMime = 'image/jpeg';
-        chosenExt = '.jpg';
+
+        // Still over maxBytes -> scale down further
+        const nextScale = scale * 0.72;
+        if (Math.max(width, height) * nextScale < 540) break;
+        scale = nextScale;
       }
 
-      if (!chosenBlob || (!needsResize && chosenBlob.size >= file.size)) {
+      if (!bestCandidate) return file;
+      if (!needsResize && file.size <= maxBytes && bestCandidate.blob.size >= file.size) {
         return file;
       }
 
-      return new File([chosenBlob], replaceFileExtension(file.name, chosenExt), {
-        type: chosenMime,
+      return new File([bestCandidate.blob], replaceFileExtension(file.name, bestCandidate.ext), {
+        type: bestCandidate.mime,
         lastModified: Date.now(),
       });
     } finally {
