@@ -18,8 +18,8 @@ import {
   X,
 } from 'lucide-react';
 import type { Post, PostComment } from '../types';
-import { compressImageFiles } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatDuration, formatRelativeTime } from '../utils/time';
 import { formatVideoDuration, inspectVideoFile } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
@@ -156,12 +156,12 @@ export function PostCard({
     }
 
     for (const file of picked) {
-      if (!file.type.startsWith('image/')) {
-        setCommentError('Please select valid image files only.');
+      if (!isAcceptableImageFile(file)) {
+        setCommentError('Please select valid JPG, PNG, WebP, GIF, or HEIC images.');
         return;
       }
-      if (file.size > 5 * 1024 * 1024) {
-        setCommentError('Each photo must be under 5MB.');
+      if (file.size > 15 * 1024 * 1024) {
+        setCommentError('Each photo must be under 15MB.');
         return;
       }
     }
@@ -236,7 +236,7 @@ export function PostCard({
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         },
-        12000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.comment) {
@@ -345,9 +345,17 @@ export function PostCard({
   }
 
   async function handleToggleLike() {
-    if (liking || likeBusyRef.current) return;
+    if (likeBusyRef.current) return;
     likeBusyRef.current = true;
+    const prevLiked = post.likedByMe;
+    const prevCount = post.likesCount;
+    const nextLiked = !prevLiked;
+    const nextCount = nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
+
+    // Instant optimistic UI update
+    onLikeUpdated(post.id, nextLiked, nextCount);
     setLiking(true);
+
     try {
       const res = await fetchWithTimeout(
         `/api/posts/${encodeURIComponent(post.id)}/like`,
@@ -357,13 +365,17 @@ export function PostCard({
             Authorization: `Bearer ${token}`,
           },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && typeof data.liked === 'boolean' && typeof data.likesCount === 'number') {
         onLikeUpdated(post.id, data.liked, data.likesCount);
+      } else {
+        onLikeUpdated(post.id, prevLiked, prevCount);
+        onShareToast('Could not update like. Tap to retry.');
       }
     } catch {
+      onLikeUpdated(post.id, prevLiked, prevCount);
       onShareToast('Could not update like. Check network.');
     } finally {
       likeBusyRef.current = false;
@@ -401,7 +413,7 @@ export function PostCard({
           formData.append('media', commentVideo);
         } else {
           formData.append('mediaType', 'photo');
-          const compressed = await compressImageFiles(commentPhotos, { maxDimension: 1280 });
+          const compressed = await compressImageFiles(commentPhotos, { maxDimension: 1080 });
           compressed.forEach((file) => formData.append('media', file));
         }
         res = await fetchWithTimeout(
@@ -411,7 +423,7 @@ export function PostCard({
             headers: { Authorization: `Bearer ${token}` },
             body: formData,
           },
-          15000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
       } else {
         res = await fetchWithTimeout(
@@ -427,7 +439,7 @@ export function PostCard({
               replyToCommentId: replyingTo?.id,
             }),
           },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
       }
 
@@ -1097,7 +1109,7 @@ export function PostCard({
             ref={commentPhotoInputRef}
             type="file"
             multiple
-            accept="image/jpeg,image/png,image/webp,image/gif"
+            accept="image/*,.heic,.heif"
             aria-label="Attach photos to comment"
             onChange={handleSelectCommentPhotos}
             className="hidden"

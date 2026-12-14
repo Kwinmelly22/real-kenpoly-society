@@ -8,9 +8,10 @@ import {
   isValidNickname,
   isValidPin,
 } from '../constants/kenpoly';
+import { uploadFileToSupabaseStorageWithProgress } from '../lib/supabase';
 import type { User } from '../types';
-import { compressImageFile } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { BrandMark } from './BrandMark';
 import { SiteFooter, type LegalPageType } from './SiteFooter';
 
@@ -38,6 +39,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
   const [nicknameError, setNicknameError] = useState('');
   const [pinMatchError, setPinMatchError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const submittingRef = useRef(false);
 
   function handleNicknameChange(val: string) {
@@ -75,27 +77,24 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
   function handlePhotoChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setError('Please select a valid image file for your profile photo.');
+    if (!isAcceptableImageFile(file)) {
+      setError('Please select a JPG, PNG, WebP, GIF, or HEIC image for your profile photo.');
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setError('Profile photo must be under 5MB.');
+    if (file.size > 15 * 1024 * 1024) {
+      setError('Profile photo must be under 15MB.');
       return;
     }
     setError('');
     setPhotoFile(file);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPhotoPreview(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+    setPhotoPreview(URL.createObjectURL(file));
   }
 
   function clearPhoto() {
     setPhotoFile(null);
+    if (photoPreview && photoPreview.startsWith('blob:')) {
+      URL.revokeObjectURL(photoPreview);
+    }
     setPhotoPreview(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -159,7 +158,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
       const checkRes = await fetchWithTimeout(
         `/api/auth/check-nickname?nickname=${encodeURIComponent(trimmedNick)}`,
         {},
-        8000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const checkData = (await checkRes.json().catch(() => ({}))) as {
         exists?: boolean;
@@ -174,9 +173,19 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
         return;
       }
 
-      const compressedAvatar = photoFile
-        ? await compressImageFile(photoFile, { maxDimension: 640 })
-        : null;
+      let uploadedPhotoUrl: string | null = null;
+      if (photoFile) {
+        setUploadProgress(5);
+        const compressedAvatar = await compressImageFile(photoFile, {
+          maxDimension: 1080,
+          maxBytes: 480 * 1024,
+        });
+        uploadedPhotoUrl = await uploadFileToSupabaseStorageWithProgress(
+          'avatars',
+          compressedAvatar,
+          (pct) => setUploadProgress(pct),
+        );
+      }
 
       const formData = new FormData();
       formData.append('fullName', trimmedName);
@@ -185,8 +194,8 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
       formData.append('level', level);
       formData.append('pin', pin);
       formData.append('confirmPin', confirmPin);
-      if (compressedAvatar) {
-        formData.append('profilePhoto', compressedAvatar);
+      if (uploadedPhotoUrl) {
+        formData.append('profilePhotoUrl', uploadedPhotoUrl);
       }
 
       const res = await fetchWithTimeout(
@@ -195,7 +204,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
           method: 'POST',
           body: formData,
         },
-        20000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.token || !data.user) {
@@ -216,6 +225,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
+      setUploadProgress(null);
     }
   }
 
@@ -407,7 +417,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
               ref={fileInputRef}
               id="signup-photo"
               type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
+              accept="image/*,.heic,.heif"
               onChange={handlePhotoChange}
               className="sr-only"
             />
@@ -449,7 +459,11 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
             disabled={submitting}
             className="w-full min-h-[52px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white font-semibold text-base transition-all active:scale-[0.99] cursor-pointer mt-2"
           >
-            {submitting ? 'Creating Account...' : 'Sign Up'}
+            {submitting
+              ? uploadProgress !== null
+                ? `Uploading Photo... ${uploadProgress}%`
+                : 'Creating Account...'
+              : 'Sign Up'}
           </button>
         </form>
 

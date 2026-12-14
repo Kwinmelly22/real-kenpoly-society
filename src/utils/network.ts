@@ -1,8 +1,9 @@
 import type { ArtistProfile, DepartmentGroupSummary, Post, User, UserProfile } from '../types';
 import { handleSupabaseApiRequest } from '../lib/supabaseApi';
 
-export const DEFAULT_FETCH_TIMEOUT_MS = 5000;
+export const DEFAULT_FETCH_TIMEOUT_MS = 30000;
 export const FIVE_MINUTE_CACHE_TTL_MS = 5 * 60 * 1000;
+export const MAX_STALE_CACHE_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 function isApiPath(input: RequestInfo | URL): boolean {
   const raw =
@@ -86,7 +87,7 @@ export async function fetchWithTimeout(
 export async function withTimeout<T>(
   promise: PromiseLike<T>,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
-  timeoutMessage = 'Request timed out after 5 seconds.',
+  timeoutMessage = 'Request timed out after 30 seconds.',
 ): Promise<T> {
   let timer = 0;
   try {
@@ -299,6 +300,7 @@ export interface CachedProfileEntry {
   posts: Post[];
   hasMorePosts?: boolean;
   cachedAt: number;
+  isStale?: boolean;
 }
 
 export async function saveCachedProfile(
@@ -307,6 +309,11 @@ export async function saveCachedProfile(
   posts: Post[],
   hasMorePosts = false,
 ): Promise<void> {
+  saveSyncProfileStats(userId, {
+    postsCount: profile.postsCount,
+    followersCount: profile.followersCount,
+    followingCount: profile.followingCount,
+  });
   await idbSet(`profile:${userId}`, {
     profile,
     posts,
@@ -317,10 +324,54 @@ export async function saveCachedProfile(
 
 export async function loadCachedProfile(userId: string): Promise<CachedProfileEntry | null> {
   const entry = await idbGet<CachedProfileEntry>(`profile:${userId}`);
-  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
+  if (!entry || !entry.cachedAt) return null;
+  const age = Date.now() - entry.cachedAt;
+  if (age > MAX_STALE_CACHE_AGE_MS) return null;
+  return { ...entry, isStale: age > FIVE_MINUTE_CACHE_TTL_MS };
+}
+
+export interface SyncProfileStats {
+  postsCount: number;
+  followersCount: number;
+  followingCount: number;
+  savedAt: number;
+}
+
+export function saveSyncProfileStats(
+  userId: string,
+  stats: { postsCount: number; followersCount: number; followingCount: number },
+): void {
+  try {
+    window.localStorage.setItem(
+      `kenpoly_profile_stats:${userId}`,
+      JSON.stringify({
+        postsCount: Math.max(0, Number(stats.postsCount) || 0),
+        followersCount: Math.max(0, Number(stats.followersCount) || 0),
+        followingCount: Math.max(0, Number(stats.followingCount) || 0),
+        savedAt: Date.now(),
+      } satisfies SyncProfileStats),
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadSyncProfileStats(userId: string): SyncProfileStats | null {
+  try {
+    const raw = window.localStorage.getItem(`kenpoly_profile_stats:${userId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SyncProfileStats;
+    if (
+      typeof parsed?.postsCount !== 'number' ||
+      typeof parsed?.followersCount !== 'number' ||
+      typeof parsed?.followingCount !== 'number'
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
     return null;
   }
-  return entry;
 }
 
 interface CachedGroupEntry {
@@ -342,7 +393,7 @@ export async function loadCachedGroup(userId: string): Promise<DepartmentGroupSu
   const raw = await idbGet<CachedGroupEntry | DepartmentGroupSummary>(`group:${userId}`);
   if (!raw) return null;
   if ('cachedAt' in raw && 'group' in raw) {
-    if (Date.now() - raw.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) return null;
+    if (Date.now() - raw.cachedAt > MAX_STALE_CACHE_AGE_MS) return null;
     return raw.group;
   }
   return null;
@@ -353,6 +404,7 @@ export interface CachedFeedEntry {
   hasMore: boolean;
   nextCursor: number | null;
   cachedAt: number;
+  isStale?: boolean;
 }
 
 export async function saveCachedFeed(
@@ -371,16 +423,39 @@ export async function saveCachedFeed(
 
 export async function loadCachedFeed(userId: string): Promise<CachedFeedEntry | null> {
   const entry = await idbGet<CachedFeedEntry>(`feed:${userId}`);
-  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
-    return null;
+  if (!entry || !entry.cachedAt) return null;
+  const age = Date.now() - entry.cachedAt;
+  if (age > MAX_STALE_CACHE_AGE_MS) return null;
+  return { ...entry, isStale: age > FIVE_MINUTE_CACHE_TTL_MS };
+}
+
+export async function updateCachedPostInFeed(
+  currentUserId: string,
+  postId: string,
+  updater: (post: Post) => Post,
+): Promise<void> {
+  const feedEntry = await idbGet<CachedFeedEntry>(`feed:${currentUserId}`);
+  if (feedEntry && Array.isArray(feedEntry.posts)) {
+    let changed = false;
+    const nextPosts = feedEntry.posts.map((p) => {
+      if (p.id !== postId) return p;
+      changed = true;
+      return updater(p);
+    });
+    if (changed) {
+      await idbSet(`feed:${currentUserId}`, {
+        ...feedEntry,
+        posts: nextPosts,
+      } satisfies CachedFeedEntry);
+    }
   }
-  return entry;
 }
 
 export interface CachedStatusesEntry<TGroup = unknown> {
   myGroup: TGroup | null;
   groups: TGroup[];
   cachedAt: number;
+  isStale?: boolean;
 }
 
 export async function saveCachedStatuses<TGroup = unknown>(
@@ -399,16 +474,17 @@ export async function loadCachedStatuses<TGroup = unknown>(
   userId: string,
 ): Promise<CachedStatusesEntry<TGroup> | null> {
   const entry = await idbGet<CachedStatusesEntry<TGroup>>(`statuses:${userId}`);
-  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
-    return null;
-  }
-  return entry;
+  if (!entry || !entry.cachedAt) return null;
+  const age = Date.now() - entry.cachedAt;
+  if (age > MAX_STALE_CACHE_AGE_MS) return null;
+  return { ...entry, isStale: age > FIVE_MINUTE_CACHE_TTL_MS };
 }
 
 export interface CachedThreadsEntry<TThread = unknown> {
   threads: TThread[];
   hasMore: boolean;
   cachedAt: number;
+  isStale?: boolean;
 }
 
 export async function saveCachedThreads<TThread = unknown>(
@@ -427,10 +503,10 @@ export async function loadCachedThreads<TThread = unknown>(
   userId: string,
 ): Promise<CachedThreadsEntry<TThread> | null> {
   const entry = await idbGet<CachedThreadsEntry<TThread>>(`threads:${userId}`);
-  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
-    return null;
-  }
-  return entry;
+  if (!entry || !entry.cachedAt) return null;
+  const age = Date.now() - entry.cachedAt;
+  if (age > MAX_STALE_CACHE_AGE_MS) return null;
+  return { ...entry, isStale: age > FIVE_MINUTE_CACHE_TTL_MS };
 }
 
 export interface CachedGroupMessagesEntry<TMessage = unknown> {
@@ -439,6 +515,7 @@ export interface CachedGroupMessagesEntry<TMessage = unknown> {
   hasMore: boolean;
   oldestCursor: number | null;
   cachedAt: number;
+  isStale?: boolean;
 }
 
 export async function saveCachedGroupMessages<TMessage = unknown>(
@@ -463,10 +540,10 @@ export async function loadCachedGroupMessages<TMessage = unknown>(
   groupKey: string,
 ): Promise<CachedGroupMessagesEntry<TMessage> | null> {
   const entry = await idbGet<CachedGroupMessagesEntry<TMessage>>(`group_msgs:${userId}:${groupKey}`);
-  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
-    return null;
-  }
-  return entry;
+  if (!entry || !entry.cachedAt) return null;
+  const age = Date.now() - entry.cachedAt;
+  if (age > MAX_STALE_CACHE_AGE_MS) return null;
+  return { ...entry, isStale: age > FIVE_MINUTE_CACHE_TTL_MS };
 }
 
 export interface CachedDmMessagesEntry<TMessage = unknown> {
@@ -474,6 +551,7 @@ export interface CachedDmMessagesEntry<TMessage = unknown> {
   hasMore: boolean;
   oldestCursor: number | null;
   cachedAt: number;
+  isStale?: boolean;
 }
 
 export async function saveCachedDmMessages<TMessage = unknown>(
@@ -496,10 +574,10 @@ export async function loadCachedDmMessages<TMessage = unknown>(
   chatRoomId: string,
 ): Promise<CachedDmMessagesEntry<TMessage> | null> {
   const entry = await idbGet<CachedDmMessagesEntry<TMessage>>(`dm_msgs:${userId}:${chatRoomId}`);
-  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
-    return null;
-  }
-  return entry;
+  if (!entry || !entry.cachedAt) return null;
+  const age = Date.now() - entry.cachedAt;
+  if (age > MAX_STALE_CACHE_AGE_MS) return null;
+  return { ...entry, isStale: age > FIVE_MINUTE_CACHE_TTL_MS };
 }
 
 const SUPABASE_HEALTH_KEY = 'supabase_health';
@@ -536,6 +614,7 @@ export interface CachedArtistsEntry {
   myArtistProfile: ArtistProfile | null;
   hasMore: boolean;
   cachedAt: number;
+  isStale?: boolean;
 }
 
 export async function saveCachedArtists(
@@ -553,8 +632,31 @@ export async function saveCachedArtists(
 
 export async function loadCachedArtists(): Promise<CachedArtistsEntry | null> {
   const entry = await idbGet<CachedArtistsEntry>(ARTISTS_CACHE_KEY);
-  if (!entry || !entry.cachedAt || Date.now() - entry.cachedAt > FIVE_MINUTE_CACHE_TTL_MS) {
-    return null;
+  if (!entry || !entry.cachedAt) return null;
+  const age = Date.now() - entry.cachedAt;
+  if (age > MAX_STALE_CACHE_AGE_MS) return null;
+  return { ...entry, isStale: age > FIVE_MINUTE_CACHE_TTL_MS };
+}
+
+function getAnnouncementWatDayKey(): string {
+  const watMs = Date.now() + 3600 * 1000;
+  return new Date(watMs).toISOString().slice(0, 10);
+}
+
+export function isAnnouncementDismissedToday(announcementId: string): boolean {
+  try {
+    const key = `kenpoly_announcement_dismissed:${announcementId}`;
+    return window.localStorage.getItem(key) === getAnnouncementWatDayKey();
+  } catch {
+    return false;
   }
-  return entry;
+}
+
+export function dismissAnnouncementForToday(announcementId: string): void {
+  try {
+    const key = `kenpoly_announcement_dismissed:${announcementId}`;
+    window.localStorage.setItem(key, getAnnouncementWatDayKey());
+  } catch {
+    // Ignore storage errors
+  }
 }

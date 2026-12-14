@@ -33,9 +33,9 @@ import {
   MARKETPLACE_CATEGORIES,
 } from '../constants/kenpoly';
 import type { BoostPlanId, MarketplaceItem, User, UserSummary } from '../types';
-import { compressImageFiles } from '../utils/imageCompress';
+import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
 import { formatRelativeTime } from '../utils/time';
-import { fetchWithTimeout } from '../utils/network';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import {
   formatVideoDuration,
   inspectVideoFile,
@@ -176,7 +176,7 @@ export function MarketplacePage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({ items: [] }));
       if (!res.ok) {
@@ -208,7 +208,7 @@ export function MarketplacePage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({ items: [] }));
       if (!res.ok) {
@@ -253,7 +253,7 @@ export function MarketplacePage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({ items: [] }));
       if (!res.ok) {
@@ -278,7 +278,7 @@ export function MarketplacePage({
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.item) {
@@ -363,7 +363,7 @@ export function MarketplacePage({
     }
 
     for (const f of picked) {
-      if (!f.type.startsWith('image/')) {
+      if (!isAcceptableImageFile(f)) {
         setCreateError('Please choose valid photo files only.');
         return;
       }
@@ -477,7 +477,10 @@ export function MarketplacePage({
           formData.append('videoDurationSeconds', String(videoDurationSeconds));
         }
       } else {
-        const compressed = await compressImageFiles(photoFiles, { maxDimension: 1440 });
+        const compressed = await compressImageFiles(photoFiles, {
+          maxDimension: 1080,
+          maxBytes: 480 * 1024,
+        });
         for (const pf of compressed) {
           formData.append('media', pf);
         }
@@ -809,9 +812,18 @@ export function MarketplacePage({
         </div>
 
         {loadingDetail ? (
-          <p className="py-12 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-            Loading item...
-          </p>
+          <div aria-label="Loading item" className="p-4 space-y-4">
+            <div className="h-64 w-full rounded-2xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            <div className="h-6 w-2/3 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            <div className="h-5 w-32 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            <div className="flex items-center gap-3 pt-2">
+              <div className="w-11 h-11 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+              <div className="flex-1 space-y-2">
+                <div className="h-3.5 w-36 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="h-2.5 w-24 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              </div>
+            </div>
+          </div>
         ) : detailError || !item ? (
           <div className="py-12 px-5 text-center space-y-3">
             <p className="text-sm font-semibold text-red-600">
@@ -1649,9 +1661,21 @@ export function MarketplacePage({
 
           {/* 2-Column Market Grid */}
           {loading ? (
-            <p className="py-12 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-              Loading items...
-            </p>
+            <div aria-label="Loading marketplace items" className="grid grid-cols-2 gap-3">
+              {[0, 1, 2, 3].map((card) => (
+                <div
+                  key={card}
+                  className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#1B1529] overflow-hidden"
+                >
+                  <div className="h-36 sm:h-44 bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  <div className="p-3 space-y-2">
+                    <div className="h-3.5 w-4/5 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    <div className="h-4 w-1/2 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    <div className="h-2.5 w-2/3 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  </div>
+                </div>
+              ))}
+            </div>
           ) : browseError && items.length === 0 ? (
             <div className="py-10 px-4 text-center space-y-3 rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529]">
               <p role="alert" className="text-sm font-semibold text-red-600 dark:text-red-400">
@@ -1821,9 +1845,21 @@ export function MarketplacePage({
         /* MY LISTINGS TAB */
         <div className="p-4 space-y-3">
           {loadingMyItems ? (
-            <p className="py-10 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-              Loading your listings...
-            </p>
+            <div aria-label="Loading your listings" className="space-y-3">
+              {[0, 1, 2].map((row) => (
+                <div
+                  key={row}
+                  className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 flex items-center gap-3"
+                >
+                  <div className="w-16 h-16 rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+                  <div className="flex-1 space-y-2">
+                    <div className="h-3.5 w-2/3 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    <div className="h-4 w-24 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    <div className="h-2.5 w-1/2 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  </div>
+                </div>
+              ))}
+            </div>
           ) : myItemsError && myItems.length === 0 ? (
             <div className="py-10 px-4 text-center space-y-3 rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529]">
               <p role="alert" className="text-sm font-semibold text-red-600 dark:text-red-400">
@@ -2042,7 +2078,7 @@ export function MarketplacePage({
                 ref={photoInputRef}
                 type="file"
                 multiple
-                accept="image/*"
+                accept="image/*,.heic,.heif"
                 className="hidden"
                 onChange={handleSelectPhotos}
               />

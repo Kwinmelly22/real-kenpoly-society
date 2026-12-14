@@ -6,6 +6,8 @@ import {
 } from '../../constants/kenpoly';
 import type {
   AnonymousReactionEmoji,
+  AppSuggestion,
+  HomeAnnouncement,
   NotificationType,
   User,
   UserSummary,
@@ -731,4 +733,177 @@ export async function setMetaStoreJson(keyId: string, nameLabel: string, value: 
     },
     { onConflict: 'id' },
   );
+}
+
+export const HOME_ANNOUNCEMENT_KEY = '__meta_home_announcement';
+export const APP_SUGGESTIONS_KEY = '__meta_app_suggestions';
+
+export async function getActiveHomeAnnouncement(): Promise<HomeAnnouncement | null> {
+  try {
+    const { data, error } = await supabase
+      .from('home_announcements')
+      .select('id, message, created_by, created_at, updated_at')
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (!error && data && typeof data.message === 'string' && data.message.trim()) {
+      return {
+        id: String(data.id),
+        message: String(data.message).trim(),
+        createdBy: String(data.created_by || ''),
+        createdAt: Number(data.created_at) || Date.now(),
+        updatedAt: Number(data.updated_at) || Date.now(),
+      };
+    }
+  } catch {
+    // Fallback to meta store below
+  }
+  const meta = await getMetaStoreJson<HomeAnnouncement | null>(HOME_ANNOUNCEMENT_KEY, null);
+  return meta && typeof meta.message === 'string' && meta.message.trim() ? meta : null;
+}
+
+export async function saveHomeAnnouncement(
+  createdBy: string,
+  message: string,
+): Promise<HomeAnnouncement> {
+  const now = Date.now();
+  const next: HomeAnnouncement = {
+    id: generateUuid(),
+    message: message.trim(),
+    createdBy,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await setMetaStoreJson(HOME_ANNOUNCEMENT_KEY, 'Home Announcement Banner', next);
+  try {
+    await supabase.from('home_announcements').delete().neq('id', '__none__');
+    await supabase.from('home_announcements').insert({
+      id: next.id,
+      message: next.message,
+      created_by: next.createdBy,
+      created_at: next.createdAt,
+      updated_at: next.updatedAt,
+    });
+  } catch {
+    // Meta store already holds announcement
+  }
+  return next;
+}
+
+export async function clearHomeAnnouncement(): Promise<void> {
+  await setMetaStoreJson(HOME_ANNOUNCEMENT_KEY, 'Home Announcement Banner', null);
+  try {
+    await supabase.from('home_announcements').delete().neq('id', '__none__');
+  } catch {
+    // Meta store already cleared
+  }
+}
+
+interface StoredSuggestionRecord {
+  id: string;
+  userId: string;
+  category: 'bug' | 'feature';
+  message: string;
+  screenshotUrl: string | null;
+  createdAt: number;
+}
+
+export async function saveAppSuggestion(params: {
+  userId: string;
+  category: 'bug' | 'feature';
+  message: string;
+  screenshotUrl: string | null;
+}): Promise<StoredSuggestionRecord> {
+  const rec: StoredSuggestionRecord = {
+    id: generateUuid(),
+    userId: params.userId,
+    category: params.category,
+    message: params.message.trim(),
+    screenshotUrl: params.screenshotUrl,
+    createdAt: Date.now(),
+  };
+
+  let insertedInTable = false;
+  try {
+    const { error } = await supabase.from('app_suggestions').insert({
+      id: rec.id,
+      user_id: rec.userId,
+      category: rec.category,
+      message: rec.message,
+      screenshot_url: rec.screenshotUrl,
+      created_at: rec.createdAt,
+    });
+    if (!error) insertedInTable = true;
+  } catch {
+    // Use meta store fallback below
+  }
+
+  if (!insertedInTable) {
+    const list = await getMetaStoreJson<StoredSuggestionRecord[]>(APP_SUGGESTIONS_KEY, []);
+    list.unshift(rec);
+    await setMetaStoreJson(APP_SUGGESTIONS_KEY, 'App Suggestions & Bug Reports', list.slice(0, 200));
+  }
+
+  return rec;
+}
+
+export async function listHydratedAppSuggestions(limit = 50): Promise<AppSuggestion[]> {
+  let rawRecords: StoredSuggestionRecord[] = [];
+  try {
+    const { data, error } = await supabase
+      .from('app_suggestions')
+      .select('id, user_id, category, message, screenshot_url, created_at')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (!error && Array.isArray(data)) {
+      rawRecords = (data as Array<Record<string, unknown>>).map((r) => ({
+        id: String(r.id),
+        userId: String(r.user_id),
+        category: r.category === 'bug' ? 'bug' : 'feature',
+        message: String(r.message || ''),
+        screenshotUrl: typeof r.screenshot_url === 'string' ? r.screenshot_url : null,
+        createdAt: Number(r.created_at) || Date.now(),
+      }));
+    }
+  } catch {
+    // Fallback below
+  }
+
+  const metaList = await getMetaStoreJson<StoredSuggestionRecord[]>(APP_SUGGESTIONS_KEY, []);
+  if (metaList.length > 0) {
+    const seen = new Set(rawRecords.map((r) => r.id));
+    for (const m of metaList) {
+      if (!seen.has(m.id)) {
+        rawRecords.push(m);
+      }
+    }
+    rawRecords.sort((a, b) => b.createdAt - a.createdAt);
+    rawRecords = rawRecords.slice(0, limit);
+  }
+
+  if (rawRecords.length === 0) return [];
+  const profilesMap = await fetchProfilesMap(rawRecords.map((r) => r.userId));
+  return rawRecords.map((r) => {
+    const prof = profilesMap.get(r.userId);
+    const user: UserSummary = prof
+      ? formatUserSummary(prof)
+      : {
+          id: r.userId,
+          fullName: 'Kenpoly Student',
+          nickname: 'student',
+          department: '',
+          level: '',
+          profilePhoto: null,
+          isOwner: false,
+        };
+    return {
+      id: r.id,
+      userId: r.userId,
+      category: r.category,
+      message: r.message,
+      screenshotUrl: r.screenshotUrl,
+      createdAt: r.createdAt,
+      user,
+    };
+  });
 }

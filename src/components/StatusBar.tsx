@@ -131,8 +131,13 @@ export function StatusBar({
         })}
 
         {loading && groups.length === 0 && (
-          <div className="flex items-center h-[62px] px-2 text-xs text-zinc-400 dark:text-zinc-500 whitespace-nowrap">
-            Loading statuses...
+          <div className="flex items-center gap-3.5 shrink-0" aria-label="Loading statuses">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className="flex flex-col items-center gap-1.5 w-[68px] animate-pulse">
+                <div className="w-[62px] h-[62px] rounded-full bg-zinc-200 dark:bg-[#241D35]" />
+                <div className="h-2.5 w-11 rounded bg-zinc-200 dark:bg-[#241D35]" />
+              </div>
+            ))}
           </div>
         )}
       </div>

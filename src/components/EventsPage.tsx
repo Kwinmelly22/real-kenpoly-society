@@ -16,8 +16,8 @@ import {
   X,
 } from 'lucide-react';
 import type { CampusEvent, EventComment, EventRsvpStatus } from '../types';
-import { compressImageFile } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
 import { FullscreenMediaModal, ProgressiveImage } from './MediaViewer';
@@ -102,7 +102,7 @@ export function EventsPage({
       const res = await fetchWithTimeout(
         '/api/events?limit=10&upcomingOffset=0&pastOffset=0',
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -134,7 +134,7 @@ export function EventsPage({
       const res = await fetchWithTimeout(
         `/api/events?limit=10&upcomingOffset=${upcomingOffset}&pastOffset=${pastOffset}`,
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -184,7 +184,7 @@ export function EventsPage({
         const res = await fetchWithTimeout(
           `/api/events/${encodeURIComponent(eventId)}`,
           { headers: { Authorization: `Bearer ${token}` } },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.event) {
@@ -238,8 +238,8 @@ export function EventsPage({
     if (!file) return;
     setCreateError('');
 
-    if (!file.type.startsWith('image/')) {
-      setCreateError('Please choose a valid image file (JPG, PNG, WebP).');
+    if (!isAcceptableImageFile(file)) {
+      setCreateError('Please choose a valid image file (JPG, PNG, WebP, or HEIC).');
       return;
     }
     if (file.size > 5 * 1024 * 1024) {
@@ -291,7 +291,10 @@ export function EventsPage({
 
     setCreating(true);
     try {
-      const compressedCover = await compressImageFile(photoFile, { maxDimension: 1440 });
+      const compressedCover = await compressImageFile(photoFile, {
+        maxDimension: 1080,
+        maxBytes: 480 * 1024,
+      });
       const formData = new FormData();
       formData.append('title', cleanTitle);
       formData.append('eventDate', eventDate);
@@ -309,7 +312,7 @@ export function EventsPage({
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         },
-        10000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.event) {
@@ -646,7 +649,17 @@ export function EventsPage({
           </div>
 
           {loadingDetail ? (
-            <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] py-2">Loading comments...</p>
+            <div aria-label="Loading comments" className="space-y-2.5 py-2">
+              {[0, 1].map((row) => (
+                <div key={row} className="flex items-start gap-2.5">
+                  <div className="w-8 h-8 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+                  <div className="flex-1 rounded-xl border border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221] p-3 space-y-2">
+                    <div className="h-3 w-32 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    <div className="h-3 w-4/5 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  </div>
+                </div>
+              ))}
+            </div>
           ) : eventComments.length === 0 ? (
             <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] py-2">
               No comments yet. Ask a question or share excitement about this event.
@@ -699,7 +712,7 @@ export function EventsPage({
               value={commentText}
               onChange={(e) => setCommentText(e.target.value)}
               placeholder="Write a comment..."
-              className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] px-3.5 text-sm text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+              className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] px-3.5 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
             />
             <button
               type="submit"
@@ -805,8 +818,20 @@ export function EventsPage({
 
       {/* Events Feed */}
       {loading ? (
-        <div className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-          <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">Loading events...</p>
+        <div aria-label="Loading events" className="space-y-3">
+          {[0, 1].map((card) => (
+            <div
+              key={card}
+              className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden"
+            >
+              <div className="w-full h-48 sm:h-56 bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              <div className="p-4 space-y-2.5">
+                <div className="h-4 w-3/4 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="h-3 w-1/2 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="h-3 w-2/5 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              </div>
+            </div>
+          ))}
         </div>
       ) : displayedEvents.length === 0 ? (
         <div className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] px-6 py-12 text-center space-y-3">
@@ -1003,7 +1028,7 @@ export function EventsPage({
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder="e.g. Kenpoly Freshers Welcome Meet"
                   required
-                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                 />
               </div>
 
@@ -1014,7 +1039,7 @@ export function EventsPage({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
+                  accept="image/*,.heic,.heif"
                   className="hidden"
                   onChange={handleSelectPhoto}
                 />
@@ -1055,7 +1080,7 @@ export function EventsPage({
                     value={eventDate}
                     onChange={(e) => setEventDate(e.target.value)}
                     required
-                    className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                    className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                   />
                 </div>
                 <div>
@@ -1067,7 +1092,7 @@ export function EventsPage({
                     value={eventTime}
                     onChange={(e) => setEventTime(e.target.value)}
                     required
-                    className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                    className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                   />
                 </div>
               </div>
@@ -1083,7 +1108,7 @@ export function EventsPage({
                   onChange={(e) => setLocation(e.target.value)}
                   placeholder="e.g. Kenpoly Auditorium, Bori"
                   required
-                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                 />
               </div>
 
@@ -1097,7 +1122,7 @@ export function EventsPage({
                   value={dressCode}
                   onChange={(e) => setDressCode(e.target.value)}
                   placeholder="e.g. Purple & White / Casual"
-                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                 />
               </div>
 
@@ -1112,7 +1137,7 @@ export function EventsPage({
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="Share full details about the event..."
                   required
-                  className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                  className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                 />
               </div>
 

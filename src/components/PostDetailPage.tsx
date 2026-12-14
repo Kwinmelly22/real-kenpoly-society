@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, RefreshCw } from 'lucide-react';
 import type { Post, PostComment } from '../types';
-import { fetchWithTimeout } from '../utils/network';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout, updateCachedPostInFeed } from '../utils/network';
 import { CreatePostModal } from './CreatePostModal';
 import { PostCard } from './PostCard';
 
@@ -42,7 +42,7 @@ export function PostDetailPage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.post) {
@@ -64,12 +64,18 @@ export function PostDetailPage({
 
   function handleLikeUpdated(_pid: string, liked: boolean, likesCount: number) {
     setPost((prev) => (prev ? { ...prev, likedByMe: liked, likesCount } : null));
+    updateCachedPostInFeed(currentUserId, _pid, (p) => ({ ...p, likedByMe: liked, likesCount }));
   }
 
   function handleCommentAdded(_pid: string, comment: PostComment, commentsCount: number) {
     setPost((prev) =>
       prev ? { ...prev, commentsCount, comments: [...prev.comments, comment] } : null,
     );
+    updateCachedPostInFeed(currentUserId, _pid, (p) => ({
+      ...p,
+      commentsCount,
+      comments: [...p.comments, comment],
+    }));
   }
 
   function handlePostUpdated(updatedPost: Post) {
@@ -97,8 +103,22 @@ export function PostDetailPage({
       </div>
 
       {loading ? (
-        <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-          <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">Loading post...</p>
+        <div
+          aria-label="Loading post"
+          className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 space-y-3"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+            <div className="flex-1 space-y-2">
+              <div className="h-3.5 w-36 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              <div className="h-2.5 w-24 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            </div>
+          </div>
+          <div className="space-y-2">
+            <div className="h-3 w-full rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            <div className="h-3 w-4/5 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+          </div>
+          <div className="h-52 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
         </div>
       ) : error || !post ? (
         <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center space-y-4">

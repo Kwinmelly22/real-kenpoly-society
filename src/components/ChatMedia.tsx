@@ -14,7 +14,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { compressImageFiles } from '../utils/imageCompress';
+import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
 import { formatDuration } from '../utils/time';
 import { formatVideoDuration, inspectVideoFile } from '../utils/videoUpload';
 import { FullscreenMediaModal, PostVideoPlayer } from './MediaViewer';
@@ -302,7 +302,7 @@ export function ChatComposer({
     }
 
     for (const file of picked) {
-      if (!file.type.startsWith('image/')) {
+      if (!isAcceptableImageFile(file)) {
         setMediaError('Please select valid image files only.');
         return;
       }
@@ -381,7 +381,7 @@ export function ChatComposer({
     try {
       const filesToSend =
         current.type === 'photo'
-          ? await compressImageFiles(current.files, { maxDimension: 1440 })
+          ? await compressImageFiles(current.files, { maxDimension: 1080, maxBytes: 480 * 1024 })
           : current.files;
 
       await onSendMedia({
@@ -715,7 +715,7 @@ export function ChatComposer({
         ref={photoInputRef}
         type="file"
         multiple
-        accept="image/*"
+        accept="image/*,.heic,.heif"
         aria-label="Choose photos from gallery"
         className="hidden"
         onChange={handleSelectPhotos}

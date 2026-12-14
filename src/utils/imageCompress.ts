@@ -5,7 +5,7 @@ export interface CompressImageOptions {
   maxBytes?: number;
 }
 
-const DEFAULT_MAX_DIMENSION = 1280;
+const DEFAULT_MAX_DIMENSION = 1080;
 const DEFAULT_QUALITY = 0.8;
 const DEFAULT_SKIP_BELOW_BYTES = 140 * 1024;
 const DEFAULT_MAX_BYTES = 480 * 1024;
@@ -14,6 +14,57 @@ function replaceFileExtension(filename: string, ext: string): string {
   const dot = filename.lastIndexOf('.');
   const base = dot > 0 ? filename.slice(0, dot) : filename;
   return `${base}${ext}`;
+}
+
+export function isHeicFile(file: File): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (mime === 'image/heic' || mime === 'image/heif' || mime === 'image/heic-sequence' || mime === 'image/heif-sequence') {
+    return true;
+  }
+  const name = (file.name || '').toLowerCase();
+  return name.endsWith('.heic') || name.endsWith('.heif');
+}
+
+export function isAcceptableImageFile(file: File): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  const name = (file.name || '').toLowerCase();
+  return (
+    name.endsWith('.jpg') ||
+    name.endsWith('.jpeg') ||
+    name.endsWith('.png') ||
+    name.endsWith('.webp') ||
+    name.endsWith('.gif') ||
+    name.endsWith('.heic') ||
+    name.endsWith('.heif')
+  );
+}
+
+async function convertHeicToJpegIfNeeded(file: File): Promise<File> {
+  if (!isHeicFile(file)) return file;
+  try {
+    const heicMod = await import('heic2any');
+    const heic2anyFn = (heicMod.default ?? heicMod) as unknown as (opts: {
+      blob: Blob;
+      toType?: string;
+      quality?: number;
+    }) => Promise<Blob | Blob[]>;
+    const converted = await heic2anyFn({
+      blob: file,
+      toType: 'image/jpeg',
+      quality: 0.88,
+    });
+    const outBlob = Array.isArray(converted) ? converted[0] : converted;
+    if (outBlob && outBlob.size > 0) {
+      return new File([outBlob], replaceFileExtension(file.name || 'photo.jpg', '.jpg'), {
+        type: 'image/jpeg',
+        lastModified: Date.now(),
+      });
+    }
+  } catch {
+    // Fall back to browser native decoder if supported (e.g., Safari)
+  }
+  return file;
 }
 
 async function decodeImageSource(file: File): Promise<{
@@ -107,40 +158,55 @@ async function renderBestBlobAtSize(
 }
 
 /**
- * Compresses JPEG/PNG/WebP images in-browser before uploading to Supabase Storage
- * so all uploaded photos stay strictly under 500KB and load fast on mobile networks.
+ * Compresses JPG/PNG/WebP/HEIC/HEIF images in-browser (converting HEIC -> JPG first)
+ * so all uploaded photos fit max 1080px and stay strictly under 500KB.
  */
 export async function compressImageFile(
   file: File,
   options: CompressImageOptions = {},
 ): Promise<File> {
-  if (!file.type.startsWith('image/') || file.type === 'image/gif') {
+  if (!isAcceptableImageFile(file)) {
     return file;
   }
 
-  const maxDimension = options.maxDimension ?? DEFAULT_MAX_DIMENSION;
+  const workingFile = await convertHeicToJpegIfNeeded(file);
+  if (workingFile.type === 'image/gif' && workingFile.size <= (options.maxBytes ?? DEFAULT_MAX_BYTES)) {
+    return workingFile;
+  }
+
+  const maxDimension = Math.min(options.maxDimension ?? DEFAULT_MAX_DIMENSION, 1080);
   const initialQuality = options.quality ?? DEFAULT_QUALITY;
   const skipBelowBytes = options.skipBelowBytes ?? DEFAULT_SKIP_BELOW_BYTES;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
 
   try {
-    const source = await decodeImageSource(file);
+    const source = await decodeImageSource(workingFile);
     try {
       const { width, height } = source;
-      if (width <= 0 || height <= 0) return file;
+      if (width <= 0 || height <= 0) return workingFile;
 
       const needsResize = width > maxDimension || height > maxDimension;
-      if (!needsResize && file.size <= skipBelowBytes && file.size <= maxBytes) {
-        return file;
+      const isAlreadyWebFriendly =
+        workingFile.type === 'image/jpeg' ||
+        workingFile.type === 'image/png' ||
+        workingFile.type === 'image/webp';
+
+      if (
+        isAlreadyWebFriendly &&
+        !needsResize &&
+        workingFile.size <= skipBelowBytes &&
+        workingFile.size <= maxBytes
+      ) {
+        return workingFile;
       }
 
       let scale = needsResize ? Math.min(maxDimension / width, maxDimension / height) : 1;
       let bestCandidate: { blob: Blob; mime: string; ext: string } | null = null;
       const qualitySteps = Array.from(
-        new Set([initialQuality, 0.7, 0.56, 0.42].map((q) => Math.min(q, initialQuality))),
+        new Set([initialQuality, 0.72, 0.56, 0.42, 0.3].map((q) => Math.min(q, initialQuality))),
       );
 
-      for (let dimPass = 0; dimPass < 3; dimPass++) {
+      for (let dimPass = 0; dimPass < 4; dimPass++) {
         const targetWidth = Math.max(1, Math.round(width * scale));
         const targetHeight = Math.max(1, Math.round(height * scale));
 
@@ -151,36 +217,54 @@ export async function compressImageFile(
             bestCandidate = candidate;
           }
           if (candidate.blob.size <= maxBytes) {
-            if (!needsResize && file.size <= maxBytes && candidate.blob.size >= file.size) {
-              return file;
+            if (
+              isAlreadyWebFriendly &&
+              !needsResize &&
+              workingFile.size <= maxBytes &&
+              candidate.blob.size >= workingFile.size
+            ) {
+              return workingFile;
             }
-            return new File([candidate.blob], replaceFileExtension(file.name, candidate.ext), {
-              type: candidate.mime,
-              lastModified: Date.now(),
-            });
+            return new File(
+              [candidate.blob],
+              replaceFileExtension(workingFile.name || 'photo.jpg', candidate.ext),
+              {
+                type: candidate.mime,
+                lastModified: Date.now(),
+              },
+            );
           }
         }
 
         // Still over maxBytes -> scale down further
         const nextScale = scale * 0.72;
-        if (Math.max(width, height) * nextScale < 540) break;
+        if (Math.max(width, height) * nextScale < 360) break;
         scale = nextScale;
       }
 
-      if (!bestCandidate) return file;
-      if (!needsResize && file.size <= maxBytes && bestCandidate.blob.size >= file.size) {
-        return file;
+      if (!bestCandidate) return workingFile;
+      if (
+        isAlreadyWebFriendly &&
+        !needsResize &&
+        workingFile.size <= maxBytes &&
+        bestCandidate.blob.size >= workingFile.size
+      ) {
+        return workingFile;
       }
 
-      return new File([bestCandidate.blob], replaceFileExtension(file.name, bestCandidate.ext), {
-        type: bestCandidate.mime,
-        lastModified: Date.now(),
-      });
+      return new File(
+        [bestCandidate.blob],
+        replaceFileExtension(workingFile.name || 'photo.jpg', bestCandidate.ext),
+        {
+          type: bestCandidate.mime,
+          lastModified: Date.now(),
+        },
+      );
     } finally {
       source.cleanup();
     }
   } catch {
-    return file;
+    return workingFile;
   }
 }
 

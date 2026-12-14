@@ -6,6 +6,7 @@ import type {
   User,
 } from '../types';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   fetchWithTimeout,
   loadCachedGroup,
   loadCachedGroupMessages,
@@ -51,6 +52,7 @@ export function DepartmentGroupChatPage({
   const [oldestCursor, setOldestCursor] = useState<number | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [slowNotice, setSlowNotice] = useState(false);
   const [error, setError] = useState('');
   const [viewerImages, setViewerImages] = useState<string[] | null>(null);
   const [viewerIndex, setViewerIndex] = useState(0);
@@ -99,8 +101,13 @@ export function DepartmentGroupChatPage({
 
   const loadMessages = useCallback(
     async (silent = false) => {
-      if (!silent && messagesLengthRef.current === 0) {
+      const hasExisting = messagesLengthRef.current > 0;
+      if (!silent && !hasExisting) {
         setLoading(true);
+      }
+      let slowTimer = 0;
+      if (!silent && hasExisting) {
+        slowTimer = window.setTimeout(() => setSlowNotice(true), 4000);
       }
       try {
         const res = await fetchWithTimeout(
@@ -108,15 +115,26 @@ export function DepartmentGroupChatPage({
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          15000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           if (!silent) {
-            setError(typeof data.error === 'string' ? data.error : 'Could not load group chat. Tap to retry.');
+            if (messagesLengthRef.current > 0) {
+              setSlowNotice(true);
+            } else {
+              setError(
+                typeof navigator !== 'undefined' && navigator.onLine === false
+                  ? 'No internet. Tap to retry when online.'
+                  : typeof data.error === 'string'
+                    ? data.error
+                    : 'Could not load group chat. Tap to retry.',
+              );
+            }
           }
           return;
         }
+        setSlowNotice(false);
         setError('');
         let nextGroup: DepartmentGroupSummary | null = null;
         if (data.group) {
@@ -169,13 +187,20 @@ export function DepartmentGroupChatPage({
         );
       } catch (err) {
         if (!silent) {
-          setError(
-            err instanceof Error
-              ? `${err.message} Tap to retry.`
-              : 'Network error. Could not load group chat. Tap to retry.',
-          );
+          if (messagesLengthRef.current > 0) {
+            setSlowNotice(true);
+          } else {
+            setError(
+              typeof navigator !== 'undefined' && navigator.onLine === false
+                ? 'No internet. Tap to retry when online.'
+                : err instanceof Error
+                  ? `${err.message} Tap to retry.`
+                  : 'Network error. Could not load group chat. Tap to retry.',
+            );
+          }
         }
       } finally {
+        window.clearTimeout(slowTimer);
         if (!silent) setLoading(false);
       }
     },
@@ -196,7 +221,7 @@ export function DepartmentGroupChatPage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        15000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return;
@@ -225,7 +250,14 @@ export function DepartmentGroupChatPage({
       if (document.visibilityState === 'hidden') return;
       void loadMessages(true);
     }, 4000);
-    return () => window.clearInterval(interval);
+    const handleOnline = () => {
+      void loadMessages(messagesLengthRef.current > 0);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('online', handleOnline);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser.id, token]);
 
@@ -290,7 +322,7 @@ export function DepartmentGroupChatPage({
           },
           body: JSON.stringify({ content: nextText }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.message) {
@@ -321,7 +353,7 @@ export function DepartmentGroupChatPage({
           method: 'DELETE',
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -405,7 +437,7 @@ export function DepartmentGroupChatPage({
             replyToMessageId: replySnapshot?.id ?? null,
           }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.message) {
@@ -584,10 +616,32 @@ export function DepartmentGroupChatPage({
             </button>
           </div>
         )}
+        {slowNotice && messages.length > 0 && (
+          <div className="px-3 py-1.5 rounded-xl bg-white dark:bg-[#161221] border border-[#DDD6FE] dark:border-[#2C2342] flex items-center justify-between gap-2">
+            <p className="text-[11px] font-medium text-[#5B21B6] dark:text-[#C4B5FD]">
+              Slow network, showing saved messages...
+            </p>
+            <button
+              type="button"
+              onClick={() => void loadMessages(false)}
+              className="text-[11px] font-bold text-[#4C1D95] dark:text-[#C4B5FD] hover:underline shrink-0 cursor-pointer"
+            >
+              Refresh
+            </button>
+          </div>
+        )}
         {loading && messages.length === 0 ? (
-          <p className="py-10 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-            Loading group chat...
-          </p>
+          <div className="py-3 space-y-3" aria-label="Loading group chat">
+            <div className="flex justify-start">
+              <div className="h-12 w-52 rounded-2xl rounded-bl-xs bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            </div>
+            <div className="flex justify-end">
+              <div className="h-12 w-48 rounded-2xl rounded-br-xs bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            </div>
+            <div className="flex justify-start">
+              <div className="h-10 w-40 rounded-2xl rounded-bl-xs bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+            </div>
+          </div>
         ) : error && messages.length === 0 ? (
           <div className="py-10 px-4 text-center space-y-3">
             <p role="alert" className="text-sm font-semibold text-zinc-700 dark:text-zinc-200">
@@ -602,7 +656,7 @@ export function DepartmentGroupChatPage({
               <span>Retry</span>
             </button>
           </div>
-        ) : messages.length === 0 ? (
+        ) : !loading && !error && messages.length === 0 ? (
           <div className="py-12 px-4 text-center space-y-2">
             <Users size={30} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
             <p className="text-sm font-semibold text-[#111111] dark:text-white">

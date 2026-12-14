@@ -1,17 +1,23 @@
 import type { ChatMessageType, MessageReplyPreview, NotificationItem, NotificationType } from '../../types';
 import {
+  SUPABASE_URL,
   generateUuid,
+  isImageFile,
+  isImageMime,
   removeSupabaseStorageUrls,
   supabase,
+  uploadFileToSupabaseStorage,
   uploadFilesToSupabaseStorage,
 } from '../supabase';
 import {
   MSG_META_KEY,
   applyArtistBadgeToUserSummary,
+  clearHomeAnnouncement,
   createNotification,
   errorResponse,
   fetchProfilesMap,
   formatUserSummary,
+  getActiveHomeAnnouncement,
   getArtistBadgesMap,
   getAuthUserFromRequest,
   getBlockedUserIdsFor,
@@ -19,8 +25,11 @@ import {
   getMetaStoreJson,
   isBlockedEitherWay,
   jsonResponse,
+  listHydratedAppSuggestions,
   parseMediaUrls,
   parseRequestBody,
+  saveAppSuggestion,
+  saveHomeAnnouncement,
   setMetaStoreJson,
   validatePostMediaSelection,
   validateVideoDurationInput,
@@ -110,11 +119,12 @@ export async function handleMessagingRoutes(
       .from('messages')
       .select('sender_id')
       .eq('receiver_id', auth.user.id)
+      .neq('sender_id', auth.user.id)
       .eq('is_read', false)
       .eq('deleted_for_receiver', false);
 
     const count = (Array.isArray(data) ? (data as Array<{ sender_id: string }>) : []).filter(
-      (r) => !blockedSet.has(r.sender_id),
+      (r) => r.sender_id !== auth.user.id && !blockedSet.has(r.sender_id),
     ).length;
     return jsonResponse({ count });
   }
@@ -184,7 +194,7 @@ export async function handleMessagingRoutes(
           createdAt: Number(r.created_at),
         });
       }
-      if (receiverId === currentUserId && !r.is_read) {
+      if (senderId !== currentUserId && receiverId === currentUserId && !r.is_read) {
         unreadByPartner.set(partnerId, (unreadByPartner.get(partnerId) || 0) + 1);
       }
     }
@@ -862,7 +872,7 @@ export async function handleMessagingRoutes(
       .eq('is_read', false);
 
     const count = (Array.isArray(data) ? (data as Array<{ actor_id: string | null }>) : []).filter(
-      (r) => !r.actor_id || !blockedSet.has(r.actor_id),
+      (r) => r.actor_id !== auth.user.id && (!r.actor_id || !blockedSet.has(r.actor_id)),
     ).length;
 
     return jsonResponse({ count });
@@ -954,6 +964,114 @@ export async function handleMessagingRoutes(
       ),
     );
     return jsonResponse({ ok: true, notifiedCount: list.length }, 201);
+  }
+
+  // HOME PAGE ANNOUNCEMENT BANNER (Public read to logged-in users, Owner-only write/delete)
+  if (path === '/api/announcement' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const announcement = await getActiveHomeAnnouncement();
+    return jsonResponse({ announcement });
+  }
+
+  if (path === '/api/announcement' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) {
+      return errorResponse('Only the app owner can set the Home Announcement Banner.', 403);
+    }
+    const { json } = await parseRequestBody(init);
+    const message = typeof json.message === 'string' ? json.message.trim() : '';
+    if (!message || message.length > 500) {
+      return errorResponse('Announcement message must be 1 to 500 characters.', 400);
+    }
+    const announcement = await saveHomeAnnouncement(auth.user.id, message);
+    return jsonResponse({ announcement }, 201);
+  }
+
+  if (path === '/api/announcement' && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) {
+      return errorResponse('Only the app owner can clear the Home Announcement Banner.', 403);
+    }
+    await clearHomeAnnouncement();
+    return jsonResponse({ ok: true, announcement: null });
+  }
+
+  // SUGGESTIONS & BUG REPORTS (Any logged-in user can submit, ONLY App Owner can read)
+  if (path === '/api/suggestions' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+
+    const { json, formData } = await parseRequestBody(init);
+    const category = json.category === 'bug' ? 'bug' : json.category === 'feature' ? 'feature' : null;
+    const message = typeof json.message === 'string' ? json.message.trim() : '';
+    if (!category) {
+      return errorResponse('Please select What is wrong? or What do you want us to add?', 400);
+    }
+    if (!message || message.length > 2000) {
+      return errorResponse('Suggestion or bug description must be 1 to 2000 characters.', 400);
+    }
+
+    const screenshotFile = getFormFiles(formData, 'screenshot')[0];
+    const providedScreenshotUrl =
+      typeof json.screenshotUrl === 'string' &&
+      json.screenshotUrl.startsWith(`${SUPABASE_URL}/storage/v1/object/public/`)
+        ? json.screenshotUrl.trim()
+        : '';
+
+    let screenshotUrl: string | null = providedScreenshotUrl || null;
+    if (!screenshotUrl && screenshotFile) {
+      if (!isImageFile(screenshotFile) && !isImageMime(screenshotFile.type)) {
+        return errorResponse('Screenshot must be a valid image file.', 400);
+      }
+      try {
+        screenshotUrl = await uploadFileToSupabaseStorage('posts', screenshotFile);
+      } catch (err) {
+        return errorResponse(
+          err instanceof Error ? err.message : 'Screenshot upload failed.',
+          400,
+        );
+      }
+    }
+
+    const saved = await saveAppSuggestion({
+      userId: auth.user.id,
+      category,
+      message,
+      screenshotUrl,
+    });
+
+    return jsonResponse(
+      {
+        ok: true,
+        suggestion: {
+          ...saved,
+          user: {
+            id: auth.user.id,
+            fullName: auth.user.fullName,
+            nickname: auth.user.nickname,
+            department: auth.user.department,
+            level: auth.user.level,
+            profilePhoto: auth.user.profilePhoto,
+            isOwner: auth.user.isOwner,
+          },
+        },
+        message: 'Thank you! We have received your suggestion. We are working on it.',
+      },
+      201,
+    );
+  }
+
+  if (path === '/api/suggestions' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) {
+      return errorResponse('Only the app owner can view user suggestions.', 403);
+    }
+    const suggestions = await listHydratedAppSuggestions(100);
+    return jsonResponse({ suggestions });
   }
 
   return null;

@@ -2,12 +2,14 @@ import type {
   Post,
   PostComment,
   PostCommentReplyPreview,
+  StatusViewer,
   UserStatusGroup,
   UserSummary,
 } from '../../types';
 import {
   generateUuid,
   isAudioMime,
+  isImageFile,
   isImageMime,
   isVideoMime,
   removeSupabaseStorageUrls,
@@ -949,11 +951,19 @@ export async function handleFeedRoutes(
       supabase.from('status_views').select('status_id, viewer_id').in('status_id', statusIds),
     ]);
 
+    const statusOwnerMap = new Map<string, string>();
+    for (const r of rows) {
+      statusOwnerMap.set(String(r.id), String(r.user_id));
+    }
+
     const viewsCountMap = new Map<string, number>();
     const viewedByMeSet = new Set<string>();
     if (Array.isArray(viewsRows)) {
       for (const v of viewsRows as Array<{ status_id: string; viewer_id: string }>) {
-        viewsCountMap.set(v.status_id, (viewsCountMap.get(v.status_id) || 0) + 1);
+        const ownerId = statusOwnerMap.get(v.status_id);
+        if (v.viewer_id !== ownerId) {
+          viewsCountMap.set(v.status_id, (viewsCountMap.get(v.status_id) || 0) + 1);
+        }
         if (v.viewer_id === currentUserId) viewedByMeSet.add(v.status_id);
       }
     }
@@ -975,7 +985,7 @@ export async function handleFeedRoutes(
         createdAt: Number(r.created_at),
         expiresAt: Number(r.expires_at),
         viewedByMe,
-        viewsCount: isMine ? viewsCountMap.get(stId) || 0 : 0,
+        viewsCount: viewsCountMap.get(stId) || 0,
       };
 
       const existing = groupMap.get(uId);
@@ -1018,7 +1028,7 @@ export async function handleFeedRoutes(
     }
 
     let mediaType: 'photo' | 'video' | null = null;
-    if (isImageMime(file.type)) mediaType = 'photo';
+    if (isImageFile(file) || isImageMime(file.type)) mediaType = 'photo';
     else if (isVideoMime(file.type)) mediaType = 'video';
 
     if (!mediaType) {
@@ -1105,6 +1115,71 @@ export async function handleFeedRoutes(
     return jsonResponse({ ok: true });
   }
 
+  const statusViewersMatch = path.match(/^\/api\/statuses\/([^/]+)\/viewers$/);
+  if (statusViewersMatch && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const statusId = decodeURIComponent(statusViewersMatch[1]);
+
+    const { data: row } = await supabase
+      .from('statuses')
+      .select('id, user_id, expires_at')
+      .eq('id', statusId)
+      .maybeSingle();
+    if (!row) return errorResponse('Status not found.', 404);
+    if (row.user_id !== auth.user.id) {
+      return errorResponse('Only the status creator can see who viewed this status.', 403);
+    }
+
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 50) : 20;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+    const { data: viewRows } = await supabase
+      .from('status_views')
+      .select('viewer_id, viewed_at')
+      .eq('status_id', statusId)
+      .neq('viewer_id', row.user_id)
+      .order('viewed_at', { ascending: false });
+
+    const allViews = Array.isArray(viewRows)
+      ? (viewRows as Array<{ viewer_id: string; viewed_at: number }>).filter(
+          (v) => v.viewer_id !== row.user_id,
+        )
+      : [];
+    const totalViews = allViews.length;
+    const pagedViews = allViews.slice(offset, offset + limit);
+    const hasMore = offset + pagedViews.length < totalViews;
+
+    const profilesMap = await fetchProfilesMap(pagedViews.map((v) => v.viewer_id));
+    const viewers: StatusViewer[] = pagedViews.map((v) => {
+      const prof = profilesMap.get(v.viewer_id);
+      const summary = prof
+        ? formatUserSummary(prof)
+        : {
+            id: v.viewer_id,
+            fullName: 'Kenpoly Student',
+            nickname: 'student',
+            department: '',
+            level: '',
+            profilePhoto: null,
+            isOwner: false,
+          };
+      return {
+        id: summary.id,
+        fullName: summary.fullName,
+        nickname: summary.nickname,
+        department: summary.department,
+        level: summary.level,
+        profilePhoto: summary.profilePhoto,
+        viewedAt: Number(v.viewed_at) || Date.now(),
+      };
+    });
+
+    return jsonResponse({ viewers, totalViews, hasMore });
+  }
+
   const statusDeleteMatch = path.match(/^\/api\/statuses\/([^/]+)$/);
   if (statusDeleteMatch && method === 'DELETE') {
     const auth = await getAuthUserFromRequest(init?.headers);
@@ -1117,7 +1192,7 @@ export async function handleFeedRoutes(
       .eq('id', statusId)
       .maybeSingle();
     if (!row) return errorResponse('Status not found.', 404);
-    if (row.user_id !== auth.user.id && !auth.user.isOwner) {
+    if (row.user_id !== auth.user.id) {
       return errorResponse('You cannot delete this status.', 403);
     }
 

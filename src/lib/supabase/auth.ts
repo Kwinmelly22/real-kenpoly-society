@@ -5,11 +5,13 @@ import {
   isValidPin,
 } from '../../constants/kenpoly';
 import {
+  SUPABASE_URL,
   checkSupabaseHealthDirect,
   findProfileByNickname,
   generateSessionToken,
   generateUuid,
   hashPinWeb,
+  isImageFile,
   isImageMime,
   isSupabaseTableMissingError,
   removeSupabaseStorageUrls,
@@ -183,16 +185,23 @@ export async function handleAuthRoutes(
       return errorResponse('Nickname don already exist', 409);
     }
 
-    // Upload optional avatar photo to Supabase Storage
+    // Upload optional avatar photo to Supabase Storage (or accept pre-uploaded avatar URL)
+    const preUploadedPhotoUrlRaw = formData ? formData.get('profilePhotoUrl') : null;
+    const preUploadedPhotoUrl =
+      typeof preUploadedPhotoUrlRaw === 'string' &&
+      preUploadedPhotoUrlRaw.startsWith(`${SUPABASE_URL}/storage/v1/object/public/avatars/`)
+        ? preUploadedPhotoUrlRaw
+        : null;
+
     const files = getFormFiles(formData, 'profilePhoto');
     const photoFile = files[0];
-    let profilePhotoUrl: string | null = null;
-    if (photoFile) {
-      if (!isImageMime(photoFile.type)) {
-        return errorResponse('Profile photo must be a JPG, PNG, WebP, or GIF image.', 400);
+    let profilePhotoUrl: string | null = preUploadedPhotoUrl;
+    if (!profilePhotoUrl && photoFile) {
+      if (!isImageFile(photoFile) && !isImageMime(photoFile.type)) {
+        return errorResponse('Profile photo must be a JPG, PNG, WebP, GIF, or HEIC image.', 400);
       }
-      if (photoFile.size > 5 * 1024 * 1024) {
-        return errorResponse('Profile photo must be 5MB or smaller.', 400);
+      if (photoFile.size > 15 * 1024 * 1024) {
+        return errorResponse('Profile photo must be 15MB or smaller.', 400);
       }
       try {
         profilePhotoUrl = await uploadFileToSupabaseStorage('avatars', photoFile);

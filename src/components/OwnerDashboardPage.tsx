@@ -4,11 +4,14 @@ import {
   ArrowLeft,
   Award,
   BadgeCheck,
+  Bug,
   Check,
   Crown,
   Eye,
   FileText,
   Flame,
+  Lightbulb,
+  Megaphone,
   MessageCircle,
   Palette,
   Power,
@@ -20,8 +23,8 @@ import {
   X,
 } from 'lucide-react';
 import { BOOST_PLANS } from '../constants/kenpoly';
-import type { OwnerDashboardStats, UserSummary } from '../types';
-import { fetchWithTimeout } from '../utils/network';
+import type { HomeAnnouncement, OwnerDashboardStats, UserSummary } from '../types';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
 import { FullscreenMediaModal, ProgressiveImage } from './MediaViewer';
@@ -48,6 +51,8 @@ export function OwnerDashboardPage({
   const [error, setError] = useState('');
   const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
   const [receiptViewerImages, setReceiptViewerImages] = useState<string[] | null>(null);
+  const [announcementInput, setAnnouncementInput] = useState('');
+  const [announcementBusy, setAnnouncementBusy] = useState(false);
 
   const loadStats = useCallback(
     async (silent = false) => {
@@ -56,7 +61,7 @@ export function OwnerDashboardPage({
         const res = await fetchWithTimeout(
           '/api/owner/stats',
           { headers: { Authorization: `Bearer ${token}` } },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -70,7 +75,11 @@ export function OwnerDashboardPage({
           return;
         }
         setError('');
-        setStats(data as OwnerDashboardStats);
+        const nextStats = data as OwnerDashboardStats;
+        setStats(nextStats);
+        if (!silent) {
+          setAnnouncementInput(nextStats.activeAnnouncement?.message || '');
+        }
       } catch (err) {
         if (!silent) {
           setError('Could not load Owner Dashboard. Tap to retry.');
@@ -105,7 +114,7 @@ export function OwnerDashboardPage({
           },
           body: JSON.stringify({ action }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -139,7 +148,7 @@ export function OwnerDashboardPage({
           },
           body: JSON.stringify({ action }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -173,7 +182,7 @@ export function OwnerDashboardPage({
           },
           body: JSON.stringify({ action }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -205,7 +214,7 @@ export function OwnerDashboardPage({
           },
           body: JSON.stringify({ action }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -235,7 +244,7 @@ export function OwnerDashboardPage({
           },
           body: JSON.stringify({ disabled }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -248,6 +257,64 @@ export function OwnerDashboardPage({
       onShareToast('Network timeout. Tap to retry.');
     } finally {
       setReviewBusyId(null);
+    }
+  }
+
+  async function handleSaveAnnouncement() {
+    const trimmed = announcementInput.trim();
+    if (!trimmed || announcementBusy) return;
+    setAnnouncementBusy(true);
+    try {
+      const res = await fetchWithTimeout(
+        '/api/announcement',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ message: trimmed }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Could not publish announcement.');
+        return;
+      }
+      const nextAnn = (data.announcement as HomeAnnouncement) ?? null;
+      setStats((prev) => (prev ? { ...prev, activeAnnouncement: nextAnn } : prev));
+      onShareToast('Home announcement updated!');
+    } catch {
+      onShareToast('Network error. Please tap to retry.');
+    } finally {
+      setAnnouncementBusy(false);
+    }
+  }
+
+  async function handleClearAnnouncement() {
+    if (announcementBusy) return;
+    setAnnouncementBusy(true);
+    try {
+      const res = await fetchWithTimeout(
+        '/api/announcement',
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (!res.ok) {
+        onShareToast('Could not clear announcement.');
+        return;
+      }
+      setAnnouncementInput('');
+      setStats((prev) => (prev ? { ...prev, activeAnnouncement: null } : prev));
+      onShareToast('Home announcement cleared.');
+    } catch {
+      onShareToast('Network error. Please tap to retry.');
+    } finally {
+      setAnnouncementBusy(false);
     }
   }
 
@@ -279,9 +346,17 @@ export function OwnerDashboardPage({
       </div>
 
       {loading ? (
-        <p className="py-12 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-          Loading Owner Dashboard...
-        </p>
+        <div className="p-4 space-y-4" aria-label="Loading Owner Dashboard">
+          <div className="grid grid-cols-2 gap-3">
+            {[0, 1, 2, 3, 4, 5].map((idx) => (
+              <div
+                key={idx}
+                className="h-24 rounded-2xl bg-zinc-200 dark:bg-[#241D35] animate-pulse"
+              />
+            ))}
+          </div>
+          <div className="h-28 rounded-2xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+        </div>
       ) : error || !stats ? (
         <div className="py-12 px-6 text-center space-y-3">
           <p role="alert" className="text-sm font-bold text-red-600">
@@ -418,6 +493,51 @@ export function OwnerDashboardPage({
                 <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
                   No department visits recorded yet today.
                 </p>
+              )}
+            </div>
+          </div>
+
+          {/* Home Announcement Banner Manager */}
+          <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Megaphone size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+                <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                  Home Announcement Banner
+                </h2>
+              </div>
+              {stats.activeAnnouncement && (
+                <span className="px-2 py-0.5 rounded bg-[#6D28D9] text-white text-[10px] font-bold uppercase">
+                  Active
+                </span>
+              )}
+            </div>
+            <textarea
+              rows={2}
+              maxLength={400}
+              value={announcementInput}
+              onChange={(e) => setAnnouncementInput(e.target.value)}
+              placeholder="Write a campus announcement to pin near the top of Home Feed..."
+              className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] p-3 text-base text-[#111111] dark:text-white placeholder:text-[#6B5F7A] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+            />
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={announcementBusy || announcementInput.trim().length === 0}
+                onClick={() => void handleSaveAnnouncement()}
+                className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+              >
+                {announcementBusy ? 'Saving...' : 'Publish Announcement'}
+              </button>
+              {stats.activeAnnouncement && (
+                <button
+                  type="button"
+                  disabled={announcementBusy}
+                  onClick={() => void handleClearAnnouncement()}
+                  className="min-h-[42px] px-4 rounded-xl border border-red-200 dark:border-red-900 bg-white dark:bg-[#161221] text-red-600 text-xs font-bold cursor-pointer"
+                >
+                  Clear Banner
+                </button>
               )}
             </div>
           </div>
@@ -863,6 +983,82 @@ export function OwnerDashboardPage({
                     >
                       {artist.isDisabled ? 'Enable Artist' : 'Turn Off Artist'}
                     </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* User Suggestions & Bug Reports (Owner Private Inbox) */}
+          <div className="space-y-3 pt-2 border-t border-[#EDE9FE] dark:border-[#2C2342]">
+            <div className="flex items-center gap-2">
+              <Lightbulb size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+              <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                Suggestions & Bug Reports ({(stats.suggestions || []).length})
+              </h2>
+            </div>
+
+            {(stats.suggestions || []).length === 0 ? (
+              <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-6 text-center">
+                <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                  No user suggestions or bug reports yet.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(stats.suggestions || []).map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile(item.user.id)}
+                        className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                      >
+                        <Avatar src={item.user.profilePhoto} alt={item.user.fullName} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#111111] dark:text-white truncate hover:underline">
+                            {item.user.fullName} (@{item.user.nickname})
+                          </p>
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                            {item.user.department} - {item.user.level} ·{' '}
+                            {formatRelativeTime(item.createdAt)}
+                          </p>
+                        </div>
+                      </button>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase inline-flex items-center gap-1 shrink-0 ${
+                          item.category === 'bug'
+                            ? 'bg-red-600 text-white'
+                            : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD]'
+                        }`}
+                      >
+                        {item.category === 'bug' ? <Bug size={11} /> : <Lightbulb size={11} />}
+                        <span>{item.category === 'bug' ? 'Bug' : 'Feature'}</span>
+                      </span>
+                    </div>
+
+                    <p className="text-xs text-[#111111] dark:text-white whitespace-pre-wrap break-words leading-relaxed">
+                      {item.message}
+                    </p>
+
+                    {item.screenshotUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setReceiptViewerImages([item.screenshotUrl!])}
+                        className="inline-flex items-center gap-2 text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD] cursor-pointer"
+                      >
+                        <ProgressiveImage
+                          src={item.screenshotUrl}
+                          alt="User report screenshot"
+                          containerClassName="w-16 h-16 rounded-xl border border-[#DDD6FE] shrink-0"
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="underline">Tap to view screenshot</span>
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>

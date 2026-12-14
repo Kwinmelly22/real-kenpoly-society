@@ -25,8 +25,8 @@ import type {
   SchoolUpdatesReactionType,
   UserSummary,
 } from '../types';
-import { compressImageFile, compressImageFiles } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFile, compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import {
   formatVideoDuration,
@@ -170,7 +170,7 @@ export function SchoolUpdatesPage({
         const res = await fetchWithTimeout(
           '/api/school-updates?limit=10',
           { headers: { Authorization: `Bearer ${token}` } },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.channel) {
@@ -209,7 +209,9 @@ export function SchoolUpdatesPage({
         }
       } catch {
         if (!silent) {
-          setError('Could not load School Updates. Tap to retry.');
+          setError(
+            navigator.onLine ? 'Could not load School Updates. Tap to retry.' : 'No internet connection. Tap to retry.',
+          );
         }
       } finally {
         if (!silent) setLoading(false);
@@ -225,7 +227,7 @@ export function SchoolUpdatesPage({
       const res = await fetchWithTimeout(
         `/api/school-updates?postsOnly=1&limit=10&before=${oldestCursor}`,
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -279,7 +281,7 @@ export function SchoolUpdatesPage({
         const res = await fetchWithTimeout(
           `/api/school-updates/admins/search?q=${encodeURIComponent(trimmed)}`,
           { headers: { Authorization: `Bearer ${token}` } },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({ users: [] }));
         if (!cancelled) {
@@ -412,12 +414,12 @@ export function SchoolUpdatesPage({
     }
 
     for (const file of picked) {
-      if (!file.type.startsWith('image/')) {
-        setComposerError('Please select valid image files only.');
+      if (!isAcceptableImageFile(file)) {
+        setComposerError('Please select valid JPG, PNG, WebP, GIF, or HEIC images.');
         return;
       }
-      if (file.size > 5 * 1024 * 1024) {
-        setComposerError('Each photo must be under 5MB.');
+      if (file.size > 15 * 1024 * 1024) {
+        setComposerError('Each photo must be under 15MB.');
         return;
       }
     }
@@ -491,7 +493,7 @@ export function SchoolUpdatesPage({
       formData.append('content', trimmed);
 
       if (postType === 'photo') {
-        const compressed = await compressImageFiles(photoFiles, { maxDimension: 1440 });
+        const compressed = await compressImageFiles(photoFiles, { maxDimension: 1080 });
         compressed.forEach((f) => formData.append('media', f));
       } else if (postType === 'video' && videoFile) {
         formData.append('media', videoFile);
@@ -530,7 +532,35 @@ export function SchoolUpdatesPage({
 
   async function handleReact(postId: string, reaction: SchoolUpdatesReactionType) {
     if (reactingId === postId) return;
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
+
+    const prevSnapshot = {
+      myReaction: target.myReaction,
+      reactions: { ...target.reactions },
+    };
+
+    const nextCounts = { ...target.reactions };
+    const oldMine = target.myReaction;
+    let nextMine: SchoolUpdatesReactionType | null = reaction;
+    if (oldMine === reaction) {
+      nextMine = null;
+      nextCounts[reaction] = Math.max(0, (nextCounts[reaction] || 1) - 1);
+    } else {
+      if (oldMine) {
+        nextCounts[oldMine] = Math.max(0, (nextCounts[oldMine] || 1) - 1);
+      }
+      nextCounts[reaction] = (nextCounts[reaction] || 0) + 1;
+    }
+
+    // Optimistic update immediately
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, myReaction: nextMine, reactions: nextCounts } : p,
+      ),
+    );
     setReactingId(postId);
+
     try {
       const res = await fetchWithTimeout(`/api/school-updates/posts/${encodeURIComponent(postId)}/react`, {
         method: 'POST',
@@ -549,7 +579,15 @@ export function SchoolUpdatesPage({
               : p,
           ),
         );
+      } else {
+        setPosts((prev) =>
+          prev.map((p) => (p.id === postId ? { ...p, ...prevSnapshot } : p)),
+        );
       }
+    } catch {
+      setPosts((prev) =>
+        prev.map((p) => (p.id === postId ? { ...p, ...prevSnapshot } : p)),
+      );
     } finally {
       setReactingId(null);
     }
@@ -618,12 +656,12 @@ export function SchoolUpdatesPage({
     }
 
     for (const f of picked) {
-      if (!f.type.startsWith('image/')) {
-        setEditError('Please select valid image files only.');
+      if (!isAcceptableImageFile(f)) {
+        setEditError('Please select valid JPG, PNG, WebP, GIF, or HEIC images.');
         return;
       }
-      if (f.size > 5 * 1024 * 1024) {
-        setEditError('Each photo must be under 5MB.');
+      if (f.size > 15 * 1024 * 1024) {
+        setEditError('Each photo must be under 15MB.');
         return;
       }
     }
@@ -690,7 +728,7 @@ export function SchoolUpdatesPage({
       formData.append('existingMediaUrls', JSON.stringify(keptUrls));
 
       if (effectiveType === 'photo' && editNewPhotos.length > 0) {
-        const compressed = await compressImageFiles(editNewPhotos, { maxDimension: 1440 });
+        const compressed = await compressImageFiles(editNewPhotos, { maxDimension: 1080 });
         compressed.forEach((f) => formData.append('media', f));
       } else if (effectiveType === 'video' && editNewVideo) {
         formData.append('media', editNewVideo);
@@ -808,10 +846,30 @@ export function SchoolUpdatesPage({
 
   if (loading) {
     return (
-      <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-        <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
-          Loading School Updates...
-        </p>
+      <section
+        aria-label="Loading School Updates"
+        className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] p-4 space-y-4 animate-pulse"
+      >
+        <div className="flex items-center gap-3 pb-3 border-b border-[#EDE9FE] dark:border-[#2C2342]">
+          <div className="w-12 h-12 rounded-full bg-zinc-200 dark:bg-[#241D35] shrink-0" />
+          <div className="flex-1 space-y-2">
+            <div className="h-4 w-40 rounded bg-zinc-200 dark:bg-[#241D35]" />
+            <div className="h-3 w-24 rounded bg-zinc-200 dark:bg-[#241D35]" />
+          </div>
+        </div>
+        {[0, 1].map((i) => (
+          <div
+            key={i}
+            className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 space-y-3"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-full bg-zinc-200 dark:bg-[#241D35]" />
+              <div className="h-3.5 w-32 rounded bg-zinc-200 dark:bg-[#241D35]" />
+            </div>
+            <div className="h-4 w-full rounded bg-zinc-200 dark:bg-[#241D35]" />
+            <div className="h-4 w-3/4 rounded bg-zinc-200 dark:bg-[#241D35]" />
+          </div>
+        ))}
       </section>
     );
   }

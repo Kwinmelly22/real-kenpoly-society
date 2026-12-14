@@ -17,7 +17,7 @@ import {
   Users,
 } from 'lucide-react';
 import type { NotificationItem, NotificationType, UserSummary } from '../types';
-import { fetchWithTimeout } from '../utils/network';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
 
@@ -102,7 +102,7 @@ export function NotificationsPage({
       const res = await fetchWithTimeout(
         '/api/notifications',
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({ notifications: [] }));
       if (!res.ok) {
@@ -216,9 +216,17 @@ export function NotificationsPage({
       {/* Real Notifications List Only */}
       <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
         {loading ? (
-          <p className="py-10 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-            Loading notifications...
-          </p>
+          <div aria-label="Loading notifications" className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
+            {[0, 1, 2, 3].map((row) => (
+              <div key={row} className="px-4 py-3.5 flex items-start gap-3">
+                <div className="w-11 h-11 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+                <div className="flex-1 space-y-2 py-1">
+                  <div className="h-3.5 w-3/4 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  <div className="h-2.5 w-1/3 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                </div>
+              </div>
+            ))}
+          </div>
         ) : error ? (
           <div className="py-12 px-6 text-center space-y-3">
             <p role="alert" className="text-sm font-medium text-red-600 dark:text-red-400">

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  HomeAnnouncement,
   MarketplaceItem,
   Post,
   PostComment,
@@ -26,11 +27,15 @@ import type {
   UserSummary,
 } from '../types';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
+  dismissAnnouncementForToday,
   fetchWithTimeout,
+  isAnnouncementDismissedToday,
   loadCachedFeed,
   loadCachedStatuses,
   saveCachedFeed,
   saveCachedStatuses,
+  updateCachedPostInFeed,
 } from '../utils/network';
 import { AddStatusModal } from './AddStatusModal';
 import { ArtistMeetPage } from './ArtistMeetPage';
@@ -122,7 +127,10 @@ export function HomePage({
   const [sponsoredMarkets, setSponsoredMarkets] = useState<MarketplaceItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [showingSavedBanner, setShowingSavedBanner] = useState(false);
   const [feedError, setFeedError] = useState('');
+  const [announcement, setAnnouncement] = useState<HomeAnnouncement | null>(null);
+  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [editingPost, setEditingPost] = useState<Post | null>(null);
   const [toastMessage, setToastMessage] = useState('');
@@ -170,12 +178,12 @@ export function HomePage({
         fetchWithTimeout(
           '/api/notifications/unread-count',
           { headers: { Authorization: `Bearer ${token}` } },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         ),
         fetchWithTimeout(
           '/api/messages/unread-count',
           { headers: { Authorization: `Bearer ${token}` } },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         ),
       ]);
 
@@ -216,7 +224,7 @@ export function HomePage({
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       ).catch(() => {});
     }, 1500);
 
@@ -228,7 +236,7 @@ export function HomePage({
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       ).catch(() => {});
     }, 60000);
 
@@ -240,7 +248,7 @@ export function HomePage({
             method: 'POST',
             headers: { Authorization: `Bearer ${token}` },
           },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         ).catch(() => {});
       }
     };
@@ -253,7 +261,7 @@ export function HomePage({
             method: 'POST',
             headers: { Authorization: `Bearer ${token}` },
           },
-          3000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         ).catch(() => {});
       } catch {
         // Ignore leave beacon failure
@@ -280,7 +288,7 @@ export function HomePage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        15000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       if (!res.ok) return;
       const data = await res.json().catch(() => ({}));
@@ -298,7 +306,7 @@ export function HomePage({
 
   const fetchFeed = useCallback(
     async (isRefresh = false) => {
-      let hasCachedData = false;
+      let hasCachedData = posts.length > 0;
       if (!isRefresh) {
         const [cachedFeed, cachedStatuses] = await Promise.all([
           loadCachedFeed(user.id),
@@ -315,6 +323,9 @@ export function HomePage({
           setHasMorePosts(cachedFeed.hasMore);
           setNextCursor(cachedFeed.nextCursor);
           setLoading(false);
+          if (cachedFeed.isStale) {
+            setShowingSavedBanner(true);
+          }
         } else {
           setLoading(true);
         }
@@ -323,13 +334,30 @@ export function HomePage({
       }
       setFeedError('');
 
-      // Load statuses, unread counts, and sponsored markets independently so nothing blocks posts
+      // Load statuses, unread counts, announcement, and sponsored markets independently so nothing blocks posts
       void fetchStatuses();
       void fetchUnreadCounts();
       fetchWithTimeout(
+        '/api/announcement',
+        { headers: { Authorization: `Bearer ${token}` } },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      )
+        .then((annRes) => (annRes.ok ? annRes.json() : null))
+        .then((annData) => {
+          if (annData && annData.announcement) {
+            const ann = annData.announcement as HomeAnnouncement;
+            setAnnouncement(ann);
+            setAnnouncementDismissed(isAnnouncementDismissedToday(ann.id));
+          } else if (annData) {
+            setAnnouncement(null);
+          }
+        })
+        .catch(() => {});
+
+      fetchWithTimeout(
         '/api/marketplace?sponsoredOnly=1&limit=10',
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       )
         .then((spRes) => (spRes.ok ? spRes.json() : null))
         .then((spData) => {
@@ -341,18 +369,31 @@ export function HomePage({
         })
         .catch(() => {});
 
+      let slowTimer = 0;
+      if (hasCachedData) {
+        slowTimer = window.setTimeout(() => {
+          setShowingSavedBanner(true);
+        }, 4000);
+      }
+
       try {
         const res = await fetchWithTimeout(
           '/api/posts?limit=10',
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          15000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
 
         if (!res.ok) {
-          if (!hasCachedData || isRefresh) {
-            setFeedError('Could not load campus feed. Tap to retry.');
+          if (hasCachedData) {
+            setShowingSavedBanner(true);
+          } else {
+            setFeedError(
+              typeof navigator !== 'undefined' && navigator.onLine === false
+                ? 'No internet. Tap to retry when online.'
+                : 'Could not load campus feed. Tap to retry.',
+            );
           }
           return;
         }
@@ -364,16 +405,26 @@ export function HomePage({
         setPosts(freshPosts);
         setHasMorePosts(more);
         setNextCursor(cursor);
+        setShowingSavedBanner(false);
+        setFeedError('');
         void saveCachedFeed(user.id, freshPosts, more, cursor);
       } catch {
-        if (!hasCachedData || isRefresh) {
-          setFeedError('Loading took too long. Tap to retry.');
+        if (hasCachedData) {
+          setShowingSavedBanner(true);
+        } else {
+          setFeedError(
+            typeof navigator !== 'undefined' && navigator.onLine === false
+              ? 'No internet. Check your connection and tap to retry.'
+              : 'Network took too long. Tap to retry.',
+          );
         }
       } finally {
+        window.clearTimeout(slowTimer);
         setLoading(false);
         setRefreshing(false);
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [token, user.id, fetchStatuses, fetchUnreadCounts],
   );
 
@@ -386,10 +437,10 @@ export function HomePage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        15000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       if (!res.ok) {
-        setFeedError('Could not load more posts. Tap to retry.');
+        showToast('Could not load more posts. Try again.');
         return;
       }
       const data = await res.json().catch(() => ({}));
@@ -404,14 +455,23 @@ export function HomePage({
       setHasMorePosts(more);
       setNextCursor(cursor);
     } catch {
-      setFeedError('Could not load more posts. Tap to retry.');
+      showToast('Could not load more posts. Try again.');
     } finally {
       setLoadingMorePosts(false);
     }
-  }, [loadingMorePosts, hasMorePosts, nextCursor, token]);
+  }, [loadingMorePosts, hasMorePosts, nextCursor, token, showToast]);
 
   useEffect(() => {
     void fetchFeed(false);
+  }, [fetchFeed]);
+
+  // Automatically recover when internet reconnects
+  useEffect(() => {
+    const handleOnline = () => {
+      void fetchFeed(true);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
   }, [fetchFeed]);
 
   // Auto-load next 10 posts when scrolling near the bottom of Home Feed
@@ -455,7 +515,7 @@ export function HomePage({
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         if (!res.ok) {
           if (!cancelled) setSearchResults([]);
@@ -555,7 +615,7 @@ export function HomePage({
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        15000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -634,7 +694,11 @@ export function HomePage({
   }
 
   function handlePostCreated(newPost: Post) {
-    setPosts((prev) => [newPost, ...prev]);
+    setPosts((prev) => {
+      const next = [newPost, ...prev];
+      void saveCachedFeed(user.id, next, hasMorePosts, nextCursor);
+      return next;
+    });
     selectTab('home');
   }
 
@@ -642,6 +706,11 @@ export function HomePage({
     setPosts((prev) =>
       prev.map((p) => (p.id === postId ? { ...p, likedByMe: liked, likesCount } : p)),
     );
+    void updateCachedPostInFeed(user.id, postId, (p) => ({
+      ...p,
+      likedByMe: liked,
+      likesCount,
+    }));
   }
 
   function handleCommentAdded(postId: string, comment: PostComment, commentsCount: number) {
@@ -652,6 +721,11 @@ export function HomePage({
           : p,
       ),
     );
+    void updateCachedPostInFeed(user.id, postId, (p) => ({
+      ...p,
+      commentsCount,
+      comments: [...p.comments, comment],
+    }));
   }
 
   function handleProfileOrPhotoUpdated(updatedUser: User) {
@@ -662,6 +736,7 @@ export function HomePage({
 
   function handlePostUpdated(updatedPost: Post) {
     setPosts((prev) => prev.map((p) => (p.id === updatedPost.id ? updatedPost : p)));
+    void updateCachedPostInFeed(user.id, updatedPost.id, () => updatedPost);
     setProfileRefreshKey((k) => k + 1);
     showToast('Post updated.');
   }
@@ -1061,6 +1136,35 @@ export function HomePage({
           </span>
         </a>
 
+        {/* Owner Home Announcement Banner (dismissible for the day) */}
+        {announcement && !announcementDismissed && (
+          <div
+            role="region"
+            aria-label="Campus Announcement"
+            className="flex items-start justify-between gap-3 bg-[#F5F3FF] dark:bg-[#1E1730] border-y sm:border sm:rounded-2xl border-[#C4B5FD] dark:border-[#3D2E63] px-4 py-3"
+          >
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#5B21B6] dark:text-[#C4B5FD]">
+                Campus Announcement
+              </p>
+              <p className="text-sm font-semibold text-zinc-900 dark:text-white whitespace-pre-wrap break-words leading-snug">
+                {announcement.message}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setAnnouncementDismissed(true);
+                dismissAnnouncementForToday(announcement.id);
+              }}
+              aria-label="Dismiss announcement"
+              className="min-w-[36px] min-h-[36px] -mr-1 -mt-1 flex items-center justify-center rounded-full text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-white/70 dark:hover:bg-[#2A2142] cursor-pointer shrink-0"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
         {/* Top Search Bar */}
         <section
           aria-label="Search users"
@@ -1219,7 +1323,22 @@ export function HomePage({
           </section>
         )}
 
-        {feedError && (
+        {showingSavedBanner && posts.length > 0 && (
+          <div className="bg-white dark:bg-[#14121B] sm:rounded-2xl border border-[#DDD6FE] dark:border-[#2C2342] px-4 py-2.5 flex items-center justify-between gap-3">
+            <p className="text-xs font-medium text-[#5B21B6] dark:text-[#C4B5FD]">
+              Slow network, showing saved posts...
+            </p>
+            <button
+              type="button"
+              onClick={() => void fetchFeed(true)}
+              className="text-xs font-bold text-[#4C1D95] dark:text-[#C4B5FD] hover:underline shrink-0 cursor-pointer"
+            >
+              Refresh
+            </button>
+          </div>
+        )}
+
+        {feedError && posts.length === 0 && (
           <div
             role="alert"
             className="bg-white dark:bg-[#14121B] sm:rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-4 flex items-center justify-between gap-3"
@@ -1236,11 +1355,27 @@ export function HomePage({
         )}
 
         {/* Posts Feed */}
-        {loading ? (
-          <div className="bg-white dark:bg-[#14121B] sm:rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-8 text-center">
-            <p className="text-sm font-medium text-zinc-500 dark:text-zinc-400">
-              Loading campus feed...
-            </p>
+        {loading && posts.length === 0 ? (
+          <div className="space-y-4">
+            {[0, 1, 2].map((idx) => (
+              <div
+                key={idx}
+                className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-4 space-y-3"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+                  <div className="flex-1 space-y-2">
+                    <div className="h-3.5 w-36 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    <div className="h-3 w-24 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  <div className="h-3.5 w-4/5 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                </div>
+                <div className="h-40 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              </div>
+            ))}
           </div>
         ) : posts.length === 0 && feedError ? (
           <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-6 py-12 text-center space-y-3">
@@ -1256,7 +1391,7 @@ export function HomePage({
               <span>Retry</span>
             </button>
           </div>
-        ) : posts.length === 0 ? (
+        ) : !loading && !feedError && posts.length === 0 ? (
           <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-6 py-14 text-center">
             <p className="font-display text-base font-semibold text-zinc-900 dark:text-white">
               No posts yet. Be the first to post.

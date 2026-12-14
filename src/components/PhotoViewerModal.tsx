@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import { Camera, Check, User as UserIcon, X } from 'lucide-react';
+import { Camera, Check, RefreshCw, User as UserIcon, X } from 'lucide-react';
+import { uploadFileToSupabaseStorageWithProgress } from '../lib/supabase';
 import type { User } from '../types';
-import { compressImageFile } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 
 export interface PhotoTarget {
   id: string;
@@ -30,12 +31,14 @@ export function PhotoViewerModal({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setSelectedFile(null);
     setError('');
     setSaving(false);
+    setUploadProgress(null);
     setPreviewUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return null;
@@ -54,33 +57,54 @@ export function PhotoViewerModal({
   const activePhotoSrc = previewUrl || target.profilePhoto;
 
   function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setError('');
+    try {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      setError('');
 
-    if (!file.type.startsWith('image/')) {
-      setError('Please select a JPG, PNG, WebP, or GIF image.');
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setError('Photo must be under 5MB.');
-      return;
-    }
+      if (!isAcceptableImageFile(file)) {
+        setError('Please select a JPG, PNG, WebP, GIF, or HEIC image.');
+        return;
+      }
+      if (file.size > 15 * 1024 * 1024) {
+        setError('Photo must be under 15MB.');
+        return;
+      }
 
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setSelectedFile(file);
-    setPreviewUrl(URL.createObjectURL(file));
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setSelectedFile(file);
+      setPreviewUrl(URL.createObjectURL(file));
+      setUploadProgress(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('denied')) {
+        setError('Please allow Photo access in Settings to change your profile photo.');
+      } else {
+        setError('Could not access selected photo. Please try again.');
+      }
+    }
   }
 
   async function handleSavePhoto() {
     if (!selectedFile || !isOwnerOfPhoto || saving) return;
     setSaving(true);
     setError('');
+    setUploadProgress(5);
 
     try {
-      const compressedAvatar = await compressImageFile(selectedFile, { maxDimension: 640 });
+      const compressedAvatar = await compressImageFile(selectedFile, {
+        maxDimension: 1080,
+        maxBytes: 480 * 1024,
+      });
+
+      const uploadedUrl = await uploadFileToSupabaseStorageWithProgress(
+        'avatars',
+        compressedAvatar,
+        (pct) => setUploadProgress(pct),
+      );
+
       const formData = new FormData();
-      formData.append('profilePhoto', compressedAvatar);
+      formData.append('profilePhotoUrl', uploadedUrl);
 
       const res = await fetchWithTimeout(
         '/api/profile/photo',
@@ -91,21 +115,22 @@ export function PhotoViewerModal({
           },
           body: formData,
         },
-        10000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.user) {
-        setError(typeof data.error === 'string' ? data.error : 'Failed to save profile photo.');
+        setError('Upload failed, tap to retry');
         return;
       }
 
       onPhotoUpdated(data.user as User);
       onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Network error. Please try again.');
+    } catch {
+      setError('Upload failed, tap to retry');
     } finally {
       setSaving(false);
+      setUploadProgress(null);
     }
   }
 
@@ -150,13 +175,31 @@ export function PhotoViewerModal({
           </div>
         )}
 
+        {uploadProgress !== null && (
+          <div className="mt-4 w-full max-w-xs space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-semibold text-[#DDD6FE] tabular-nums">
+              <span>Uploading...</span>
+              <span>{uploadProgress}%</span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
+              <div
+                className="h-full bg-[#A855F7] transition-all duration-150"
+                style={{ width: `${uploadProgress}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {error && (
-          <p
+          <button
+            type="button"
+            onClick={selectedFile ? handleSavePhoto : undefined}
             role="alert"
-            className="mt-4 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-[#5B21B6]"
+            className="mt-4 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-[#5B21B6] inline-flex items-center gap-1.5 cursor-pointer"
           >
-            {error}
-          </p>
+            {selectedFile && <RefreshCw size={13} />}
+            <span>{error}</span>
+          </button>
         )}
       </div>
 
@@ -168,7 +211,7 @@ export function PhotoViewerModal({
               ref={fileInputRef}
               id="viewer-change-photo-input"
               type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
+              accept="image/*,.heic,.heif"
               onChange={handleFileChange}
               className="sr-only"
             />
@@ -179,6 +222,7 @@ export function PhotoViewerModal({
                   type="button"
                   onClick={() => {
                     setSelectedFile(null);
+                    setError('');
                     if (previewUrl) URL.revokeObjectURL(previewUrl);
                     setPreviewUrl(null);
                     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -194,7 +238,15 @@ export function PhotoViewerModal({
                   className="flex-1 min-h-[44px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Check size={16} />
-                  <span>{saving ? 'Saving...' : 'Save Photo'}</span>
+                  <span>
+                    {saving
+                      ? uploadProgress !== null
+                        ? `Uploading... ${uploadProgress}%`
+                        : 'Saving...'
+                      : error
+                        ? 'Retry Upload'
+                        : 'Save Photo'}
+                  </span>
                 </button>
               </div>
             ) : (
@@ -214,3 +266,4 @@ export function PhotoViewerModal({
     </div>
   );
 }
+

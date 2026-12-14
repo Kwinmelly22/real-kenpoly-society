@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { DepartmentGroupSummary, MarketplaceItem, User } from '../types';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   fetchWithTimeout,
   loadCachedGroup,
   saveCachedGroup,
@@ -140,7 +141,7 @@ export function ExplorePage({
       const groupRes = await fetchWithTimeout(
         '/api/department-group',
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await groupRes.json().catch(() => ({}));
       if (groupRes.ok && data.group) {
@@ -166,7 +167,7 @@ export function ExplorePage({
       const sponsoredRes = await fetchWithTimeout(
         '/api/marketplace?sponsoredOnly=1&limit=10',
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const spData = await sponsoredRes.json().catch(() => ({ items: [] }));
       if (sponsoredRes.ok) {
@@ -268,9 +269,20 @@ export function ExplorePage({
         </div>
 
         {groupLoading && !group ? (
-          <p className="py-4 text-center text-sm text-zinc-500 dark:text-zinc-400">
-            Loading your group...
-          </p>
+          <div
+            aria-label="Loading your group"
+            className="rounded-xl border border-zinc-200/90 dark:border-[#2E2A3B] bg-[#FAFAFC] dark:bg-[#1A1724] p-3.5 flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-3 flex-1">
+              <div className="w-11 h-11 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+              <div className="flex-1 space-y-2">
+                <div className="h-3.5 w-40 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="h-2.5 w-24 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="h-2.5 w-3/4 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              </div>
+            </div>
+            <div className="h-10 w-16 rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+          </div>
         ) : !group ? (
           <div className="rounded-xl border border-zinc-200 dark:border-[#262332] bg-[#F7F7F9] dark:bg-[#1A1724] p-3.5 flex items-center justify-between gap-3">
             <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">

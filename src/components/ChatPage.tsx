@@ -33,6 +33,7 @@ import type {
 } from '../types';
 import { formatClockTime, formatDuration, formatRelativeTime } from '../utils/time';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   fetchWithTimeout,
   loadCachedDmMessages,
   loadCachedThreads,
@@ -270,7 +271,7 @@ function SwipeableThreadRow({
   );
 }
 
-const DM_TIMEOUT_MS = 15000;
+const DM_TIMEOUT_MS = DEFAULT_FETCH_TIMEOUT_MS;
 
 function extractPartnerFromChatId(chatId: string | null | undefined, currentUserId: string): string | null {
   if (!chatId) return null;
@@ -315,6 +316,7 @@ export function ChatPage({
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [loadingThreads, setLoadingThreads] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [slowNotice, setSlowNotice] = useState(false);
   const [error, setError] = useState('');
   const [viewerImages, setViewerImages] = useState<string[] | null>(null);
   const [viewerIndex, setViewerIndex] = useState(0);
@@ -394,7 +396,7 @@ export function ChatPage({
     async (offset = 0) => {
       if (offset === 0 && isFetchingThreadsRef.current) return;
       if (offset === 0) isFetchingThreadsRef.current = true;
-      let hasCached = false;
+      let hasCached = threads.length > 0;
       if (offset === 0) {
         const cached = await loadCachedThreads<ChatThread>(currentUser.id).catch(() => null);
         if (cached?.threads) {
@@ -402,6 +404,9 @@ export function ChatPage({
           setThreads(cached.threads);
           setHasMoreThreads(Boolean(cached.hasMore));
           setLoadingThreads(false);
+          if (cached.isStale) {
+            setSlowNotice(true);
+          }
         } else {
           setLoadingThreads(true);
         }
@@ -409,6 +414,13 @@ export function ChatPage({
         setLoadingMoreThreads(true);
       }
       setError('');
+
+      let slowTimer = 0;
+      if (offset === 0 && hasCached) {
+        slowTimer = window.setTimeout(() => {
+          setSlowNotice(true);
+        }, 4000);
+      }
 
       try {
         const res = await fetchWithTimeout(
@@ -420,13 +432,22 @@ export function ChatPage({
         );
         const data = await res.json().catch(() => ({ threads: [] }));
         if (!res.ok) {
-          if (!hasCached || offset > 0) {
-            setError(typeof data.error === 'string' ? data.error : 'Could not load messages.');
+          if (hasCached && offset === 0) {
+            setSlowNotice(true);
+          } else {
+            setError(
+              typeof navigator !== 'undefined' && navigator.onLine === false
+                ? 'No internet. Tap to retry when online.'
+                : typeof data.error === 'string'
+                  ? data.error
+                  : 'Could not load messages.',
+            );
           }
           return;
         }
         const incoming = Array.isArray(data.threads) ? (data.threads as ChatThread[]) : [];
         const more = Boolean(data.hasMore);
+        setSlowNotice(false);
         if (offset === 0) {
           setThreads(incoming);
           setHasMoreThreads(more);
@@ -439,10 +460,17 @@ export function ChatPage({
           setHasMoreThreads(more);
         }
       } catch {
-        if (!hasCached || offset > 0) {
-          setError('Could not load messages. Tap to retry.');
+        if (hasCached && offset === 0) {
+          setSlowNotice(true);
+        } else {
+          setError(
+            typeof navigator !== 'undefined' && navigator.onLine === false
+              ? 'No internet. Check your connection and tap to retry.'
+              : 'Could not load messages. Tap to retry.',
+          );
         }
       } finally {
+        window.clearTimeout(slowTimer);
         if (offset === 0) {
           isFetchingThreadsRef.current = false;
           setLoadingThreads(false);
@@ -451,7 +479,22 @@ export function ChatPage({
         }
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [currentUser.id, token],
+  );
+
+  const clearPartnerUnread = useCallback(
+    (partnerId: string) => {
+      setThreads((prev) => {
+        if (!prev.some((t) => t.user.id === partnerId && t.unreadCount > 0)) return prev;
+        const next = prev.map((t) =>
+          t.user.id === partnerId ? { ...t, unreadCount: 0 } : t,
+        );
+        void saveCachedThreads(currentUser.id, next, hasMoreThreads);
+        return next;
+      });
+    },
+    [currentUser.id, hasMoreThreads],
   );
 
   const loadConversation = useCallback(
@@ -460,7 +503,8 @@ export function ChatPage({
       if (isFetchingRoomRef.current === roomId) return;
       isFetchingRoomRef.current = roomId;
 
-      let hasCached = false;
+      clearPartnerUnread(partnerId);
+      let hasCached = messagesCountRef.current > 0;
       if (!forceRefresh) {
         const cached = await loadCachedDmMessages<ChatMessage>(currentUser.id, roomId).catch(
           () => null,
@@ -472,6 +516,9 @@ export function ChatPage({
           setHasMoreMessages(Boolean(cached.hasMore));
           setOldestCursor(cached.oldestCursor ?? null);
           setLoadingMessages(false);
+          if (cached.isStale) {
+            setSlowNotice(true);
+          }
         } else if (mountedRef.current) {
           setMessages([]);
           setHasMoreMessages(false);
@@ -482,6 +529,13 @@ export function ChatPage({
         setLoadingMessages(true);
       }
       if (mountedRef.current) setError('');
+
+      let slowTimer = 0;
+      if (hasCached) {
+        slowTimer = window.setTimeout(() => {
+          if (mountedRef.current) setSlowNotice(true);
+        }, 4000);
+      }
 
       try {
         const params = new URLSearchParams({ limit: '30' });
@@ -499,15 +553,20 @@ export function ChatPage({
         if (!mountedRef.current) return;
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          if (!hasCached) {
+          if (hasCached) {
+            setSlowNotice(true);
+          } else {
             setError(
-              typeof data.error === 'string'
-                ? data.error
-                : 'Could not load chat. Tap to retry.',
+              typeof navigator !== 'undefined' && navigator.onLine === false
+                ? 'No internet. Tap to retry when online.'
+                : typeof data.error === 'string'
+                  ? data.error
+                  : 'Could not load chat. Tap to retry.',
             );
           }
           return;
         }
+        setSlowNotice(false);
         if (data.otherUser) {
           const incomingHeader = data.otherUser as UserSummary;
           setSelectedPartner((prev) => {
@@ -548,13 +607,23 @@ export function ChatPage({
           const pendingLocal = prev.filter((m) => m.deliveryStatus === 'sending');
           return [...serverMsgs, ...pendingLocal];
         });
+        clearPartnerUnread(partnerId);
         void saveCachedDmMessages(currentUser.id, roomId, serverMsgs, more, cursor);
         onUnreadRef.current?.();
       } catch {
-        if (mountedRef.current && !hasCached) {
-          setError('Could not load chat. Tap to retry.');
+        if (mountedRef.current) {
+          if (hasCached) {
+            setSlowNotice(true);
+          } else {
+            setError(
+              typeof navigator !== 'undefined' && navigator.onLine === false
+                ? 'No internet. Check your connection and tap to retry.'
+                : 'Could not load chat. Tap to retry.',
+            );
+          }
         }
       } finally {
+        window.clearTimeout(slowTimer);
         if (isFetchingRoomRef.current === roomId) {
           isFetchingRoomRef.current = null;
         }
@@ -563,7 +632,7 @@ export function ChatPage({
         }
       }
     },
-    [currentUser.id, token],
+    [clearPartnerUnread, currentUser.id, token],
   );
 
   const loadOlderMessages = useCallback(async () => {
@@ -612,6 +681,7 @@ export function ChatPage({
 
   // Fetch conversation ONCE when entering a stable DM room, OR threads once when viewing inbox
   useEffect(() => {
+    setSlowNotice(false);
     if (!inDirectChat) {
       void loadThreads(0);
       return;
@@ -626,6 +696,19 @@ export function ChatPage({
     void loadConversation(activePartnerId, chatRoomId, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inDirectChat, chatRoomId, activePartnerId, currentUser.id, token]);
+
+  // Automatically recover when internet reconnects
+  useEffect(() => {
+    const handleOnline = () => {
+      if (!inDirectChat) {
+        void loadThreads(0);
+      } else if (activePartnerId && chatRoomId) {
+        void loadConversation(activePartnerId, chatRoomId, true);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [inDirectChat, activePartnerId, chatRoomId, loadThreads, loadConversation]);
 
   // Single scoped Supabase Realtime subscription for the active DM room (appends ONLY new messages; no polling refetch)
   useEffect(() => {
@@ -672,7 +755,7 @@ export function ChatPage({
               const singleRes = await fetchWithTimeout(
                 `/api/messages/single/${encodeURIComponent(rowId)}`,
                 { headers: { Authorization: `Bearer ${token}` } },
-                10000,
+                DM_TIMEOUT_MS,
               );
               const singleData = await singleRes.json().catch(() => ({}));
               const hydrated: ChatMessage = singleRes.ok && singleData.message
@@ -1180,9 +1263,12 @@ export function ChatPage({
   }
 
   function openPartnerConversation(partner: UserSummary) {
+    clearPartnerUnread(partner.id);
+    onUnreadRef.current?.();
     setSelectedPartner(partner);
     setActivePartnerId(partner.id);
     setInDirectChat(true);
+    setSlowNotice(false);
     setError('');
     // Ensure DM room exists silently if not already cached
     void fetchWithTimeout(
@@ -1290,6 +1376,20 @@ export function ChatPage({
 
         {/* Real Chat Threads List with Swipe-Left to Delete */}
         <div>
+          {slowNotice && threads.length > 0 && (
+            <div className="px-4 py-2 bg-[#FAF8FF] dark:bg-[#1B1529] border-b border-[#EDE9FE] dark:border-[#2C2342] flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-[#5B21B6] dark:text-[#C4B5FD]">
+                Slow network, showing saved chats...
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadThreads(0)}
+                className="text-xs font-bold text-[#4C1D95] dark:text-[#C4B5FD] hover:underline shrink-0 cursor-pointer"
+              >
+                Refresh
+              </button>
+            </div>
+          )}
           {loadingThreads && threads.length === 0 ? (
             <div className="p-4 space-y-3" aria-label="Loading chats">
               <div className="h-14 rounded-2xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
@@ -1308,7 +1408,7 @@ export function ChatPage({
                 <span>Retry</span>
               </button>
             </div>
-          ) : threads.length === 0 ? (
+          ) : !loadingThreads && !error && threads.length === 0 ? (
             <div className="py-12 px-6 text-center space-y-2">
               <MessageCircle size={32} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
               <p className="text-sm font-semibold text-[#111111] dark:text-white">
@@ -1635,6 +1735,22 @@ export function ChatPage({
             </button>
           </div>
         )}
+        {slowNotice && messages.length > 0 && (
+          <div className="px-3 py-1.5 rounded-xl bg-white dark:bg-[#161221] border border-[#DDD6FE] dark:border-[#2C2342] flex items-center justify-between gap-2">
+            <p className="text-[11px] font-medium text-[#5B21B6] dark:text-[#C4B5FD]">
+              Slow network, showing saved messages...
+            </p>
+            {activePartnerId && chatRoomId && (
+              <button
+                type="button"
+                onClick={() => void loadConversation(activePartnerId, chatRoomId, true)}
+                className="text-[11px] font-bold text-[#4C1D95] dark:text-[#C4B5FD] hover:underline shrink-0 cursor-pointer"
+              >
+                Refresh
+              </button>
+            )}
+          </div>
+        )}
         {loadingMessages && messages.length === 0 ? (
           <div className="py-3 space-y-3" aria-label="Loading chat messages">
             <div className="flex justify-start">
@@ -1665,7 +1781,7 @@ export function ChatPage({
               <span>Retry</span>
             </button>
           </div>
-        ) : messages.length === 0 ? (
+        ) : !loadingMessages && !error && messages.length === 0 ? (
           <p className="py-8 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
             No messages yet. Say Hi
           </p>

@@ -5,8 +5,10 @@ import {
   isValidPin,
 } from '../../constants/kenpoly';
 import {
+  SUPABASE_URL,
   findProfileByNickname,
   hashPinWeb,
+  isImageFile,
   isImageMime,
   removeSupabaseStorageUrls,
   supabase,
@@ -257,6 +259,11 @@ export async function handleSocialRoutes(
       return errorResponse('Unavailable.', 403);
     }
 
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 50) : 20;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
     const [blockedSet, { data: followRows }] = await Promise.all([
       getBlockedUserIdsFor(auth.user.id),
       supabase
@@ -266,17 +273,19 @@ export async function handleSocialRoutes(
         .order('created_at', { ascending: false }),
     ]);
 
-    const ids = (Array.isArray(followRows) ? (followRows as Array<{ follower_id: string }>) : [])
+    const filteredIds = (Array.isArray(followRows) ? (followRows as Array<{ follower_id: string }>) : [])
       .map((r) => r.follower_id)
       .filter((id) => !blockedSet.has(id));
+    const pagedIds = filteredIds.slice(offset, offset + limit);
+    const hasMore = offset + pagedIds.length < filteredIds.length;
 
-    const profilesMap = await fetchProfilesMap(ids);
-    const users = ids
+    const profilesMap = await fetchProfilesMap(pagedIds);
+    const users = pagedIds
       .map((id) => profilesMap.get(id))
       .filter((p): p is RawProfileRow => Boolean(p))
       .map(formatUserSummary);
 
-    return jsonResponse({ users });
+    return jsonResponse({ users, hasMore });
   }
 
   const followingMatch = path.match(/^\/api\/users\/([^/]+)\/following$/);
@@ -288,6 +297,11 @@ export async function handleSocialRoutes(
       return errorResponse('Unavailable.', 403);
     }
 
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 50) : 20;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
     const [blockedSet, { data: followRows }] = await Promise.all([
       getBlockedUserIdsFor(auth.user.id),
       supabase
@@ -297,17 +311,19 @@ export async function handleSocialRoutes(
         .order('created_at', { ascending: false }),
     ]);
 
-    const ids = (Array.isArray(followRows) ? (followRows as Array<{ following_id: string }>) : [])
+    const filteredIds = (Array.isArray(followRows) ? (followRows as Array<{ following_id: string }>) : [])
       .map((r) => r.following_id)
       .filter((id) => !blockedSet.has(id));
+    const pagedIds = filteredIds.slice(offset, offset + limit);
+    const hasMore = offset + pagedIds.length < filteredIds.length;
 
-    const profilesMap = await fetchProfilesMap(ids);
-    const users = ids
+    const profilesMap = await fetchProfilesMap(pagedIds);
+    const users = pagedIds
       .map((id) => profilesMap.get(id))
       .filter((p): p is RawProfileRow => Boolean(p))
       .map(formatUserSummary);
 
-    return jsonResponse({ users });
+    return jsonResponse({ users, hasMore });
   }
 
   const followToggleMatch = path.match(/^\/api\/users\/([^/]+)\/follow$/);
@@ -434,17 +450,25 @@ export async function handleSocialRoutes(
   if (path === '/api/profile/photo' && method === 'POST') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
-    const { formData } = await parseRequestBody(init);
+    const { json, formData } = await parseRequestBody(init);
     const file = getFormFiles(formData, 'profilePhoto')[0];
-    if (!file || !isImageMime(file.type)) {
-      return errorResponse('Please select a valid photo to upload.', 400);
-    }
+    const providedUrl =
+      typeof json.profilePhotoUrl === 'string' &&
+      json.profilePhotoUrl.startsWith(`${SUPABASE_URL}/storage/v1/object/public/avatars/`)
+        ? json.profilePhotoUrl.trim()
+        : '';
 
     let newPhotoUrl = '';
-    try {
-      newPhotoUrl = await uploadFileToSupabaseStorage('avatars', file);
-    } catch (err) {
-      return errorResponse(err instanceof Error ? err.message : 'Photo upload failed.', 400);
+    if (providedUrl) {
+      newPhotoUrl = providedUrl;
+    } else if (file && (isImageFile(file) || isImageMime(file.type))) {
+      try {
+        newPhotoUrl = await uploadFileToSupabaseStorage('avatars', file);
+      } catch (err) {
+        return errorResponse(err instanceof Error ? err.message : 'Photo upload failed.', 400);
+      }
+    } else {
+      return errorResponse('Please select a valid photo to upload.', 400);
     }
 
     const oldPhotoUrl = auth.user.profilePhoto;
@@ -570,9 +594,18 @@ export async function handleSocialRoutes(
       nextPinStored = await hashPinWeb(newPin);
     }
 
+    const providedPhotoUrl =
+      typeof json.profilePhotoUrl === 'string' &&
+      json.profilePhotoUrl.startsWith(`${SUPABASE_URL}/storage/v1/object/public/avatars/`)
+        ? json.profilePhotoUrl.trim()
+        : '';
+
     let nextPhotoUrl = user.profilePhoto;
-    if (photoFile) {
-      if (!isImageMime(photoFile.type)) {
+    const photoUpdated = Boolean(photoFile || providedPhotoUrl);
+    if (providedPhotoUrl) {
+      nextPhotoUrl = providedPhotoUrl;
+    } else if (photoFile) {
+      if (!isImageFile(photoFile) && !isImageMime(photoFile.type)) {
         return errorResponse('Profile photo must be a JPG, PNG, WebP, or GIF image.', 400);
       }
       try {
@@ -600,13 +633,13 @@ export async function handleSocialRoutes(
       .maybeSingle();
 
     if (updErr || !updated) {
-      if (photoFile && nextPhotoUrl && nextPhotoUrl !== user.profilePhoto) {
+      if (photoUpdated && nextPhotoUrl && nextPhotoUrl !== user.profilePhoto) {
         void removeSupabaseStorageUrls([nextPhotoUrl]);
       }
       return errorResponse(updErr?.message || 'Could not save profile.', 409);
     }
 
-    if (photoFile && user.profilePhoto && user.profilePhoto !== nextPhotoUrl) {
+    if (photoUpdated && user.profilePhoto && user.profilePhoto !== nextPhotoUrl) {
       void removeSupabaseStorageUrls([user.profilePhoto]);
     }
 

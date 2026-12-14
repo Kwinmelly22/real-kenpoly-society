@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { FileText, Image as ImageIcon, Plus, Video, X } from 'lucide-react';
 import type { Post } from '../types';
-import { compressImageFiles } from '../utils/imageCompress';
+import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
 import {
   formatVideoDuration,
   inspectVideoFile,
@@ -156,12 +156,12 @@ export function CreatePostModal({
     }
 
     for (const file of picked) {
-      if (!file.type.startsWith('image/')) {
-        setError('Please select valid image files only.');
+      if (!isAcceptableImageFile(file)) {
+        setError('Please select valid JPG, PNG, WebP, GIF, or HEIC images.');
         return;
       }
-      if (file.size > 5 * 1024 * 1024) {
-        setError('Each photo must be under 5MB.');
+      if (file.size > 15 * 1024 * 1024) {
+        setError('Each photo must be under 15MB.');
         return;
       }
     }
@@ -281,7 +281,7 @@ export function CreatePostModal({
       }
 
       if (effectiveTab === 'photo' && photoFiles.length > 0) {
-        const compressed = await compressImageFiles(photoFiles, { maxDimension: 1440 });
+        const compressed = await compressImageFiles(photoFiles, { maxDimension: 1080 });
         compressed.forEach((f) => formData.append('media', f));
       } else if (effectiveTab === 'video' && videoFile) {
         formData.append('media', videoFile);
@@ -423,7 +423,7 @@ export function CreatePostModal({
                 id="post-photo-input"
                 type="file"
                 multiple
-                accept="image/jpeg,image/png,image/webp,image/gif"
+                accept="image/*,.heic,.heif"
                 onChange={handlePhotoChange}
                 className="sr-only"
               />

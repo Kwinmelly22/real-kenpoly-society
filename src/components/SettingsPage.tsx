@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   ArrowLeft,
   Ban,
+  Bug,
   Check,
   ChevronRight,
   Copy,
@@ -9,20 +10,26 @@ import {
   Database,
   Eye,
   EyeOff,
+  ImagePlus,
   Info,
+  Lightbulb,
   LogOut,
   Mail,
+  MessageSquarePlus,
   Moon,
   RefreshCw,
   ShieldCheck,
   Sun,
   Trash2,
   UserCog,
+  X,
 } from 'lucide-react';
-import { SUPABASE_FULL_SETUP_SQL } from '../lib/supabase';
+import { SUPABASE_FULL_SETUP_SQL, uploadFileToSupabaseStorageWithProgress } from '../lib/supabase';
 import type { ThemeMode } from '../types';
+import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
 import type { LegalPageType } from './SiteFooter';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   fetchWithTimeout,
   getCachedSupabaseHealthSync,
   loadCachedSupabaseHealth,
@@ -92,6 +99,18 @@ export function SettingsPage({
   const [showDeletePin, setShowDeletePin] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
+
+  // Suggest an Update / Report a Bug modal state
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestCategory, setSuggestCategory] = useState<'bug' | 'feature'>('feature');
+  const [suggestMessage, setSuggestMessage] = useState('');
+  const [suggestScreenshotUrl, setSuggestScreenshotUrl] = useState<string | null>(null);
+  const [suggestScreenshotFile, setSuggestScreenshotFile] = useState<File | null>(null);
+  const [suggestUploadProgress, setSuggestUploadProgress] = useState<number | null>(null);
+  const [suggestBusy, setSuggestBusy] = useState(false);
+  const [suggestError, setSuggestError] = useState('');
+  const [suggestDone, setSuggestDone] = useState(false);
+  const screenshotInputRef = useRef<HTMLInputElement | null>(null);
 
   // Hydrate cached Supabase Connected status from IndexedDB without triggering a network check
   useEffect(() => {
@@ -253,7 +272,7 @@ export function SettingsPage({
           },
           body: JSON.stringify({ pin: deletePin }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -282,7 +301,7 @@ export function SettingsPage({
           },
           body: JSON.stringify({ pin: deletePin }),
         },
-        8000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -304,6 +323,83 @@ export function SettingsPage({
     setDeletePin('');
     setDeleteError('');
     setShowDeletePin(false);
+  }
+
+  async function uploadSuggestScreenshot(file: File) {
+    setSuggestError('');
+    setSuggestUploadProgress(5);
+    try {
+      const compressed = await compressImageFile(file, {
+        maxDimension: 1080,
+        maxBytes: 480 * 1024,
+      });
+      const url = await uploadFileToSupabaseStorageWithProgress(
+        'posts',
+        compressed,
+        (percent) => setSuggestUploadProgress(percent),
+      );
+      if (!url) {
+        setSuggestUploadProgress(null);
+        setSuggestError('Upload failed, tap to retry.');
+        return;
+      }
+      setSuggestScreenshotUrl(url);
+      setSuggestUploadProgress(null);
+    } catch {
+      setSuggestUploadProgress(null);
+      setSuggestError('Upload failed, tap to retry.');
+    }
+  }
+
+  async function handleScreenshotSelected(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!isAcceptableImageFile(file)) {
+      setSuggestError('Please select a JPG, PNG, GIF, WebP, or HEIC photo.');
+      return;
+    }
+    setSuggestScreenshotFile(file);
+    await uploadSuggestScreenshot(file);
+  }
+
+  async function handleSubmitSuggestion(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = suggestMessage.trim();
+    if (trimmed.length < 3) {
+      setSuggestError('Please describe what is wrong or what feature you want added.');
+      return;
+    }
+    setSuggestBusy(true);
+    setSuggestError('');
+    try {
+      const res = await fetchWithTimeout(
+        '/api/suggestions',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            category: suggestCategory,
+            message: trimmed,
+            screenshotUrl: suggestScreenshotUrl,
+          }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSuggestError(typeof data.error === 'string' ? data.error : 'Could not send suggestion.');
+        return;
+      }
+      setSuggestDone(true);
+    } catch {
+      setSuggestError('Could not send right now. Please tap to retry.');
+    } finally {
+      setSuggestBusy(false);
+    }
   }
 
   const needsSqlSetup =
@@ -415,6 +511,35 @@ export function SettingsPage({
             <ChevronRight size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
           </button>
         )}
+
+        {/* Suggest an Update / Report a Bug */}
+        <button
+          type="button"
+          onClick={() => {
+            setSuggestCategory('feature');
+            setSuggestMessage('');
+            setSuggestScreenshotUrl(null);
+            setSuggestScreenshotFile(null);
+            setSuggestUploadProgress(null);
+            setSuggestError('');
+            setSuggestDone(false);
+            setSuggestOpen(true);
+          }}
+          className="w-full min-h-[60px] px-5 py-3 flex items-center justify-between gap-3 hover:bg-[#FAF8FF] dark:hover:bg-[#1F192E] transition-colors cursor-pointer text-left"
+        >
+          <div className="flex items-center gap-3">
+            <MessageSquarePlus size={20} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+            <div>
+              <span className="block text-sm font-semibold text-[#111111] dark:text-white">
+                Suggest an Update / Report a Bug
+              </span>
+              <span className="block text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
+                Share ideas or report any issue
+              </span>
+            </div>
+          </div>
+          <ChevronRight size={18} className="text-[#5B4B75] dark:text-[#B8AECB]" />
+        </button>
 
         {/* Community & Legal Links (About Us, Contact Us, Privacy Policy) */}
         <button
@@ -679,6 +804,185 @@ export function SettingsPage({
                 {deleteBusy ? 'Deleting...' : 'Yes'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Suggest an Update / Report a Bug Modal */}
+      {suggestOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Suggest an Update or Report a Bug"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-[#161221] rounded-3xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 sm:p-6 space-y-4 shadow-xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-bold text-[#111111] dark:text-white">
+                Suggest an Update / Report a Bug
+              </h2>
+              <button
+                type="button"
+                onClick={() => setSuggestOpen(false)}
+                aria-label="Close"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {suggestDone ? (
+              <div className="space-y-4 py-3 text-center">
+                <div className="w-12 h-12 rounded-full bg-[#F5F3FF] dark:bg-[#231B36] text-[#6D28D9] dark:text-[#C4B5FD] flex items-center justify-center mx-auto">
+                  <Check size={24} />
+                </div>
+                <p className="text-sm font-semibold text-[#111111] dark:text-white leading-relaxed">
+                  Thank you! We have received your suggestion. We are working on it.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSuggestOpen(false)}
+                  className="w-full min-h-[44px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleSubmitSuggestion} className="space-y-4">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSuggestCategory('bug')}
+                    className={`min-h-[44px] px-3 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                      suggestCategory === 'bug'
+                        ? 'bg-[#6D28D9] border-[#6D28D9] text-white'
+                        : 'bg-[#FAF8FF] dark:bg-[#1B1529] border-[#DDD6FE] dark:border-[#34294D] text-[#4B4458] dark:text-[#B8AECB]'
+                    }`}
+                  >
+                    <Bug size={15} />
+                    <span>What is wrong?</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSuggestCategory('feature')}
+                    className={`min-h-[44px] px-3 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                      suggestCategory === 'feature'
+                        ? 'bg-[#6D28D9] border-[#6D28D9] text-white'
+                        : 'bg-[#FAF8FF] dark:bg-[#1B1529] border-[#DDD6FE] dark:border-[#34294D] text-[#4B4458] dark:text-[#B8AECB]'
+                    }`}
+                  >
+                    <Lightbulb size={15} />
+                    <span>Add feature</span>
+                  </button>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="suggest-textarea"
+                    className="block text-xs font-bold text-[#4B4458] dark:text-[#B8AECB] mb-1.5"
+                  >
+                    {suggestCategory === 'bug'
+                      ? 'What is wrong?'
+                      : 'What do you want us to add?'}
+                  </label>
+                  <textarea
+                    id="suggest-textarea"
+                    rows={4}
+                    required
+                    maxLength={2000}
+                    value={suggestMessage}
+                    onChange={(e) => {
+                      setSuggestMessage(e.target.value);
+                      setSuggestError('');
+                    }}
+                    placeholder={
+                      suggestCategory === 'bug'
+                        ? 'Tell us where the bug happened...'
+                        : 'Tell us what feature or update you want...'
+                    }
+                    className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-base text-[#111111] dark:text-white placeholder:text-[#6B5F7A] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                  />
+                </div>
+
+                {/* Optional Screenshot Upload */}
+                <div className="space-y-2">
+                  <input
+                    ref={screenshotInputRef}
+                    type="file"
+                    accept="image/*,.heic,.heif"
+                    onChange={handleScreenshotSelected}
+                    className="hidden"
+                  />
+                  {!suggestScreenshotUrl ? (
+                    <button
+                      type="button"
+                      disabled={suggestUploadProgress !== null}
+                      onClick={() => screenshotInputRef.current?.click()}
+                      className="w-full min-h-[44px] rounded-xl border border-dashed border-[#C4B5FD] dark:border-[#3D2E63] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 py-2 text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <ImagePlus size={16} />
+                      <span>
+                        {suggestUploadProgress !== null
+                          ? `Uploading screenshot... ${suggestUploadProgress}%`
+                          : 'Attach screenshot (optional)'}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="relative rounded-xl overflow-hidden border border-[#DDD6FE] dark:border-[#34294D]">
+                      <img
+                        src={suggestScreenshotUrl}
+                        alt="Attached screenshot"
+                        className="w-full max-h-48 object-cover"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSuggestScreenshotUrl(null);
+                          setSuggestScreenshotFile(null);
+                        }}
+                        aria-label="Remove screenshot"
+                        className="absolute top-2 right-2 w-8 h-8 rounded-full bg-black/70 text-white flex items-center justify-center cursor-pointer"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {suggestError && (
+                  <div className="rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-300">
+                      {suggestError}
+                    </p>
+                    {suggestScreenshotFile && !suggestScreenshotUrl && (
+                      <button
+                        type="button"
+                        onClick={() => void uploadSuggestScreenshot(suggestScreenshotFile)}
+                        className="text-xs font-bold text-red-700 dark:text-red-300 underline shrink-0 cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setSuggestOpen(false)}
+                    className="flex-1 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-sm font-semibold text-[#111111] dark:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={suggestBusy || suggestUploadProgress !== null}
+                    className="flex-1 min-h-[44px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+                  >
+                    {suggestBusy ? 'Sending...' : 'Send'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

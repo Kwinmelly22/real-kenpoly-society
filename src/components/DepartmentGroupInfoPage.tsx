@@ -22,8 +22,8 @@ import type {
   UserSummary,
 } from '../types';
 import { formatRelativeTime } from '../utils/time';
-import { compressImageFile } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 import { FullscreenMediaModal, PostVideoPlayer, ProgressiveImage } from './MediaViewer';
 
@@ -100,7 +100,7 @@ export function DepartmentGroupInfoPage({
           {
             headers: { Authorization: `Bearer ${token}` },
           },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.group) {
@@ -154,7 +154,7 @@ export function DepartmentGroupInfoPage({
       const res = await fetchWithTimeout(
         `/api/department-group/members?limit=20&offset=${members.length}`,
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return;
@@ -200,7 +200,7 @@ export function DepartmentGroupInfoPage({
         const res = await fetchWithTimeout(
           `/api/department-group/search?q=${encodeURIComponent(trimmed)}`,
           { headers: { Authorization: `Bearer ${token}` } },
-          6000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({}));
         if (!cancelled) {
@@ -242,7 +242,7 @@ export function DepartmentGroupInfoPage({
           },
           body: JSON.stringify({ muted: nextMuted }),
         },
-        6000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && typeof data.notificationsMuted === 'boolean') {
@@ -275,7 +275,7 @@ export function DepartmentGroupInfoPage({
           },
           body: JSON.stringify({ description: descDraft.trim() }),
         },
-        8000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && typeof data.description === 'string') {
@@ -301,9 +301,14 @@ export function DepartmentGroupInfoPage({
     e.target.value = '';
     if (!file || savingInfo) return;
 
+    if (!isAcceptableImageFile(file)) {
+      onShareToast('Please select a valid image file (JPG, PNG, WebP, GIF, or HEIC).');
+      return;
+    }
+
     setSavingInfo(true);
     try {
-      const compressedIcon = await compressImageFile(file, { maxDimension: 640 });
+      const compressedIcon = await compressImageFile(file, { maxDimension: 1080, maxBytes: 480 * 1024 });
       const formData = new FormData();
       formData.append('groupPhoto', compressedIcon);
       const res = await fetchWithTimeout(
@@ -313,7 +318,7 @@ export function DepartmentGroupInfoPage({
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         },
-        15000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
@@ -345,7 +350,7 @@ export function DepartmentGroupInfoPage({
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        8000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.user) {
@@ -365,11 +370,24 @@ export function DepartmentGroupInfoPage({
 
   if (loading) {
     return (
-      <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-        <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
-          Loading Group Info...
-        </p>
-      </section>
+      <div aria-label="Loading group info" className="space-y-4">
+        <section className="bg-white dark:bg-[#161221] border-y sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] px-5 py-6 flex flex-col items-center gap-3">
+          <div className="w-24 h-24 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+          <div className="h-5 w-48 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+          <div className="h-3.5 w-28 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+        </section>
+        <section className="bg-white dark:bg-[#161221] border-y sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-3">
+          {[0, 1, 2].map((row) => (
+            <div key={row} className="flex items-center gap-3 py-2">
+              <div className="w-11 h-11 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+              <div className="flex-1 space-y-2">
+                <div className="h-3.5 w-36 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="h-2.5 w-24 rounded-md bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              </div>
+            </div>
+          ))}
+        </section>
+      </div>
     );
   }
 
@@ -449,7 +467,7 @@ export function DepartmentGroupInfoPage({
               <input
                 ref={photoInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
+                accept="image/*,.heic,.heif"
                 onChange={handleGroupPhotoChange}
                 className="sr-only"
               />
@@ -503,7 +521,7 @@ export function DepartmentGroupInfoPage({
                 maxLength={300}
                 value={descDraft}
                 onChange={(e) => setDescDraft(e.target.value)}
-                className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 py-2 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 py-2 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
               />
               <div className="flex items-center justify-end gap-2">
                 <button
@@ -606,7 +624,7 @@ export function DepartmentGroupInfoPage({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search messages or member names..."
-                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-10 pr-10 py-2 text-sm text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] pl-10 pr-10 py-2 text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
                 />
                 {searchQuery && (
                   <button

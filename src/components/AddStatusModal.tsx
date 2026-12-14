@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Clock, Image as ImageIcon, Video, X } from 'lucide-react';
 import type { UserStatusItem } from '../types';
-import { compressImageFile } from '../utils/imageCompress';
+import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
 import {
   formatVideoDuration,
   inspectVideoFile,
@@ -77,16 +77,16 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
     if (!file) return;
     setError('');
 
-    const isPhoto = file.type.startsWith('image/');
+    const isPhoto = isAcceptableImageFile(file);
     const isVideo = file.type.startsWith('video/');
 
     if (!isPhoto && !isVideo) {
-      setError('Select a photo (JPG, PNG, WebP) or short video (MP4, WebM, MOV).');
+      setError('Select a photo (JPG, PNG, WebP, HEIC) or short video (MP4, WebM, MOV).');
       return;
     }
 
-    if (isPhoto && file.size > 10 * 1024 * 1024) {
-      setError('Photo must be under 10MB.');
+    if (isPhoto && file.size > 15 * 1024 * 1024) {
+      setError('Photo must be under 15MB.');
       return;
     }
 
@@ -126,7 +126,7 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
     try {
       const uploadFile =
         mediaType === 'photo'
-          ? await compressImageFile(mediaFile, { maxDimension: 1440 })
+          ? await compressImageFile(mediaFile, { maxDimension: 1080, maxBytes: 480 * 1024 })
           : mediaFile;
 
       const fd = new FormData();
@@ -203,7 +203,7 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+            accept="image/*,.heic,.heif,video/mp4,video/webm,video/quicktime"
             onChange={handleFileChange}
             className="hidden"
           />
@@ -246,7 +246,7 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
                 type="button"
                 onClick={() => {
                   if (fileInputRef.current) {
-                    fileInputRef.current.accept = 'image/jpeg,image/png,image/webp,image/gif';
+                    fileInputRef.current.accept = 'image/*,.heic,.heif';
                     fileInputRef.current.click();
                   }
                 }}

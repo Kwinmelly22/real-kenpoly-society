@@ -43,6 +43,7 @@ import {
   errorResponse,
   fetchProfilesMap,
   formatUserSummary,
+  getActiveHomeAnnouncement,
   getArtistBadgesMap,
   getAuthUserFromRequest,
   getBlockedUserIdsFor,
@@ -54,6 +55,7 @@ import {
   isBlockedEitherWay,
   isInsideBoriMap,
   jsonResponse,
+  listHydratedAppSuggestions,
   parseCreatedAtMs,
   parseMediaUrls,
   parseRequestBody,
@@ -2175,6 +2177,11 @@ export async function handleExploreRoutes(
       });
     }
 
+    const [activeAnnouncement, suggestions] = await Promise.all([
+      getActiveHomeAnnouncement(),
+      listHydratedAppSuggestions(100),
+    ]);
+
     return jsonResponse({
       visitsToday: todayVisitsList.length,
       onlineNow: typeof onlineCount === 'number' ? onlineCount : 0,
@@ -2188,6 +2195,8 @@ export async function handleExploreRoutes(
       artistBoostRequests,
       artistVerificationRequests,
       artistAccounts,
+      activeAnnouncement,
+      suggestions,
     });
   }
 
@@ -2820,14 +2829,25 @@ export async function handleExploreRoutes(
       const reportedByMe = Array.isArray(voteEntry.reports) && voteEntry.reports.includes(voterHash);
       const countsObj =
         row.reaction_counts && typeof row.reaction_counts === 'object' ? row.reaction_counts : {};
+      const reactionCounts: Partial<Record<AnonymousReactionEmoji, number>> = {};
+      let totalReactions = 0;
+      for (const e of ALLOWED_ANONYMOUS_EMOJIS) {
+        const c = Number(countsObj[e] || 0);
+        if (c > 0) {
+          reactionCounts[e] = c;
+          totalReactions += c;
+        }
+      }
       const orderedReactions = ALLOWED_ANONYMOUS_EMOJIS.filter(
-        (e) => Number(countsObj[e] || 0) > 0,
+        (e) => (reactionCounts[e] || 0) > 0,
       );
       posts.push({
         id: row.id,
         content: row.content,
         createdAt: Number(row.created_at) || Date.now(),
         reactions: orderedReactions,
+        reactionCounts,
+        totalReactions,
         myReaction:
           myReaction && (ALLOWED_ANONYMOUS_EMOJIS as readonly string[]).includes(myReaction)
             ? myReaction
@@ -2879,6 +2899,8 @@ export async function handleExploreRoutes(
           content,
           createdAt,
           reactions: [],
+          reactionCounts: {},
+          totalReactions: 0,
           myReaction: null,
           reportedByMe: false,
         },
@@ -2924,10 +2946,13 @@ export async function handleExploreRoutes(
       myReaction = typedEmoji;
     }
 
-    const nextCounts: Record<string, number> = {};
+    const nextCounts: Partial<Record<AnonymousReactionEmoji, number>> = {};
+    let totalReactions = 0;
     for (const rx of Object.values(reactionMap)) {
       if ((ALLOWED_ANONYMOUS_EMOJIS as readonly string[]).includes(rx)) {
-        nextCounts[rx] = (nextCounts[rx] || 0) + 1;
+        const typedRx = rx as AnonymousReactionEmoji;
+        nextCounts[typedRx] = (nextCounts[typedRx] || 0) + 1;
+        totalReactions += 1;
       }
     }
 
@@ -2937,8 +2962,8 @@ export async function handleExploreRoutes(
       supabase.from('anonymous_posts').update({ reaction_counts: nextCounts }).eq('id', postId),
     ]);
 
-    const reactions = ALLOWED_ANONYMOUS_EMOJIS.filter((e) => Number(nextCounts[e] || 0) > 0);
-    return jsonResponse({ reactions, myReaction });
+    const reactions = ALLOWED_ANONYMOUS_EMOJIS.filter((e) => (nextCounts[e] || 0) > 0);
+    return jsonResponse({ reactions, reactionCounts: nextCounts, totalReactions, myReaction });
   }
 
   const anonReportMatch = path.match(/^\/api\/anonymous-posts\/([^/]+)\/report$/);

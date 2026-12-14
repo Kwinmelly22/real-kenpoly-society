@@ -67,7 +67,7 @@ export interface SupabaseProfile {
 
 export async function raceTimeout<T>(
   promise: PromiseLike<T>,
-  timeoutMs = 8000,
+  timeoutMs = 30000,
   timeoutMessage = 'Request timed out.',
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -120,7 +120,7 @@ export async function findProfileByNickname(rawNickname: string): Promise<{
         .select('*')
         .ilike('nickname', escapeLikePattern(cleanNick))
         .limit(10),
-      8000,
+      25000,
       'Timed out connecting to Supabase.',
     );
 
@@ -270,6 +270,8 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/png': 'png',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
   'video/mp4': 'mp4',
   'video/webm': 'webm',
   'video/quicktime': 'mov',
@@ -291,7 +293,33 @@ export function getBaseMime(mime: string | undefined): string {
 
 export function isImageMime(mime: string | undefined): boolean {
   const b = getBaseMime(mime);
-  return b === 'image/jpeg' || b === 'image/jpg' || b === 'image/png' || b === 'image/webp' || b === 'image/gif';
+  return (
+    b === 'image/jpeg' ||
+    b === 'image/jpg' ||
+    b === 'image/png' ||
+    b === 'image/webp' ||
+    b === 'image/gif' ||
+    b === 'image/heic' ||
+    b === 'image/heif'
+  );
+}
+
+export function isImageFile(file: File | Blob | null | undefined): boolean {
+  if (!file) return false;
+  if (isImageMime(file.type)) return true;
+  if (file instanceof File && file.name) {
+    const n = file.name.toLowerCase();
+    return (
+      n.endsWith('.jpg') ||
+      n.endsWith('.jpeg') ||
+      n.endsWith('.png') ||
+      n.endsWith('.webp') ||
+      n.endsWith('.gif') ||
+      n.endsWith('.heic') ||
+      n.endsWith('.heif')
+    );
+  }
+  return false;
 }
 
 export function isVideoMime(mime: string | undefined): boolean {
@@ -319,23 +347,84 @@ export async function uploadFileToSupabaseStorage(
   fileOrBlob: File | Blob,
   explicitExt?: string,
 ): Promise<string> {
+  return uploadFileToSupabaseStorageWithProgress(bucket, fileOrBlob, undefined, explicitExt);
+}
+
+export async function uploadFileToSupabaseStorageWithProgress(
+  bucket: SupabaseStorageBucket,
+  fileOrBlob: File | Blob,
+  onProgress?: (percent: number) => void,
+  explicitExt?: string,
+): Promise<string> {
   const baseMime = getBaseMime(fileOrBlob.type);
   const ext =
     explicitExt ||
     MIME_TO_EXT[baseMime] ||
     (fileOrBlob instanceof File && fileOrBlob.name.includes('.')
-      ? fileOrBlob.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin'
-      : 'bin');
+      ? fileOrBlob.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg'
+      : 'jpg');
 
   const objectName = `${generateUuid()}.${ext}`;
-  const contentType = baseMime || 'application/octet-stream';
+  const contentType = baseMime || (ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg');
 
+  if (typeof XMLHttpRequest !== 'undefined' && typeof onProgress === 'function') {
+    try {
+      onProgress(5);
+      const uploadedUrl = await new Promise<string>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `${SUPABASE_URL}/storage/v1/object/${bucket}/${objectName}`);
+        xhr.setRequestHeader('apikey', SUPABASE_PUBLISHABLE_KEY);
+        xhr.setRequestHeader('Authorization', `Bearer ${SUPABASE_PUBLISHABLE_KEY}`);
+        xhr.setRequestHeader('Content-Type', contentType);
+        xhr.setRequestHeader('x-upsert', 'true');
+        xhr.timeout = 45000;
+
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const pct = Math.min(95, Math.max(5, Math.round((ev.loaded / ev.total) * 95)));
+            onProgress(pct);
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            onProgress(100);
+            const { data } = supabase.storage.from(bucket).getPublicUrl(objectName);
+            if (data?.publicUrl) {
+              resolve(data.publicUrl);
+            } else {
+              resolve(`${SUPABASE_URL}/storage/v1/object/public/${bucket}/${objectName}`);
+            }
+          } else {
+            let msg = `Upload failed (${xhr.status})`;
+            try {
+              const parsed = JSON.parse(xhr.responseText);
+              if (typeof parsed?.message === 'string') msg = parsed.message;
+              else if (typeof parsed?.error === 'string') msg = parsed.error;
+            } catch {
+              // Ignore non-JSON error body
+            }
+            reject(new Error(msg));
+          }
+        };
+
+        xhr.onerror = () => reject(new Error('Network error during photo upload.'));
+        xhr.ontimeout = () => reject(new Error('Upload timed out after 45 seconds.'));
+        xhr.send(fileOrBlob);
+      });
+      return uploadedUrl;
+    } catch {
+      // Fallback to standard Supabase SDK upload below
+    }
+  }
+
+  onProgress?.(20);
   const { error } = await raceTimeout(
     supabase.storage.from(bucket).upload(objectName, fileOrBlob, {
       contentType,
       upsert: true,
     }),
-    25000,
+    35000,
     `Upload timed out (${bucket}).`,
   );
 
@@ -343,6 +432,7 @@ export async function uploadFileToSupabaseStorage(
     throw new Error(`Upload failed (${bucket}): ${error.message}`);
   }
 
+  onProgress?.(100);
   const { data } = supabase.storage.from(bucket).getPublicUrl(objectName);
   if (!data?.publicUrl) {
     throw new Error('Could not resolve uploaded file URL.');
@@ -432,7 +522,7 @@ export async function checkSupabaseHealthDirect(): Promise<SupabaseHealthStatus>
           return { table, missing: false, errorMsg: null };
         }),
       ),
-      10000,
+      25000,
       'Timed out connecting to Supabase.',
     );
 
@@ -453,7 +543,7 @@ export async function checkSupabaseHealthDirect(): Promise<SupabaseHealthStatus>
           }
         }),
       ),
-      10000,
+      25000,
       'Timed out checking Supabase storage.',
     );
 
@@ -487,7 +577,7 @@ export async function verifyCrushAndAnonymousSupabase(): Promise<SupabaseCrushAn
         supabase.from('crush_posts').select('id', { head: true, count: 'exact' }).limit(1),
         supabase.from('anonymous_posts').select('id', { head: true, count: 'exact' }).limit(1),
       ]),
-      8000,
+      25000,
       'Timed out connecting to Supabase.',
     );
 
@@ -910,6 +1000,37 @@ CREATE TABLE IF NOT EXISTS public.contact_messages (
   created_at bigint NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS public.home_announcements (
+  id text PRIMARY KEY,
+  message text NOT NULL,
+  created_by text NOT NULL,
+  created_at bigint NOT NULL,
+  updated_at bigint NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.app_suggestions (
+  id text PRIMARY KEY,
+  user_id text NOT NULL,
+  category text NOT NULL,
+  message text NOT NULL,
+  screenshot_url text,
+  created_at bigint NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS posts_created_at_idx ON public.posts (created_at DESC);
+CREATE INDEX IF NOT EXISTS posts_user_created_idx ON public.posts (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS post_likes_post_idx ON public.post_likes (post_id);
+CREATE INDEX IF NOT EXISTS post_comments_post_created_idx ON public.post_comments (post_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS messages_receiver_unread_idx ON public.messages (receiver_id, is_read, deleted_for_receiver);
+CREATE INDEX IF NOT EXISTS messages_pair_created_idx ON public.messages (sender_id, receiver_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS statuses_expires_created_idx ON public.statuses (expires_at, created_at DESC);
+CREATE INDEX IF NOT EXISTS status_views_status_viewed_idx ON public.status_views (status_id, viewed_at DESC);
+CREATE INDEX IF NOT EXISTS follows_following_idx ON public.follows (following_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS follows_follower_idx ON public.follows (follower_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS notifications_user_created_idx ON public.notifications (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS school_updates_reactions_post_idx ON public.school_updates_reactions (post_id);
+CREATE INDEX IF NOT EXISTS app_suggestions_created_idx ON public.app_suggestions (created_at DESC);
+
 ${SUPABASE_CRUSH_ANONYMOUS_SETUP_SQL}
 
 ${SUPABASE_ARTIST_MEET_SETUP_SQL}
@@ -921,6 +1042,8 @@ ALTER TABLE public.event_comments DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bori_places DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.app_visits DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.contact_messages DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.home_announcements DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.app_suggestions DISABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated;

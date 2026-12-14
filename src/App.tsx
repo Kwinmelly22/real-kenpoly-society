@@ -14,6 +14,7 @@ import { WelcomeScreen } from './components/WelcomeScreen';
 import { supabase } from './lib/supabase';
 import type { ThemeMode, User } from './types';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   clearPersistedSession,
   fetchWithTimeout,
   isExplicitlyLoggedOut,
@@ -45,7 +46,21 @@ export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
   const isAuthenticatedRef = useRef(false);
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   const openPublicLegalPage = useCallback((page: LegalPageType) => {
     setPublicLegalPage(page);
@@ -133,7 +148,7 @@ export default function App() {
           {
             headers: { Authorization: `Bearer ${saved.token}` },
           },
-          15000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         ).catch(() => null);
 
         if (!active || isExplicitlyLoggedOut()) return;
@@ -187,7 +202,7 @@ export default function App() {
             method: 'POST',
             headers: { Authorization: `Bearer ${token}` },
           },
-          15000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         if (!cancelled && isJsonResponse(res) && res.ok) {
           const data = await res.json().catch(() => ({}));
@@ -243,7 +258,7 @@ export default function App() {
               },
               body: JSON.stringify({ theme: nextTheme }),
             },
-            5000,
+            DEFAULT_FETCH_TIMEOUT_MS,
           );
         } catch {
           // Ignore offline theme sync error; local UI updates immediately
@@ -313,7 +328,7 @@ export default function App() {
           method: 'POST',
           headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : undefined,
         },
-        4000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
     } catch {
       // Ignore network errors during signout cleanup
@@ -334,90 +349,119 @@ export default function App() {
     void supabase.auth.signOut().catch(() => {});
   }, []);
 
+  const offlineBanner = !isOnline ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed top-2 left-1/2 -translate-x-1/2 z-[120] px-3.5 py-1.5 rounded-full bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-xs font-semibold shadow-lg pointer-events-none"
+    >
+      No internet — waiting to reconnect
+    </div>
+  ) : null;
+
   // Public standalone About Us / Contact Us / Privacy Policy access (for crawlers & logged-out visitors)
   if (publicLegalPage && screen !== 'home') {
     return (
-      <div className="min-h-screen bg-[#FAF8FF] dark:bg-[#0D0B14] py-6 px-4 sm:px-6 lg:px-8">
-        <div className="w-full max-w-2xl mx-auto">
-          <LegalInfoPage
-            page={publicLegalPage}
-            standalone
-            onBack={closePublicLegalPage}
-            onSelectPage={openPublicLegalPage}
-          />
-          <SiteFooter activePage={publicLegalPage} onOpenLegalPage={openPublicLegalPage} />
+      <>
+        {offlineBanner}
+        <div className="min-h-screen bg-[#FAF8FF] dark:bg-[#0D0B14] py-6 px-4 sm:px-6 lg:px-8">
+          <div className="w-full max-w-2xl mx-auto">
+            <LegalInfoPage
+              page={publicLegalPage}
+              standalone
+              onBack={closePublicLegalPage}
+              onSelectPage={openPublicLegalPage}
+            />
+            <SiteFooter activePage={publicLegalPage} onOpenLegalPage={openPublicLegalPage} />
+          </div>
         </div>
-      </div>
+      </>
     );
   }
 
   if (checkingSession) {
     return (
-      <div className="min-h-screen bg-[#FAF8FF] dark:bg-[#0D0B14] flex flex-col items-center justify-center p-6 gap-4">
-        <BrandMark />
-        <p className="text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
-          Loading your session...
-        </p>
-      </div>
+      <>
+        {offlineBanner}
+        <div className="min-h-screen bg-[#FAF8FF] dark:bg-[#0D0B14] flex flex-col items-center justify-center p-6 gap-4">
+          <BrandMark />
+          <div className="w-36 h-3 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+        </div>
+      </>
     );
   }
 
   if (screen === 'signup') {
     return (
-      <SignUpPage
-        onSuccess={handleSignUpSuccess}
-        onGoToSignIn={() => {
-          setSignInNotice('');
-          setScreen('signin');
-        }}
-        onOpenLegalPage={openPublicLegalPage}
-      />
+      <>
+        {offlineBanner}
+        <SignUpPage
+          onSuccess={handleSignUpSuccess}
+          onGoToSignIn={() => {
+            setSignInNotice('');
+            setScreen('signin');
+          }}
+          onOpenLegalPage={openPublicLegalPage}
+        />
+      </>
     );
   }
 
   if (screen === 'signin') {
     return (
-      <SignInPage
-        notice={signInNotice}
-        onSuccess={handleSignInSuccess}
-        onGoToSignUp={() => {
-          setSignInNotice('');
-          setScreen('signup');
-        }}
-        onOpenLegalPage={openPublicLegalPage}
-      />
+      <>
+        {offlineBanner}
+        <SignInPage
+          notice={signInNotice}
+          onSuccess={handleSignInSuccess}
+          onGoToSignUp={() => {
+            setSignInNotice('');
+            setScreen('signup');
+          }}
+          onOpenLegalPage={openPublicLegalPage}
+        />
+      </>
     );
   }
 
   if (screen === 'welcome' && currentUser) {
     return (
-      <WelcomeScreen
-        fullName={currentUser.fullName}
-        onComplete={handleWelcomeComplete}
-      />
+      <>
+        {offlineBanner}
+        <WelcomeScreen
+          fullName={currentUser.fullName}
+          onComplete={handleWelcomeComplete}
+        />
+      </>
     );
   }
 
   if (screen === 'home' && currentUser && token) {
     return (
-      <HomePage
-        user={currentUser}
-        token={token}
-        theme={theme}
-        initialLegalPage={publicLegalPage}
-        onToggleTheme={handleToggleTheme}
-        onUserUpdated={handleUserUpdated}
-        onSignOut={handleSignOut}
-        onAccountDeleted={handleAccountDeleted}
-      />
+      <>
+        {offlineBanner}
+        <HomePage
+          user={currentUser}
+          token={token}
+          theme={theme}
+          initialLegalPage={publicLegalPage}
+          onToggleTheme={handleToggleTheme}
+          onUserUpdated={handleUserUpdated}
+          onSignOut={handleSignOut}
+          onAccountDeleted={handleAccountDeleted}
+        />
+      </>
     );
   }
 
   return (
-    <SignInPage
-      onSuccess={handleSignInSuccess}
-      onGoToSignUp={() => setScreen('signup')}
-      onOpenLegalPage={openPublicLegalPage}
-    />
+    <>
+      {offlineBanner}
+      <SignInPage
+        onSuccess={handleSignInSuccess}
+        onGoToSignUp={() => setScreen('signup')}
+        onOpenLegalPage={openPublicLegalPage}
+      />
+    </>
   );
 }

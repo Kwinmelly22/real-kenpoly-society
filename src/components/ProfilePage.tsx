@@ -12,10 +12,14 @@ import {
 } from 'lucide-react';
 import type { Post, PostComment, User, UserProfile } from '../types';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   fetchWithTimeout,
   isJsonResponse,
   loadCachedProfile,
+  loadSyncProfileStats,
   saveCachedProfile,
+  saveSyncProfileStats,
+  updateCachedPostInFeed,
 } from '../utils/network';
 import { Avatar } from './Avatar';
 import { CreatePostModal } from './CreatePostModal';
@@ -59,6 +63,7 @@ export function ProfilePage({
   onShareToast,
 }: ProfilePageProps) {
   const isOwnProfile = profileUserId === currentUser.id;
+  const initialSyncStats = loadSyncProfileStats(profileUserId);
   const [profile, setProfile] = useState<UserProfile | null>(() =>
     isOwnProfile
       ? {
@@ -70,9 +75,9 @@ export function ProfilePage({
           profilePhoto: currentUser.profilePhoto,
           isOwner: currentUser.isOwner,
           bio: currentUser.bio,
-          postsCount: 0,
-          followersCount: 0,
-          followingCount: 0,
+          postsCount: initialSyncStats?.postsCount ?? 0,
+          followersCount: initialSyncStats?.followersCount ?? 0,
+          followingCount: initialSyncStats?.followingCount ?? 0,
           isFollowing: false,
           isBlockedByMe: false,
           departmentMemberCount: 0,
@@ -80,10 +85,11 @@ export function ProfilePage({
         }
       : null,
   );
+  const [statsLoaded, setStatsLoaded] = useState<boolean>(() => Boolean(initialSyncStats));
   const [posts, setPosts] = useState<Post[]>([]);
   const [hasMorePosts, setHasMorePosts] = useState(false);
   const [loadingMorePosts, setLoadingMorePosts] = useState(false);
-  const [loading, setLoading] = useState(!isOwnProfile);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [followBusy, setFollowBusy] = useState(false);
   const [blockBusy, setBlockBusy] = useState(false);
@@ -92,15 +98,22 @@ export function ProfilePage({
   const [editingPost, setEditingPost] = useState<Post | null>(null);
 
   const loadProfile = useCallback(async () => {
-    let hasCachedOrFallback = isOwnProfile;
+    let hasCachedProfile = false;
+    const syncStats = loadSyncProfileStats(profileUserId);
     const cached = await loadCachedProfile(profileUserId).catch(() => null);
     if (cached?.profile) {
-      hasCachedOrFallback = true;
+      hasCachedProfile = true;
       setProfile(cached.profile);
+      setStatsLoaded(true);
       setPosts(cached.posts);
       setHasMorePosts(Boolean(cached.hasMorePosts));
       setLoading(false);
-    } else if (!hasCachedOrFallback) {
+    } else {
+      setStatsLoaded(Boolean(syncStats));
+      if (!isOwnProfile) {
+        setProfile((prev) => (prev?.id === profileUserId ? prev : null));
+        setPosts([]);
+      }
       setLoading(true);
     }
 
@@ -111,12 +124,12 @@ export function ProfilePage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       if (!isJsonResponse(res)) {
         if (isOwnProfile) {
           setError('');
-        } else if (!hasCachedOrFallback) {
+        } else if (!hasCachedProfile) {
           setProfile(null);
           setPosts([]);
           setError('Profile unavailable. Tap to retry.');
@@ -125,7 +138,7 @@ export function ProfilePage({
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.profile) {
-        if (!hasCachedOrFallback) {
+        if (!hasCachedProfile && !isOwnProfile) {
           setProfile(null);
           setPosts([]);
         }
@@ -138,15 +151,20 @@ export function ProfilePage({
       const nextPosts = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
       const more = Boolean(data.hasMorePosts);
       setProfile(nextProfile);
+      setStatsLoaded(true);
       setPosts(nextPosts);
       setHasMorePosts(more);
       void saveCachedProfile(profileUserId, nextProfile, nextPosts, more);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? `${err.message} Tap to retry.`
-          : 'Network error. Could not load profile. Tap to retry.',
-      );
+      if (!hasCachedProfile) {
+        setError(
+          typeof navigator !== 'undefined' && navigator.onLine === false
+            ? 'No internet. Tap to retry when online.'
+            : err instanceof Error
+              ? `${err.message} Tap to retry.`
+              : 'Network error. Could not load profile. Tap to retry.',
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -159,7 +177,7 @@ export function ProfilePage({
       const res = await fetchWithTimeout(
         `/api/users/${encodeURIComponent(profileUserId)}?postsOnly=1&limit=10&offset=${posts.length}`,
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return;
@@ -190,19 +208,20 @@ export function ProfilePage({
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && typeof data.following === 'boolean' && typeof data.followersCount === 'number') {
-        setProfile((prev) =>
-          prev
-            ? {
-                ...prev,
-                isFollowing: data.following,
-                followersCount: data.followersCount,
-              }
-            : null,
-        );
+        setProfile((prev) => {
+          if (!prev) return null;
+          const next = {
+            ...prev,
+            isFollowing: data.following,
+            followersCount: data.followersCount,
+          };
+          void saveCachedProfile(profileUserId, next, posts, hasMorePosts);
+          return next;
+        });
       }
     } catch {
       onShareToast('Could not update follow status.');
@@ -221,7 +240,7 @@ export function ProfilePage({
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       if (res.ok) {
         setConfirmBlockOpen(false);
@@ -245,7 +264,7 @@ export function ProfilePage({
           method: 'DELETE',
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       if (res.ok) {
         onShareToast(`Unblocked @${profile.nickname}.`);
@@ -259,35 +278,80 @@ export function ProfilePage({
   }
 
   function handleLikeUpdated(postId: string, liked: boolean, likesCount: number) {
-    setPosts((prev) =>
-      prev.map((p) => (p.id === postId ? { ...p, likedByMe: liked, likesCount } : p)),
-    );
+    setPosts((prev) => {
+      const next = prev.map((p) => (p.id === postId ? { ...p, likedByMe: liked, likesCount } : p));
+      if (profile) {
+        void saveCachedProfile(profileUserId, profile, next, hasMorePosts);
+      }
+      return next;
+    });
+    void updateCachedPostInFeed(currentUser.id, postId, (p) => ({
+      ...p,
+      likedByMe: liked,
+      likesCount,
+    }));
   }
 
   function handleCommentAdded(postId: string, comment: PostComment, commentsCount: number) {
-    setPosts((prev) =>
-      prev.map((p) =>
+    setPosts((prev) => {
+      const next = prev.map((p) =>
         p.id === postId ? { ...p, commentsCount, comments: [...p.comments, comment] } : p,
-      ),
-    );
+      );
+      if (profile) {
+        void saveCachedProfile(profileUserId, profile, next, hasMorePosts);
+      }
+      return next;
+    });
   }
 
   function handlePostUpdated(updatedPost: Post) {
-    setPosts((prev) => prev.map((p) => (p.id === updatedPost.id ? updatedPost : p)));
+    setPosts((prev) => {
+      const next = prev.map((p) => (p.id === updatedPost.id ? updatedPost : p));
+      if (profile) {
+        void saveCachedProfile(profileUserId, profile, next, hasMorePosts);
+      }
+      return next;
+    });
     onShareToast('Post updated.');
   }
 
   function handlePostDeleted(postId: string) {
-    setPosts((prev) => prev.filter((p) => p.id !== postId));
-    setProfile((prev) =>
-      prev ? { ...prev, postsCount: Math.max(0, prev.postsCount - 1) } : null,
-    );
+    const nextPosts = posts.filter((p) => p.id !== postId);
+    setPosts(nextPosts);
+    setProfile((prev) => {
+      if (!prev) return null;
+      const nextProfile = { ...prev, postsCount: Math.max(0, prev.postsCount - 1) };
+      saveSyncProfileStats(profileUserId, {
+        postsCount: nextProfile.postsCount,
+        followersCount: nextProfile.followersCount,
+        followingCount: nextProfile.followingCount,
+      });
+      void saveCachedProfile(profileUserId, nextProfile, nextPosts, hasMorePosts);
+      return nextProfile;
+    });
   }
 
   if (loading && !profile) {
     return (
-      <div className="bg-white dark:bg-[#161221] sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-        <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">Loading profile...</p>
+      <div className="space-y-4">
+        <div className="bg-white dark:bg-[#14121B] border-b sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] px-5 pt-8 pb-6 flex flex-col items-center space-y-3">
+          <div className="w-24 h-24 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+          <div className="h-5 w-44 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+          <div className="h-3.5 w-28 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+          <div className="h-3.5 w-40 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+          <div className="w-full grid grid-cols-3 gap-4 pt-4 border-t border-zinc-100 dark:border-[#221F2D]">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="flex flex-col items-center gap-1.5">
+                <div className="h-5 w-8 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="h-3 w-12 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-4 space-y-3">
+          <div className="h-4 w-3/4 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+          <div className="h-32 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+        </div>
       </div>
     );
   }
@@ -437,9 +501,13 @@ export function ProfilePage({
           {/* 6. Posts - Followers - Following counts, 3 equal sections */}
           <div className="mt-5 grid grid-cols-3 border-y border-zinc-100 dark:border-[#221F2D] py-3 text-center">
             <div className="flex flex-col items-center justify-center">
-              <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
-                {profile.postsCount}
-              </p>
+              {statsLoaded ? (
+                <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {profile.postsCount}
+                </p>
+              ) : (
+                <div className="w-8 h-5 my-1 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              )}
               <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Posts</p>
             </div>
 
@@ -448,9 +516,13 @@ export function ProfilePage({
               onClick={() => !profile.isBlockedByMe && setFollowModalMode('followers')}
               className="min-h-[44px] flex flex-col items-center justify-center rounded-xl hover:bg-zinc-50 dark:hover:bg-[#1F192E] transition-colors cursor-pointer"
             >
-              <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
-                {profile.followersCount}
-              </p>
+              {statsLoaded ? (
+                <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {profile.followersCount}
+                </p>
+              ) : (
+                <div className="w-8 h-5 my-1 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              )}
               <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Followers</p>
             </button>
 
@@ -459,9 +531,13 @@ export function ProfilePage({
               onClick={() => !profile.isBlockedByMe && setFollowModalMode('following')}
               className="min-h-[44px] flex flex-col items-center justify-center rounded-xl hover:bg-zinc-50 dark:hover:bg-[#1F192E] transition-colors cursor-pointer"
             >
-              <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
-                {profile.followingCount}
-              </p>
+              {statsLoaded ? (
+                <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {profile.followingCount}
+                </p>
+              ) : (
+                <div className="w-8 h-5 my-1 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+              )}
               <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Following</p>
             </button>
           </div>
@@ -539,7 +615,26 @@ export function ProfilePage({
       {/* Posts by this user */}
       {!profile.isBlockedByMe && (
         <div className="space-y-4">
-          {posts.length === 0 ? (
+          {loading && posts.length === 0 ? (
+            <div className="space-y-4">
+              {[0, 1].map((idx) => (
+                <div
+                  key={idx}
+                  className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-4 space-y-3"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+                    <div className="flex-1 space-y-2">
+                      <div className="h-3.5 w-32 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                      <div className="h-3 w-20 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    </div>
+                  </div>
+                  <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  <div className="h-28 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                </div>
+              ))}
+            </div>
+          ) : !loading && !error && posts.length === 0 ? (
             <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card p-8 text-center">
               <p className="text-sm font-medium text-zinc-500 dark:text-zinc-400">
                 No posts yet.

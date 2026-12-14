@@ -6,9 +6,10 @@ import {
   isValidNickname,
   isValidPin,
 } from '../constants/kenpoly';
+import { uploadFileToSupabaseStorageWithProgress } from '../lib/supabase';
 import type { User } from '../types';
-import { compressImageFile } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 
 interface EditProfilePageProps {
@@ -36,6 +37,8 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
 
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadedPhotoUrl, setUploadedPhotoUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [confirmExitOpen, setConfirmExitOpen] = useState(false);
@@ -48,7 +51,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
     fetchWithTimeout(
       '/api/auth/me',
       { headers: { Authorization: `Bearer ${token}` } },
-      8000,
+      DEFAULT_FETCH_TIMEOUT_MS,
     )
       .then((res) => (res.ok ? (res.json() as Promise<{ departmentMemberCount?: number; user?: User }>) : null))
       .then((data) => {
@@ -70,20 +73,31 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
   }, [photoPreview]);
 
   function handlePhotoChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setError('Profile photo must be an image file.');
-      return;
+    try {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      if (!isAcceptableImageFile(file)) {
+        setError('Please select a JPG, PNG, WebP, GIF, or HEIC image.');
+        return;
+      }
+      if (file.size > 15 * 1024 * 1024) {
+        setError('Profile photo must be under 15MB.');
+        return;
+      }
+      setError('');
+      setUploadedPhotoUrl(null);
+      setUploadProgress(null);
+      if (photoPreview) URL.revokeObjectURL(photoPreview);
+      setPhotoFile(file);
+      setPhotoPreview(URL.createObjectURL(file));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('denied')) {
+        setError('Please allow Photo access in Settings to change your profile photo.');
+      } else {
+        setError('Could not read selected photo. Please try another photo.');
+      }
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setError('Profile photo must be under 5MB.');
-      return;
-    }
-    setError('');
-    if (photoPreview) URL.revokeObjectURL(photoPreview);
-    setPhotoFile(file);
-    setPhotoPreview(URL.createObjectURL(file));
   }
 
   async function handleConfirmExitDepartment() {
@@ -96,7 +110,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        8000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.user) {
@@ -155,10 +169,24 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
 
     setSaving(true);
     try {
-      const cleanBio = user.isOwner ? user.bio || 'Founder, owner and developer of Real Kenpoly Society.' : bio.trim();
-      const compressedPhoto = photoFile
-        ? await compressImageFile(photoFile, { maxDimension: 640 })
-        : null;
+      const cleanBio = user.isOwner
+        ? user.bio || 'Founder, owner and developer of Real Kenpoly Society.'
+        : bio.trim();
+
+      let nextPhotoUrl = uploadedPhotoUrl;
+      if (photoFile && !nextPhotoUrl) {
+        setUploadProgress(5);
+        const compressedPhoto = await compressImageFile(photoFile, {
+          maxDimension: 1080,
+          maxBytes: 480 * 1024,
+        });
+        nextPhotoUrl = await uploadFileToSupabaseStorageWithProgress(
+          'avatars',
+          compressedPhoto,
+          (pct) => setUploadProgress(pct),
+        );
+        setUploadedPhotoUrl(nextPhotoUrl);
+      }
 
       const formData = new FormData();
       formData.append('fullName', trimmedName);
@@ -171,8 +199,8 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         formData.append('newPin', newPin);
         formData.append('confirmNewPin', confirmNewPin);
       }
-      if (compressedPhoto) {
-        formData.append('profilePhoto', compressedPhoto);
+      if (nextPhotoUrl) {
+        formData.append('profilePhotoUrl', nextPhotoUrl);
       }
 
       const res = await fetchWithTimeout(
@@ -182,7 +210,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         },
-        15000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.user) {
@@ -190,7 +218,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
         if (res.status === 409 || msg.toLowerCase().includes('nickname')) {
           setNicknameError(msg);
         } else {
-          setError(msg);
+          setError(photoFile ? `Upload failed, tap to retry (${msg})` : msg);
         }
         return;
       }
@@ -198,9 +226,11 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
       onSaved(data.user as User);
       onBack();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Network error. Please try again.');
+      const msg = err instanceof Error ? err.message : 'Network error. Please try again.';
+      setError(photoFile ? `Upload failed, tap to retry (${msg})` : msg);
     } finally {
       setSaving(false);
+      setUploadProgress(null);
     }
   }
 
@@ -445,7 +475,7 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
             ref={fileInputRef}
             id="edit-profile-photo"
             type="file"
-            accept="image/jpeg,image/png,image/webp,image/gif"
+            accept="image/*,.heic,.heif"
             onChange={handlePhotoChange}
             className="sr-only"
           />
@@ -456,9 +486,23 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
               className="min-h-[44px] px-4 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1E1633] hover:bg-[#F5F3FF] text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD] inline-flex items-center gap-2 cursor-pointer"
             >
               <Camera size={16} />
-              <span>Change Photo</span>
+              <span>{photoFile ? 'Change Selected Photo' : 'Change Photo'}</span>
             </label>
           </div>
+          {uploadProgress !== null && (
+            <div className="mt-3 space-y-1">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
+                <span>Uploading photo...</span>
+                <span className="tabular-nums">{uploadProgress}%</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-[#EDE9FE] dark:bg-[#2A2042] overflow-hidden">
+                <div
+                  className="h-full bg-[#6D28D9] transition-all duration-150"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         <button
@@ -466,7 +510,13 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           disabled={saving}
           className="w-full min-h-[50px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
         >
-          {saving ? 'Saving Changes...' : 'Save Changes'}
+          {saving
+            ? uploadProgress !== null
+              ? `Uploading... ${uploadProgress}%`
+              : 'Saving Changes...'
+            : error && photoFile
+              ? 'Retry Save Changes'
+              : 'Save Changes'}
         </button>
       </form>
 

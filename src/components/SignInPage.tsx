@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowLeft, Eye, EyeOff } from 'lucide-react';
 import { isValidPin } from '../constants/kenpoly';
 import type { User } from '../types';
-import { fetchWithTimeout } from '../utils/network';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { BrandMark } from './BrandMark';
 import { SiteFooter, type LegalPageType } from './SiteFooter';
 
@@ -64,7 +64,7 @@ export function SignInPage({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ nickname: trimmedNick, pin }),
         },
-        10000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.token || !data.user) {
@@ -111,7 +111,7 @@ export function SignInPage({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ nickname: trimmedNick, newPin }),
         },
-        10000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {

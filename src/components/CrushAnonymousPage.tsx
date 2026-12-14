@@ -35,8 +35,8 @@ import type {
   User,
 } from '../types';
 import { formatRelativeTime } from '../utils/time';
-import { compressImageFiles } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 import { FullscreenMediaModal, SwipeablePhotoGallery } from './MediaViewer';
 
@@ -118,7 +118,7 @@ export function CrushAnonymousPage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -131,7 +131,7 @@ export function CrushAnonymousPage({
       }
       setCrushPosts(Array.isArray(data.posts) ? (data.posts as CrushPost[]) : []);
       setCrushHasMore(Boolean(data.hasMore));
-      setCrushOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+      setCrushOldestCursor(data.oldestCursor != null ? String(data.oldestCursor) : null);
       if (data.supabaseConnected === false && data.supabaseError) {
         setSupabaseStatus({
           connected: false,
@@ -141,7 +141,9 @@ export function CrushAnonymousPage({
         });
       }
     } catch {
-      setCrushError('Could not load Crush posts. Tap to retry.');
+      setCrushError(
+        navigator.onLine ? 'Could not load Crush posts. Tap to retry.' : 'No internet connection. Tap to retry.',
+      );
     } finally {
       setCrushLoading(false);
     }
@@ -154,7 +156,7 @@ export function CrushAnonymousPage({
       const res = await fetchWithTimeout(
         `/api/crush-posts?limit=10&before=${encodeURIComponent(crushOldestCursor)}`,
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return;
@@ -165,7 +167,7 @@ export function CrushAnonymousPage({
         return [...prev, ...unique];
       });
       setCrushHasMore(Boolean(data.hasMore));
-      setCrushOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+      setCrushOldestCursor(data.oldestCursor != null ? String(data.oldestCursor) : null);
     } catch {
       // Ignore transient pagination errors
     } finally {
@@ -182,7 +184,7 @@ export function CrushAnonymousPage({
         {
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -195,7 +197,7 @@ export function CrushAnonymousPage({
       }
       setAnonPosts(Array.isArray(data.posts) ? (data.posts as AnonymousPost[]) : []);
       setAnonHasMore(Boolean(data.hasMore));
-      setAnonOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+      setAnonOldestCursor(data.oldestCursor != null ? String(data.oldestCursor) : null);
       if (data.supabaseConnected === false && data.supabaseError) {
         setSupabaseStatus({
           connected: false,
@@ -205,7 +207,9 @@ export function CrushAnonymousPage({
         });
       }
     } catch {
-      setAnonError('Could not load Anonymous posts. Tap to retry.');
+      setAnonError(
+        navigator.onLine ? 'Could not load Anonymous posts. Tap to retry.' : 'No internet connection. Tap to retry.',
+      );
     } finally {
       setAnonLoading(false);
     }
@@ -218,7 +222,7 @@ export function CrushAnonymousPage({
       const res = await fetchWithTimeout(
         `/api/anonymous-posts?limit=10&before=${encodeURIComponent(anonOldestCursor)}`,
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return;
@@ -229,7 +233,7 @@ export function CrushAnonymousPage({
         return [...prev, ...unique];
       });
       setAnonHasMore(Boolean(data.hasMore));
-      setAnonOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+      setAnonOldestCursor(data.oldestCursor != null ? String(data.oldestCursor) : null);
     } catch {
       // Ignore transient pagination errors
     } finally {
@@ -296,7 +300,7 @@ export function CrushAnonymousPage({
       return;
     }
 
-    const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+    const imageFiles = files.filter((f) => isAcceptableImageFile(f));
     if (imageFiles.length !== files.length) {
       setCrushPostError('Only pictures are allowed in Crush.');
       return;
@@ -338,7 +342,7 @@ export function CrushAnonymousPage({
     try {
       const compressed = await compressImageFiles(
         crushPhotos.map((p) => p.file),
-        { maxDimension: 1440 },
+        { maxDimension: 1080 },
       );
       const fd = new FormData();
       fd.append('content', trimmed);
@@ -353,7 +357,7 @@ export function CrushAnonymousPage({
           headers: { Authorization: `Bearer ${token}` },
           body: fd,
         },
-        10000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.post) {
@@ -391,13 +395,33 @@ export function CrushAnonymousPage({
   }
 
   async function handleToggleCrushLike(postId: string) {
+    const target = crushPosts.find((p) => p.id === postId);
+    if (!target) return;
+    const prevLiked = target.likedByMe;
+    const prevCount = target.likesCount;
+    const nextLiked = !prevLiked;
+    const nextCount = nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
+
+    setCrushPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, likedByMe: nextLiked, likesCount: nextCount } : p,
+      ),
+    );
+
     try {
       const res = await fetchWithTimeout(`/api/crush-posts/${encodeURIComponent(postId)}/like`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) return;
+      if (!res.ok) {
+        setCrushPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId ? { ...p, likedByMe: prevLiked, likesCount: prevCount } : p,
+          ),
+        );
+        return;
+      }
       setCrushPosts((prev) =>
         prev.map((p) =>
           p.id === postId
@@ -410,7 +434,11 @@ export function CrushAnonymousPage({
         ),
       );
     } catch {
-      // Ignore transient errors
+      setCrushPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId ? { ...p, likedByMe: prevLiked, likesCount: prevCount } : p,
+        ),
+      );
     }
   }
 
@@ -515,6 +543,61 @@ export function CrushAnonymousPage({
 
   async function handleAnonymousReact(postId: string, emoji: AnonymousReactionEmoji) {
     setActiveReactionPostId(null);
+    const target = anonPosts.find((p) => p.id === postId);
+    if (!target) return;
+
+    const snapshot = {
+      reactions: target.reactions,
+      reactionCounts: target.reactionCounts,
+      totalReactions: target.totalReactions,
+      myReaction: target.myReaction,
+    };
+
+    const nextCounts: Partial<Record<AnonymousReactionEmoji, number>> = {
+      ...(target.reactionCounts || {}),
+    };
+    if (!target.reactionCounts) {
+      for (const em of target.reactions) {
+        nextCounts[em] = 1;
+      }
+    }
+
+    const oldMine = target.myReaction;
+    let nextMine: AnonymousReactionEmoji | null = emoji;
+    if (oldMine === emoji) {
+      // Toggle off
+      nextMine = null;
+      const cur = nextCounts[emoji] ?? 1;
+      if (cur <= 1) delete nextCounts[emoji];
+      else nextCounts[emoji] = cur - 1;
+    } else {
+      if (oldMine) {
+        const curOld = nextCounts[oldMine] ?? 1;
+        if (curOld <= 1) delete nextCounts[oldMine];
+        else nextCounts[oldMine] = curOld - 1;
+      }
+      nextCounts[emoji] = (nextCounts[emoji] ?? 0) + 1;
+    }
+
+    const nextReactions = (Object.keys(nextCounts) as AnonymousReactionEmoji[]).filter(
+      (k) => (nextCounts[k] ?? 0) > 0,
+    );
+    const nextTotal = Object.values(nextCounts).reduce((acc, n) => acc + (n || 0), 0);
+
+    setAnonPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId
+          ? {
+              ...p,
+              reactions: nextReactions,
+              reactionCounts: nextCounts,
+              totalReactions: nextTotal,
+              myReaction: nextMine,
+            }
+          : p,
+      ),
+    );
+
     try {
       const res = await fetchWithTimeout(`/api/anonymous-posts/${encodeURIComponent(postId)}/react`, {
         method: 'POST',
@@ -525,7 +608,12 @@ export function CrushAnonymousPage({
         body: JSON.stringify({ emoji }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) return;
+      if (!res.ok) {
+        setAnonPosts((prev) =>
+          prev.map((p) => (p.id === postId ? { ...p, ...snapshot } : p)),
+        );
+        return;
+      }
       setAnonPosts((prev) =>
         prev.map((p) =>
           p.id === postId
@@ -534,13 +622,21 @@ export function CrushAnonymousPage({
                 reactions: Array.isArray(data.reactions)
                   ? (data.reactions as AnonymousReactionEmoji[])
                   : p.reactions,
+                reactionCounts:
+                  data.reactionCounts && typeof data.reactionCounts === 'object'
+                    ? (data.reactionCounts as Partial<Record<AnonymousReactionEmoji, number>>)
+                    : p.reactionCounts,
+                totalReactions:
+                  typeof data.totalReactions === 'number' ? data.totalReactions : p.totalReactions,
                 myReaction: (data.myReaction as AnonymousReactionEmoji | null) ?? null,
               }
             : p,
         ),
       );
     } catch {
-      // Ignore transient error
+      setAnonPosts((prev) =>
+        prev.map((p) => (p.id === postId ? { ...p, ...snapshot } : p)),
+      );
     }
   }
 
@@ -752,7 +848,7 @@ export function CrushAnonymousPage({
                   <input
                     ref={photoInputRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/*,.heic,.heif"
                     multiple
                     onChange={handleSelectCrushPhotos}
                     className="hidden"
@@ -801,10 +897,27 @@ export function CrushAnonymousPage({
           )}
 
           {crushLoading ? (
-            <div className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-              <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">Loading Crush posts...</p>
+            <div className="space-y-3" aria-label="Loading Crush posts">
+              {[0, 1, 2].map((i) => (
+                <div
+                  key={i}
+                  className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 space-y-3 animate-pulse"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] shrink-0" />
+                    <div className="space-y-1.5 flex-1">
+                      <div className="h-3.5 w-36 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                      <div className="h-3 w-24 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35]" />
+                    <div className="h-3.5 w-2/3 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                  </div>
+                </div>
+              ))}
             </div>
-          ) : crushPosts.length === 0 ? (
+          ) : !crushError && crushPosts.length === 0 ? (
             <div className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] px-6 py-12 text-center space-y-2">
               <HeartHandshake size={34} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
               <p className="font-display text-sm font-bold text-[#111111] dark:text-white">
@@ -1092,12 +1205,24 @@ export function CrushAnonymousPage({
           )}
 
           {anonLoading ? (
-            <div className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-              <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">
-                Loading Anonymous posts...
-              </p>
+            <div className="space-y-3" aria-label="Loading Anonymous posts">
+              {[0, 1, 2].map((i) => (
+                <div
+                  key={i}
+                  className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 space-y-3 animate-pulse"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-full bg-zinc-200 dark:bg-[#241D35] shrink-0" />
+                    <div className="h-3.5 w-28 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                  </div>
+                  <div className="space-y-2">
+                    <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35]" />
+                    <div className="h-3.5 w-4/5 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                  </div>
+                </div>
+              ))}
             </div>
-          ) : anonPosts.length === 0 ? (
+          ) : !anonError && anonPosts.length === 0 ? (
             <div className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] px-6 py-12 text-center space-y-2">
               <EyeOff size={34} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
               <p className="font-display text-sm font-bold text-[#111111] dark:text-white">
@@ -1186,21 +1311,31 @@ export function CrushAnonymousPage({
                       className="flex items-center justify-between gap-2 pt-2 border-t border-[#F3EEFF] dark:border-[#2C2342]"
                     >
                       <div className="flex items-center flex-wrap gap-1.5 min-h-[36px]">
-                        {post.reactions.map((emoji) => (
-                          <button
-                            key={emoji}
-                            type="button"
-                            onClick={() => handleAnonymousReact(post.id, emoji)}
-                            aria-label={`Reaction ${emoji}`}
-                            className={`min-w-[34px] min-h-[34px] px-2 rounded-full text-sm inline-flex items-center justify-center transition-colors cursor-pointer ${
-                              post.myReaction === emoji
-                                ? 'bg-[#EDE9FE] dark:bg-[#6D28D9]/35 ring-1 ring-[#6D28D9]'
-                                : 'bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#EDE9FE] dark:border-[#2C2342]'
-                            }`}
-                          >
-                            <span>{emoji}</span>
-                          </button>
-                        ))}
+                        {post.reactions.map((emoji) => {
+                          const count =
+                            post.reactionCounts?.[emoji] ?? (post.totalReactions ? 1 : 0);
+                          return (
+                            <button
+                              key={emoji}
+                              type="button"
+                              onClick={() => handleAnonymousReact(post.id, emoji)}
+                              aria-label={`Reaction ${emoji}${count > 0 ? ` (${count})` : ''}`}
+                              className={`min-w-[38px] min-h-[34px] px-2.5 rounded-full text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer tabular-nums ${
+                                post.myReaction === emoji
+                                  ? 'bg-[#EDE9FE] dark:bg-[#6D28D9]/35 ring-1 ring-[#6D28D9] text-[#4C1D95] dark:text-white'
+                                  : 'bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#EDE9FE] dark:border-[#2C2342] text-[#111111] dark:text-white'
+                              }`}
+                            >
+                              <span className="text-sm">{emoji}</span>
+                              {count > 0 && <span>{count}</span>}
+                            </button>
+                          );
+                        })}
+                        {(post.totalReactions ?? 0) > 0 && (
+                          <span className="px-2 py-1 rounded-full bg-[#F5F3FF] dark:bg-[#231B36] text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] tabular-nums">
+                            {post.totalReactions} total
+                          </span>
+                        )}
                       </div>
 
                       {confirmReporting ? (

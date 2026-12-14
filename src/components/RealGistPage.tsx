@@ -8,7 +8,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { RealGistComment, RealGistPost, User } from '../types';
-import { fetchWithTimeout } from '../utils/network';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
 
@@ -50,7 +50,7 @@ export function RealGistPage({
       const res = await fetchWithTimeout(
         '/api/real-gist?limit=10',
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -59,9 +59,9 @@ export function RealGistPage({
       }
       setPosts(Array.isArray(data.posts) ? (data.posts as RealGistPost[]) : []);
       setHasMore(Boolean(data.hasMore));
-      setOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+      setOldestCursor(data.oldestCursor != null ? String(data.oldestCursor) : null);
     } catch {
-      setError('Could not load Real Gist. Tap to retry.');
+      setError(navigator.onLine ? 'Could not load Real Gist. Tap to retry.' : 'No internet connection. Tap to retry.');
     } finally {
       setLoading(false);
     }
@@ -74,7 +74,7 @@ export function RealGistPage({
       const res = await fetchWithTimeout(
         `/api/real-gist?limit=10&before=${encodeURIComponent(oldestCursor)}`,
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return;
@@ -85,7 +85,7 @@ export function RealGistPage({
         return [...prev, ...unique];
       });
       setHasMore(Boolean(data.hasMore));
-      setOldestCursor(typeof data.oldestCursor === 'string' ? data.oldestCursor : null);
+      setOldestCursor(data.oldestCursor != null ? String(data.oldestCursor) : null);
     } catch {
       // Ignore transient pagination errors
     } finally {
@@ -129,13 +129,33 @@ export function RealGistPage({
   }
 
   async function handleToggleLike(postId: string) {
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
+    const prevLiked = target.likedByMe;
+    const prevCount = target.likesCount;
+    const nextLiked = !prevLiked;
+    const nextCount = nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
+
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, likedByMe: nextLiked, likesCount: nextCount } : p,
+      ),
+    );
+
     try {
       const res = await fetchWithTimeout(`/api/real-gist/${encodeURIComponent(postId)}/like`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) return;
+      if (!res.ok) {
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId ? { ...p, likedByMe: prevLiked, likesCount: prevCount } : p,
+          ),
+        );
+        return;
+      }
       setPosts((prev) =>
         prev.map((p) =>
           p.id === postId
@@ -148,7 +168,11 @@ export function RealGistPage({
         ),
       );
     } catch {
-      // Ignore transient errors
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId ? { ...p, likedByMe: prevLiked, likesCount: prevCount } : p,
+        ),
+      );
     }
   }
 
@@ -290,10 +314,27 @@ export function RealGistPage({
 
       {/* Feed (newest at top) */}
       {loading ? (
-        <div className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-8 text-center">
-          <p className="text-sm text-[#4B4458] dark:text-[#B8AECB]">Loading Real Gist...</p>
+        <div className="space-y-3" aria-label="Loading Real Gist">
+          {[0, 1, 2].map((i) => (
+            <div
+              key={i}
+              className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-4 space-y-3 animate-pulse"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] shrink-0" />
+                <div className="space-y-1.5 flex-1">
+                  <div className="h-3.5 w-36 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                  <div className="h-3 w-24 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                </div>
+              </div>
+              <div className="space-y-2">
+                <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35]" />
+                <div className="h-3.5 w-3/4 rounded bg-zinc-200 dark:bg-[#241D35]" />
+              </div>
+            </div>
+          ))}
         </div>
-      ) : posts.length === 0 ? (
+      ) : !error && posts.length === 0 ? (
         <div className="bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] px-6 py-12 text-center space-y-2">
           <Flame size={34} className="mx-auto text-[#6D28D9] dark:text-[#C4B5FD]" />
           <p className="font-display text-sm font-bold text-[#111111] dark:text-white">

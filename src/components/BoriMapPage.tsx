@@ -24,8 +24,8 @@ import {
   X,
 } from 'lucide-react';
 import type { BoriCustomPlace, MarketplaceItem, UserSummary } from '../types';
-import { compressImageFiles } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 import { SwipeablePhotoGallery } from './MediaViewer';
 
@@ -676,7 +676,7 @@ export function BoriMapPage({
     }
 
     for (const f of picked) {
-      if (!f.type.startsWith('image/')) {
+      if (!isAcceptableImageFile(f)) {
         setAddPlaceError('Please select image files only.');
         return;
       }
@@ -711,7 +711,10 @@ export function BoriMapPage({
 
     setSavingPlace(true);
     try {
-      const compressed = await compressImageFiles(newPlacePhotos, { maxDimension: 1440 });
+      const compressed = await compressImageFiles(newPlacePhotos, {
+        maxDimension: 1080,
+        maxBytes: 480 * 1024,
+      });
       const formData = new FormData();
       formData.append('name', newPlaceName.trim());
       formData.append('category', newPlaceCategory.trim());
@@ -729,7 +732,7 @@ export function BoriMapPage({
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         },
-        10000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.place) {
@@ -1177,7 +1180,7 @@ export function BoriMapPage({
                 value={newPlaceName}
                 onChange={(e) => setNewPlaceName(e.target.value)}
                 placeholder="e.g. Kenpoly Gate Bookshop"
-                className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white"
+                className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white"
               />
             </div>
 
@@ -1190,7 +1193,7 @@ export function BoriMapPage({
                 maxLength={40}
                 value={newPlaceCategory}
                 onChange={(e) => setNewPlaceCategory(e.target.value)}
-                className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-sm text-[#111111] dark:text-white"
+                className="w-full min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white"
               />
             </div>
 
@@ -1205,7 +1208,7 @@ export function BoriMapPage({
                 value={newPlaceDesc}
                 onChange={(e) => setNewPlaceDesc(e.target.value)}
                 placeholder="Describe this location in Bori..."
-                className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-sm text-[#111111] dark:text-white"
+                className="w-full rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3 text-base text-[#111111] dark:text-white"
               />
             </div>
 
@@ -1251,7 +1254,7 @@ export function BoriMapPage({
                 ref={addPhotoInputRef}
                 type="file"
                 multiple
-                accept="image/*"
+                accept="image/*,.heic,.heif"
                 className="hidden"
                 onChange={handleSelectPlacePhotos}
               />

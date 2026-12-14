@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Image as ImageIcon, Send, Video, X } from 'lucide-react';
 import type { Post, User } from '../types';
-import { compressImageFiles } from '../utils/imageCompress';
+import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
 import {
   formatVideoDuration,
   inspectVideoFile,
@@ -86,12 +86,12 @@ export function HomePostBox({
     }
 
     for (const file of picked) {
-      if (!file.type.startsWith('image/')) {
-        setError('Please select valid image files only.');
+      if (!isAcceptableImageFile(file)) {
+        setError('Please select valid JPG, PNG, WebP, GIF, or HEIC images.');
         return;
       }
-      if (file.size > 5 * 1024 * 1024) {
-        setError('Each photo must be under 5MB.');
+      if (file.size > 15 * 1024 * 1024) {
+        setError('Each photo must be under 15MB.');
         return;
       }
     }
@@ -176,7 +176,7 @@ export function HomePostBox({
       formData.append('caption', caption.trim());
 
       if (postType === 'photo') {
-        const compressed = await compressImageFiles(photoFiles, { maxDimension: 1440 });
+        const compressed = await compressImageFiles(photoFiles, { maxDimension: 1080 });
         compressed.forEach((f) => formData.append('media', f));
       } else if (postType === 'video' && videoFile) {
         formData.append('media', videoFile);
@@ -330,7 +330,7 @@ export function HomePostBox({
         <input
           ref={photoInputRef}
           type="file"
-          accept="image/*"
+          accept="image/*,.heic,.heif"
           multiple
           onChange={handlePhotoPick}
           className="sr-only"

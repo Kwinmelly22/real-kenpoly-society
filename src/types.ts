@@ -469,6 +469,8 @@ export interface OwnerDashboardStats {
   artistBoostRequests?: ArtistBoostRequest[];
   artistVerificationRequests?: ArtistVerificationRequest[];
   artistAccounts?: ArtistAccountSummary[];
+  activeAnnouncement?: HomeAnnouncement | null;
+  suggestions?: AppSuggestion[];
 }
 
 export type AnonymousReactionEmoji = '❤️' | '😂' | '😮' | '😢' | '🔥' | '👀';
@@ -500,6 +502,8 @@ export interface AnonymousPost {
   content: string;
   createdAt: number;
   reactions: AnonymousReactionEmoji[];
+  reactionCounts?: Partial<Record<AnonymousReactionEmoji, number>>;
+  totalReactions?: number;
   myReaction: AnonymousReactionEmoji | null;
   reportedByMe: boolean;
 }
@@ -579,6 +583,34 @@ export interface UserStatusGroup {
   items: UserStatusItem[];
   hasUnviewed: boolean;
   latestCreatedAt: number;
+}
+
+export interface StatusViewer {
+  id: string;
+  fullName: string;
+  nickname: string;
+  department: string;
+  level: string;
+  profilePhoto: string | null;
+  viewedAt: number;
+}
+
+export interface HomeAnnouncement {
+  id: string;
+  message: string;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AppSuggestion {
+  id: string;
+  userId: string;
+  category: 'bug' | 'feature';
+  message: string;
+  screenshotUrl: string | null;
+  createdAt: number;
+  user: UserSummary;
 }
 
 export interface NotificationItem {

@@ -42,7 +42,7 @@ import type {
   UserSummary,
 } from '../types';
 import { compressImageFiles } from '../utils/imageCompress';
-import { fetchWithTimeout } from '../utils/network';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import {
   formatVideoDuration,
@@ -214,7 +214,7 @@ export function ArtistMeetPage({
         const res = await fetchWithTimeout(
           buildFeedUrl(0),
           { headers: { Authorization: `Bearer ${token}` } },
-          5000,
+          DEFAULT_FETCH_TIMEOUT_MS,
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -237,7 +237,9 @@ export function ArtistMeetPage({
           setAvailableSkills(data.availableSkills as string[]);
         }
       } catch {
-        setLoadError('Could not load Artist Meet. Tap to retry.');
+        setLoadError(
+          navigator.onLine ? 'Could not load Artist Meet. Tap to retry.' : 'No internet connection. Tap to retry.',
+        );
       } finally {
         setLoading(false);
       }
@@ -256,7 +258,7 @@ export function ArtistMeetPage({
       const res = await fetchWithTimeout(
         buildFeedUrl(posts.length),
         { headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -347,7 +349,7 @@ export function ArtistMeetPage({
             location: obLocation.trim() || BORI_LOCATIONS[1],
           }),
         },
-        6000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -431,7 +433,7 @@ export function ArtistMeetPage({
     } else {
       setComposerError('');
     }
-    const compressed = await compressImageFiles(combined);
+    const compressed = await compressImageFiles(combined, { maxDimension: 1080 });
     photoPreviews.forEach((u) => URL.revokeObjectURL(u));
     setPhotoFiles(compressed);
     setPhotoPreviews(compressed.map((f) => URL.createObjectURL(f)));
@@ -556,14 +558,16 @@ export function ArtistMeetPage({
   async function handleToggleLike(post: ArtistPost) {
     if (likeBusyIds[post.id]) return;
     setLikeBusyIds((prev) => ({ ...prev, [post.id]: true }));
-    const nextLiked = !post.likedByMe;
+    const prevLiked = post.likedByMe;
+    const prevCount = post.likesCount;
+    const nextLiked = !prevLiked;
     setPosts((prev) =>
       prev.map((p) =>
         p.id === post.id
           ? {
               ...p,
               likedByMe: nextLiked,
-              likesCount: Math.max(0, p.likesCount + (nextLiked ? 1 : -1)),
+              likesCount: Math.max(0, prevCount + (nextLiked ? 1 : -1)),
             }
           : p,
       ),
@@ -572,7 +576,7 @@ export function ArtistMeetPage({
       const res = await fetchWithTimeout(
         `/api/artist-meet/posts/${encodeURIComponent(post.id)}/like`,
         { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && typeof data.likedByMe === 'boolean') {
@@ -583,9 +587,20 @@ export function ArtistMeetPage({
               : p,
           ),
         );
+      } else {
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === post.id ? { ...p, likedByMe: prevLiked, likesCount: prevCount } : p,
+          ),
+        );
       }
     } catch {
-      // Keep UI responsive
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === post.id ? { ...p, likedByMe: prevLiked, likesCount: prevCount } : p,
+        ),
+      );
+      onShareToast('Could not update like. Check network.');
     } finally {
       setLikeBusyIds((prev) => ({ ...prev, [post.id]: false }));
     }
@@ -602,7 +617,7 @@ export function ArtistMeetPage({
       const res = await fetchWithTimeout(
         `/api/artist-meet/posts/${encodeURIComponent(post.id)}/save`,
         { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && typeof data.savedByMe === 'boolean') {
@@ -638,7 +653,7 @@ export function ArtistMeetPage({
           },
           body: JSON.stringify({ content: text }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.comment) {
@@ -697,7 +712,7 @@ export function ArtistMeetPage({
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -734,7 +749,7 @@ export function ArtistMeetPage({
           },
           body: JSON.stringify({ note: 'Verified Artist application from Artist Meet' }),
         },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -763,7 +778,7 @@ export function ArtistMeetPage({
       const res = await fetchWithTimeout(
         `/api/artist-meet/posts/${encodeURIComponent(targetId)}`,
         { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } },
-        5000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -835,7 +850,7 @@ export function ArtistMeetPage({
             note: bookNote.trim(),
           }),
         },
-        6000,
+        DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -1183,8 +1198,14 @@ export function ArtistMeetPage({
           <div className="flex border-b border-[#EDE9FE] dark:border-[#2C2342] px-2">
             {(
               [
-                { id: 'feed', label: `Work Feed (${totalPosts})` },
-                { id: 'artists', label: `Artists (${artists.length})` },
+                {
+                  id: 'feed',
+                  label: loading && totalPosts === 0 ? 'Work Feed' : `Work Feed (${totalPosts})`,
+                },
+                {
+                  id: 'artists',
+                  label: loading && artists.length === 0 ? 'Artists' : `Artists (${artists.length})`,
+                },
                 { id: 'saved', label: 'Saved' },
               ] as const
             ).map((t) => (
@@ -1268,8 +1289,22 @@ export function ArtistMeetPage({
 
           {/* Content Area */}
           {loading ? (
-            <div className="py-12 text-center text-sm text-[#4B4458] dark:text-[#B8AECB]">
-              Loading Artist Meet...
+            <div className="p-4 space-y-3" aria-label="Loading Artist Meet">
+              {[0, 1, 2].map((i) => (
+                <div
+                  key={i}
+                  className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-3 animate-pulse"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] shrink-0" />
+                    <div className="flex-1 space-y-1.5">
+                      <div className="h-3.5 w-36 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                      <div className="h-3 w-24 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                    </div>
+                  </div>
+                  <div className="h-44 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35]" />
+                </div>
+              ))}
             </div>
           ) : loadError ? (
             <div className="py-12 px-6 text-center space-y-3">
