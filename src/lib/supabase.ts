@@ -284,6 +284,8 @@ const MIME_TO_EXT: Record<string, string> = {
   'audio/mp3': 'mp3',
   'audio/wav': 'wav',
   'audio/x-wav': 'wav',
+  'audio/flac': 'flac',
+  'audio/opus': 'opus',
 };
 
 export function getBaseMime(mime: string | undefined): string {
@@ -338,8 +340,30 @@ export function isAudioMime(mime: string | undefined): boolean {
     b === 'audio/mpeg' ||
     b === 'audio/mp3' ||
     b === 'audio/wav' ||
-    b === 'audio/x-wav'
+    b === 'audio/x-wav' ||
+    b === 'audio/flac' ||
+    b === 'audio/opus' ||
+    b.startsWith('audio/')
   );
+}
+
+export function isAudioFile(file: File | Blob | null | undefined): boolean {
+  if (!file) return false;
+  if (isAudioMime(file.type)) return true;
+  if (file instanceof File && file.name) {
+    const n = file.name.toLowerCase();
+    return (
+      n.endsWith('.mp3') ||
+      n.endsWith('.m4a') ||
+      n.endsWith('.aac') ||
+      n.endsWith('.wav') ||
+      n.endsWith('.ogg') ||
+      n.endsWith('.webm') ||
+      n.endsWith('.flac') ||
+      n.endsWith('.opus')
+    );
+  }
+  return false;
 }
 
 export async function uploadFileToSupabaseStorage(
@@ -365,7 +389,22 @@ export async function uploadFileToSupabaseStorageWithProgress(
       : 'jpg');
 
   const objectName = `${generateUuid()}.${ext}`;
-  const contentType = baseMime || (ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg');
+  const EXT_TO_DEFAULT_MIME: Record<string, string> = {
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    mp4: bucket === 'chat-media' ? 'audio/mp4' : 'video/mp4',
+    mov: 'video/quicktime',
+    webm: bucket === 'chat-media' ? 'audio/webm' : 'video/webm',
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    aac: 'audio/aac',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    flac: 'audio/flac',
+    opus: 'audio/opus',
+  };
+  const contentType = baseMime || EXT_TO_DEFAULT_MIME[ext] || 'image/jpeg';
 
   if (typeof XMLHttpRequest !== 'undefined' && typeof onProgress === 'function') {
     try {

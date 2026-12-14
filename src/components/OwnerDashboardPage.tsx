@@ -13,6 +13,7 @@ import {
   Lightbulb,
   Megaphone,
   MessageCircle,
+  Mic,
   Palette,
   Power,
   RefreshCw,
@@ -252,6 +253,45 @@ export function OwnerDashboardPage({
         return;
       }
       onShareToast(disabled ? 'Artist account turned off.' : 'Artist account enabled.');
+      await loadStats(true);
+    } catch {
+      onShareToast('Network timeout. Tap to retry.');
+    } finally {
+      setReviewBusyId(null);
+    }
+  }
+
+  async function handleReviewSinger(
+    singerId: string,
+    action: 'approve' | 'reject' | 'disable' | 'enable',
+  ) {
+    if (reviewBusyId) return;
+    setReviewBusyId(`am_singer_${singerId}`);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/owner/artist-meet/singers/${encodeURIComponent(singerId)}/review`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Singer review failed.');
+        return;
+      }
+      const toastMap: Record<typeof action, string> = {
+        approve: 'Singer approved and is now live on Artist Meet!',
+        reject: 'Singer application rejected.',
+        disable: 'Singer hidden from Artist Meet.',
+        enable: 'Singer restored on Artist Meet.',
+      };
+      onShareToast(toastMap[action]);
       await loadStats(true);
     } catch {
       onShareToast('Network timeout. Tap to retry.');
@@ -696,6 +736,128 @@ export function OwnerDashboardPage({
                     </div>
                   );
                 })}
+              </div>
+            )}
+          </div>
+
+          {/* Artist Meet (Singers Only) Applications & Approvals */}
+          <div className="space-y-3 pt-2 border-t border-[#EDE9FE] dark:border-[#2C2342]">
+            <div className="flex items-center gap-2">
+              <Mic size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+              <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                Artist Meet - Singer Applications ({(stats.singerApplications || []).length})
+              </h2>
+            </div>
+
+            {(stats.singerApplications || []).length === 0 ? (
+              <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-6 text-center">
+                <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                  No singer applications yet.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(stats.singerApplications || []).map((singer) => (
+                  <div
+                    key={singer.userId}
+                    className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile(singer.userId)}
+                        className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                      >
+                        <Avatar
+                          src={singer.user.profilePhoto}
+                          alt={singer.stageName}
+                          size="sm"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#111111] dark:text-white truncate hover:underline">
+                            {singer.stageName} ({singer.user.fullName} · @{singer.user.nickname})
+                          </p>
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                            {singer.genres.join(', ')} · {singer.vocalType} · {singer.location}
+                          </p>
+                        </div>
+                      </button>
+
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                          singer.approvalStatus === 'approved'
+                            ? singer.isDisabled
+                              ? 'bg-zinc-600 text-white'
+                              : 'bg-green-600 text-white'
+                            : singer.approvalStatus === 'rejected'
+                              ? 'bg-red-600 text-white'
+                              : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD]'
+                        }`}
+                      >
+                        {singer.isDisabled ? 'disabled' : singer.approvalStatus}
+                      </span>
+                    </div>
+
+                    <p className="text-xs text-[#111111] dark:text-zinc-200 break-words">
+                      {singer.bio}
+                    </p>
+
+                    {singer.sampleSongUrl && (
+                      <div className="rounded-xl bg-white dark:bg-[#161221] border border-[#EDE9FE] dark:border-[#2C2342] p-2 space-y-1">
+                        <p className="text-[11px] font-bold text-[#5B21B6] dark:text-[#C4B5FD] truncate">
+                          Sample Song: {singer.sampleSongTitle}
+                        </p>
+                        <audio controls preload="none" src={singer.sampleSongUrl} className="w-full h-9" />
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {singer.approvalStatus !== 'approved' && (
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === `am_singer_${singer.userId}`}
+                          onClick={() => void handleReviewSinger(singer.userId, 'approve')}
+                          className="flex-1 min-h-[38px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <Check size={14} />
+                          <span>Approve Singer</span>
+                        </button>
+                      )}
+
+                      {singer.approvalStatus === 'pending' && (
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === `am_singer_${singer.userId}`}
+                          onClick={() => void handleReviewSinger(singer.userId, 'reject')}
+                          className="flex-1 min-h-[38px] rounded-xl border border-red-200 dark:border-red-900 bg-white dark:bg-[#161221] disabled:opacity-50 text-red-600 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <X size={14} />
+                          <span>Reject</span>
+                        </button>
+                      )}
+
+                      {singer.approvalStatus === 'approved' && (
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === `am_singer_${singer.userId}`}
+                          onClick={() =>
+                            void handleReviewSinger(
+                              singer.userId,
+                              singer.isDisabled ? 'enable' : 'disable',
+                            )
+                          }
+                          className={`flex-1 min-h-[38px] rounded-xl text-xs font-bold cursor-pointer ${
+                            singer.isDisabled
+                              ? 'bg-[#6D28D9] text-white'
+                              : 'border border-red-200 dark:border-red-900 bg-white dark:bg-[#161221] text-red-600'
+                          }`}
+                        >
+                          {singer.isDisabled ? 'Enable Singer' : 'Hide Singer'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>

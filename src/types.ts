@@ -452,6 +452,48 @@ export interface ArtistAccountSummary {
   user: UserSummary;
 }
 
+export type SingerApprovalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface SingerSong {
+  id: string;
+  title: string;
+  audioUrl: string;
+  durationSeconds: number | null;
+  isSample: boolean;
+  createdAt: number;
+}
+
+export interface SingerVideo {
+  id: string;
+  title: string;
+  videoUrl: string;
+  durationSeconds: number | null;
+  createdAt: number;
+}
+
+export interface SingerProfile {
+  userId: string;
+  stageName: string;
+  genres: string[];
+  vocalType: string;
+  location: string;
+  bio: string;
+  sampleSongUrl: string;
+  sampleSongTitle: string;
+  availableForCollab: boolean;
+  approvalStatus: SingerApprovalStatus;
+  rejectionReason?: string | null;
+  isDisabled: boolean;
+  followersCount: number;
+  isFollowing: boolean;
+  songsCount: number;
+  songs: SingerSong[];
+  videos: SingerVideo[];
+  createdAt: number;
+  updatedAt: number;
+  user: UserSummary;
+}
+
 export interface OwnerDashboardStats {
   visitsToday: number;
   onlineNow: number;
@@ -469,6 +511,7 @@ export interface OwnerDashboardStats {
   artistBoostRequests?: ArtistBoostRequest[];
   artistVerificationRequests?: ArtistVerificationRequest[];
   artistAccounts?: ArtistAccountSummary[];
+  singerApplications?: SingerProfile[];
   activeAnnouncement?: HomeAnnouncement | null;
   suggestions?: AppSuggestion[];
 }

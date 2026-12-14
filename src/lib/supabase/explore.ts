@@ -1,4 +1,10 @@
-import { ARTIST_SKILLS, BOOST_PLANS, isValidArtistCategory } from '../../constants/kenpoly';
+import {
+  ARTIST_SKILLS,
+  BOOST_PLANS,
+  isValidArtistCategory,
+  isValidSingerGenre,
+  isValidSingerVocalType,
+} from '../../constants/kenpoly';
 import type {
   AnonymousPost,
   AnonymousReactionEmoji,
@@ -20,10 +26,14 @@ import type {
   SchoolUpdatesAdmin,
   SchoolUpdatesPost,
   SchoolUpdatesReactionType,
+  SingerProfile,
+  SingerSong,
+  SingerVideo,
   User,
 } from '../../types';
 import {
   generateUuid,
+  isAudioFile,
   isImageMime,
   isSupabaseTableMissingError,
   isVideoMime,
@@ -131,11 +141,49 @@ interface StoredArtistVerificationRequest {
   reviewedAt: number | null;
 }
 
+interface StoredSingerSong {
+  id: string;
+  title: string;
+  audioUrl: string;
+  durationSeconds: number | null;
+  isSample: boolean;
+  createdAt: number;
+}
+
+interface StoredSingerVideo {
+  id: string;
+  title: string;
+  videoUrl: string;
+  durationSeconds: number | null;
+  createdAt: number;
+}
+
+interface StoredSingerProfile {
+  userId: string;
+  stageName: string;
+  genres: string[];
+  vocalType: string;
+  location: string;
+  bio: string;
+  sampleSongUrl: string;
+  sampleSongTitle: string;
+  availableForCollab: boolean;
+  approvalStatus: 'pending' | 'approved' | 'rejected';
+  rejectionReason?: string | null;
+  isDisabled: boolean;
+  songs: StoredSingerSong[];
+  videos: StoredSingerVideo[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 interface ArtistMeetStore {
   userStates: Record<string, StoredArtistUserState>;
   posts: StoredArtistPost[];
   boostRequests: StoredArtistBoostRequest[];
   verificationRequests: StoredArtistVerificationRequest[];
+  singers: Record<string, StoredSingerProfile>;
+  singerFollowers: Record<string, string[]>;
 }
 
 async function getArtistMeetStore(): Promise<ArtistMeetStore> {
@@ -145,12 +193,62 @@ async function getArtistMeetStore(): Promise<ArtistMeetStore> {
     posts: Array.isArray(raw.posts) ? raw.posts : [],
     boostRequests: Array.isArray(raw.boostRequests) ? raw.boostRequests : [],
     verificationRequests: Array.isArray(raw.verificationRequests) ? raw.verificationRequests : [],
+    singers: raw.singers && typeof raw.singers === 'object' ? raw.singers : {},
+    singerFollowers:
+      raw.singerFollowers && typeof raw.singerFollowers === 'object' ? raw.singerFollowers : {},
   };
 }
 
 async function saveArtistMeetStore(store: ArtistMeetStore): Promise<void> {
   await setMetaStoreJson(ARTIST_MEET_STORE_KEY, 'Artist Meet Store', store);
   invalidateArtistMeetBadgeCache();
+}
+
+function formatStoredSingerProfile(
+  stored: StoredSingerProfile,
+  userSummary: ReturnType<typeof formatUserSummary>,
+  followerIds: string[],
+  currentUserId: string,
+): SingerProfile {
+  const songs: SingerSong[] = Array.isArray(stored.songs) ? [...stored.songs] : [];
+  if (stored.sampleSongUrl && !songs.some((s) => s.audioUrl === stored.sampleSongUrl)) {
+    songs.unshift({
+      id: `sample-${stored.userId}`,
+      title: stored.sampleSongTitle || 'Voice Sample',
+      audioUrl: stored.sampleSongUrl,
+      durationSeconds: 30,
+      isSample: true,
+      createdAt: stored.createdAt,
+    });
+  }
+  const videos: SingerVideo[] = Array.isArray(stored.videos) ? [...stored.videos] : [];
+  const cleanFollowers = Array.isArray(followerIds) ? followerIds : [];
+  const validGenres = Array.isArray(stored.genres)
+    ? stored.genres.filter((g) => isValidSingerGenre(g))
+    : [];
+
+  return {
+    userId: stored.userId,
+    stageName: stored.stageName || userSummary.fullName,
+    genres: validGenres,
+    vocalType: stored.vocalType,
+    location: stored.location || 'Port Harcourt',
+    bio: stored.bio || '',
+    sampleSongUrl: stored.sampleSongUrl,
+    sampleSongTitle: stored.sampleSongTitle || 'Sample Voice Note',
+    availableForCollab: Boolean(stored.availableForCollab),
+    approvalStatus: stored.approvalStatus || 'pending',
+    rejectionReason: stored.rejectionReason ?? null,
+    isDisabled: Boolean(stored.isDisabled),
+    followersCount: cleanFollowers.length,
+    isFollowing: cleanFollowers.includes(currentUserId),
+    songsCount: songs.length,
+    songs,
+    videos,
+    createdAt: stored.createdAt,
+    updatedAt: stored.updatedAt,
+    user: userSummary,
+  };
 }
 
 function getArtistMonthlyPostCount(posts: StoredArtistPost[], userId: string, now = Date.now()): number {
@@ -2182,6 +2280,28 @@ export async function handleExploreRoutes(
       listHydratedAppSuggestions(100),
     ]);
 
+    // Hydrate Singers-Only applications for Owner approval
+    const rawSingers = Object.values(artistStore.singers || {});
+    const singerUserIds = rawSingers.map((s) => s.userId);
+    const singerProfilesMap = await fetchProfilesMap(singerUserIds);
+    const singerApplications: SingerProfile[] = rawSingers
+      .map((s) => {
+        const prof = singerProfilesMap.get(s.userId);
+        if (!prof) return null;
+        return formatStoredSingerProfile(
+          s,
+          formatUserSummary(prof),
+          artistStore.singerFollowers[s.userId] || [],
+          auth.user.id,
+        );
+      })
+      .filter((s): s is SingerProfile => s !== null)
+      .sort((a, b) => {
+        if (a.approvalStatus === 'pending' && b.approvalStatus !== 'pending') return -1;
+        if (a.approvalStatus !== 'pending' && b.approvalStatus === 'pending') return 1;
+        return b.updatedAt - a.updatedAt;
+      });
+
     return jsonResponse({
       visitsToday: todayVisitsList.length,
       onlineNow: typeof onlineCount === 'number' ? onlineCount : 0,
@@ -2195,6 +2315,7 @@ export async function handleExploreRoutes(
       artistBoostRequests,
       artistVerificationRequests,
       artistAccounts,
+      singerApplications,
       activeAnnouncement,
       suggestions,
     });
@@ -4286,6 +4407,595 @@ export async function handleExploreRoutes(
         : 'Your Artist Meet posting access has been restored by the Owner.',
     });
     return jsonResponse({ ok: true, isDisabled: disabled });
+  }
+
+  // =========================================================================
+  // ARTIST MEET - SINGERS ONLY ENDPOINTS
+  // =========================================================================
+  if (path === '/api/artist-meet/singers' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+
+    const genreFilter = (url.searchParams.get('genre') || '').trim();
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    const singerIdFilter = (url.searchParams.get('singerId') || '').trim();
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 30) : 10;
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+    const [store, blockedSet] = await Promise.all([
+      getArtistMeetStore(),
+      getBlockedUserIdsFor(user.id),
+    ]);
+
+    const approvedRaw = Object.values(store.singers || {}).filter((s) => {
+      if (s.approvalStatus !== 'approved') return false;
+      if (s.isDisabled) return false;
+      if (blockedSet.has(s.userId)) return false;
+      if (!s.sampleSongUrl) return false;
+      if (!Array.isArray(s.genres) || !s.genres.some((g) => isValidSingerGenre(g))) return false;
+      if (singerIdFilter && s.userId !== singerIdFilter) return false;
+      if (genreFilter && genreFilter !== 'All Singers') {
+        const matchesGenre = s.genres.some((g) => g.toLowerCase() === genreFilter.toLowerCase());
+        if (!matchesGenre) return false;
+      }
+      return true;
+    });
+
+    const idsToFetch = new Set<string>(approvedRaw.map((s) => s.userId));
+    if (offset === 0 && store.singers[user.id]) {
+      idsToFetch.add(user.id);
+    }
+    const profilesMap = await fetchProfilesMap(Array.from(idsToFetch));
+
+    let hydrated = approvedRaw
+      .map((s) => {
+        const prof = profilesMap.get(s.userId);
+        if (!prof) return null;
+        return formatStoredSingerProfile(
+          s,
+          formatUserSummary(prof),
+          store.singerFollowers[s.userId] || [],
+          user.id,
+        );
+      })
+      .filter((s): s is SingerProfile => s !== null);
+
+    if (q) {
+      hydrated = hydrated.filter((s) => {
+        const hay = [
+          s.stageName,
+          s.user.fullName,
+          s.user.nickname,
+          ...s.genres,
+          s.vocalType,
+          s.location,
+          s.bio,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      });
+    }
+
+    hydrated.sort((a, b) => {
+      if (a.followersCount !== b.followersCount) return b.followersCount - a.followersCount;
+      return b.updatedAt - a.updatedAt;
+    });
+
+    const total = hydrated.length;
+    const paged = hydrated.slice(offset, offset + limit);
+    const hasMore = offset + paged.length < total;
+
+    let mySingerProfile: SingerProfile | null = null;
+    if (offset === 0 && store.singers[user.id]) {
+      const myProf = profilesMap.get(user.id);
+      if (myProf) {
+        mySingerProfile = formatStoredSingerProfile(
+          store.singers[user.id],
+          formatUserSummary(myProf),
+          store.singerFollowers[user.id] || [],
+          user.id,
+        );
+      }
+    }
+
+    return jsonResponse({
+      singers: paged,
+      mySingerProfile,
+      hasMore,
+      total,
+    });
+  }
+
+  if (path === '/api/artist-meet/singers/apply' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+
+    const { json, formData } = await parseRequestBody(init);
+    const stageName = typeof json.stageName === 'string' ? json.stageName.trim().slice(0, 80) : '';
+    const vocalType = typeof json.vocalType === 'string' ? json.vocalType.trim() : '';
+    const location = typeof json.location === 'string' ? json.location.trim().slice(0, 120) : '';
+    const bio = typeof json.bio === 'string' ? json.bio.trim().slice(0, 500) : '';
+    const sampleSongTitleRaw =
+      typeof json.sampleSongTitle === 'string' ? json.sampleSongTitle.trim().slice(0, 80) : '';
+    const availableForCollab =
+      json.availableForCollab === true ||
+      json.availableForCollab === 'true' ||
+      json.availableForCollab === 'yes';
+
+    let rawGenres: string[] = [];
+    if (Array.isArray(json.genres)) {
+      rawGenres = json.genres.filter((g): g is string => typeof g === 'string');
+    } else if (typeof json.genres === 'string' && json.genres.trim()) {
+      try {
+        const parsed = JSON.parse(json.genres);
+        if (Array.isArray(parsed)) {
+          rawGenres = parsed.filter((g): g is string => typeof g === 'string');
+        } else {
+          rawGenres = json.genres.split(',').map((g) => g.trim());
+        }
+      } catch {
+        rawGenres = json.genres.split(',').map((g) => g.trim());
+      }
+    }
+
+    const cleanGenres = Array.from(new Set(rawGenres.map((g) => g.trim()).filter(Boolean)));
+    if (
+      cleanGenres.length === 0 ||
+      cleanGenres.some((g) => !isValidSingerGenre(g))
+    ) {
+      return errorResponse(
+        'Artist Meet is now ONLY for singers. Painters, dancers, designers, and other non-singers cannot join here. Please choose valid singer genres.',
+        400,
+      );
+    }
+
+    if (!isValidSingerVocalType(vocalType)) {
+      return errorResponse(
+        'Please choose a valid vocal type (Soprano, Alto, Tenor, Bass, or Rapper).',
+        400,
+      );
+    }
+    if (stageName.length < 2) {
+      return errorResponse('Stage name must be at least 2 characters.', 400);
+    }
+    if (location.length < 2) {
+      return errorResponse('Please enter your location.', 400);
+    }
+    if (bio.length < 3) {
+      return errorResponse('Please write a short bio about what you sing.', 400);
+    }
+
+    const audioFiles = getFormFiles(formData, 'sampleAudio', 'audio');
+    if (audioFiles.length === 0) {
+      return errorResponse(
+        'Sample song or voice note is required. Please upload or record your voice to prove you sing.',
+        400,
+      );
+    }
+    const sampleFile = audioFiles[0];
+    if (!isAudioFile(sampleFile)) {
+      return errorResponse('Sample file must be an audio recording or song (MP3, M4A, WAV, OGG, or WebM).', 400);
+    }
+    if (sampleFile.size > 20 * 1024 * 1024) {
+      return errorResponse('Sample song must be under 20MB.', 400);
+    }
+
+    let uploadedAudioUrl = '';
+    try {
+      uploadedAudioUrl = await uploadFileToSupabaseStorage('chat-media', sampleFile);
+    } catch (err) {
+      return errorResponse(
+        err instanceof Error ? err.message : 'Sample song upload failed.',
+        400,
+      );
+    }
+
+    const store = await getArtistMeetStore();
+    const prev = store.singers[user.id];
+    const now = Date.now();
+    const sampleTitle = sampleSongTitleRaw || `${stageName} - Voice Sample`;
+    const sampleSongEntry: StoredSingerSong = {
+      id: generateUuid(),
+      title: sampleTitle,
+      audioUrl: uploadedAudioUrl,
+      durationSeconds: 30,
+      isSample: true,
+      createdAt: now,
+    };
+
+    const existingExtraSongs = Array.isArray(prev?.songs)
+      ? prev.songs.filter((s) => !s.isSample)
+      : [];
+
+    store.singers[user.id] = {
+      userId: user.id,
+      stageName,
+      genres: cleanGenres,
+      vocalType,
+      location,
+      bio,
+      sampleSongUrl: uploadedAudioUrl,
+      sampleSongTitle: sampleTitle,
+      availableForCollab,
+      approvalStatus: 'pending',
+      rejectionReason: null,
+      isDisabled: false,
+      songs: [sampleSongEntry, ...existingExtraSongs],
+      videos: Array.isArray(prev?.videos) ? prev.videos : [],
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
+    };
+
+    await saveArtistMeetStore(store);
+
+    const { data: ownerRows } = await supabase
+      .from('profiles')
+      .select('id')
+      .eq('is_owner', true)
+      .limit(5);
+    if (Array.isArray(ownerRows)) {
+      for (const o of ownerRows as Array<{ id: string }>) {
+        void createNotification({
+          userId: o.id,
+          actorId: user.id,
+          type: 'artist_booking',
+          entityId: user.id,
+          messageText: `${stageName} applied to join Artist Meet (Singers Only) — ${cleanGenres.join(', ')}`,
+        });
+      }
+    }
+
+    const hydrated = formatStoredSingerProfile(
+      store.singers[user.id],
+      {
+        id: user.id,
+        fullName: user.fullName,
+        nickname: user.nickname,
+        department: user.department,
+        level: user.level,
+        profilePhoto: user.profilePhoto,
+        isOwner: user.isOwner,
+      },
+      store.singerFollowers[user.id] || [],
+      user.id,
+    );
+
+    return jsonResponse(
+      {
+        ok: true,
+        singer: hydrated,
+        message: 'Application submitted! Admin will review your sample voice before it appears publicly.',
+      },
+      201,
+    );
+  }
+
+  if (path === '/api/artist-meet/singers/me' && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const store = await getArtistMeetStore();
+    const existing = store.singers[auth.user.id];
+    if (!existing) return errorResponse('Singer profile not found.', 404);
+
+    const { json } = await parseRequestBody(init);
+    if (typeof json.availableForCollab === 'boolean') {
+      existing.availableForCollab = json.availableForCollab;
+    }
+    if (typeof json.bio === 'string' && json.bio.trim().length >= 3) {
+      existing.bio = json.bio.trim().slice(0, 500);
+    }
+    if (typeof json.location === 'string' && json.location.trim().length >= 2) {
+      existing.location = json.location.trim().slice(0, 120);
+    }
+    if (typeof json.vocalType === 'string' && isValidSingerVocalType(json.vocalType)) {
+      existing.vocalType = json.vocalType.trim();
+    }
+    if (Array.isArray(json.genres)) {
+      const nextGenres = Array.from(
+        new Set(json.genres.filter((g): g is string => isValidSingerGenre(g)).map((g) => g.trim())),
+      );
+      if (nextGenres.length > 0) {
+        existing.genres = nextGenres;
+      }
+    }
+    existing.updatedAt = Date.now();
+    await saveArtistMeetStore(store);
+
+    return jsonResponse({
+      ok: true,
+      singer: formatStoredSingerProfile(
+        existing,
+        {
+          id: auth.user.id,
+          fullName: auth.user.fullName,
+          nickname: auth.user.nickname,
+          department: auth.user.department,
+          level: auth.user.level,
+          profilePhoto: auth.user.profilePhoto,
+          isOwner: auth.user.isOwner,
+        },
+        store.singerFollowers[auth.user.id] || [],
+        auth.user.id,
+      ),
+    });
+  }
+
+  if (path === '/api/artist-meet/singers/me/songs' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const store = await getArtistMeetStore();
+    const existing = store.singers[auth.user.id];
+    if (!existing || existing.approvalStatus !== 'approved' || existing.isDisabled) {
+      return errorResponse('Only approved singers can upload songs or singing videos.', 403);
+    }
+
+    const { json, formData } = await parseRequestBody(init);
+    const mediaKind = json.mediaKind === 'video' ? 'video' : 'song';
+    const title = typeof json.title === 'string' ? json.title.trim().slice(0, 80) : '';
+    if (title.length < 2) {
+      return errorResponse('Please enter a song or video title (at least 2 characters).', 400);
+    }
+
+    if (mediaKind === 'video') {
+      const videoFiles = getFormFiles(formData, 'media', 'video');
+      if (videoFiles.length === 0 || !isVideoMime(videoFiles[0].type)) {
+        return errorResponse('Please select a valid singing video (MP4, WebM, MOV).', 400);
+      }
+      const dur = validateVideoDurationInput(json.durationSeconds);
+      if (dur.ok === false) return errorResponse(dur.error, 400);
+      const videoUrl = await uploadFileToSupabaseStorage('posts', videoFiles[0]);
+      const newVideo: StoredSingerVideo = {
+        id: generateUuid(),
+        title,
+        videoUrl,
+        durationSeconds: Number(json.durationSeconds) > 0 ? Math.round(Number(json.durationSeconds)) : 30,
+        createdAt: Date.now(),
+      };
+      existing.videos = [newVideo, ...(Array.isArray(existing.videos) ? existing.videos : [])].slice(0, 12);
+      existing.updatedAt = Date.now();
+      await saveArtistMeetStore(store);
+      return jsonResponse({ ok: true, video: newVideo }, 201);
+    }
+
+    const audioFiles = getFormFiles(formData, 'media', 'audio');
+    if (audioFiles.length === 0 || !isAudioFile(audioFiles[0])) {
+      return errorResponse('Please upload a valid audio file (MP3, M4A, WAV, OGG, or WebM).', 400);
+    }
+    if (audioFiles[0].size > 20 * 1024 * 1024) {
+      return errorResponse('Song file must be under 20MB.', 400);
+    }
+    const audioUrl = await uploadFileToSupabaseStorage('chat-media', audioFiles[0]);
+    const newSong: StoredSingerSong = {
+      id: generateUuid(),
+      title,
+      audioUrl,
+      durationSeconds: Number(json.durationSeconds) > 0 ? Math.round(Number(json.durationSeconds)) : 30,
+      isSample: false,
+      createdAt: Date.now(),
+    };
+    existing.songs = [...(Array.isArray(existing.songs) ? existing.songs : []), newSong].slice(0, 20);
+    existing.updatedAt = Date.now();
+    await saveArtistMeetStore(store);
+    return jsonResponse({ ok: true, song: newSong }, 201);
+  }
+
+  const singerDeleteMediaMatch = path.match(/^\/api\/artist-meet\/singers\/me\/songs\/([^/]+)$/);
+  if (singerDeleteMediaMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const itemId = decodeURIComponent(singerDeleteMediaMatch[1]);
+    const store = await getArtistMeetStore();
+    const existing = store.singers[auth.user.id];
+    if (!existing) return errorResponse('Singer profile not found.', 404);
+
+    const songs = Array.isArray(existing.songs) ? [...existing.songs] : [];
+    const videos = Array.isArray(existing.videos) ? [...existing.videos] : [];
+
+    const songIdx = songs.findIndex((s) => s.id === itemId);
+    if (songIdx >= 0) {
+      const target = songs[songIdx];
+      if (target.isSample) {
+        return errorResponse(
+          'Your main voice sample is required. Use Join / Update Singer Info to replace it.',
+          400,
+        );
+      }
+      songs.splice(songIdx, 1);
+      existing.songs = songs;
+      existing.updatedAt = Date.now();
+      await saveArtistMeetStore(store);
+      void removeSupabaseStorageUrls([target.audioUrl]);
+      return jsonResponse({ ok: true });
+    }
+
+    const vidIdx = videos.findIndex((v) => v.id === itemId);
+    if (vidIdx >= 0) {
+      const target = videos[vidIdx];
+      videos.splice(vidIdx, 1);
+      existing.videos = videos;
+      existing.updatedAt = Date.now();
+      await saveArtistMeetStore(store);
+      void removeSupabaseStorageUrls([target.videoUrl]);
+      return jsonResponse({ ok: true });
+    }
+
+    return errorResponse('Song or video not found.', 404);
+  }
+
+  const singerFollowMatch = path.match(/^\/api\/artist-meet\/singers\/([^/]+)\/follow$/);
+  if (singerFollowMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const singerId = decodeURIComponent(singerFollowMatch[1]);
+    if (singerId === auth.user.id) {
+      return errorResponse('You cannot follow yourself.', 400);
+    }
+
+    const store = await getArtistMeetStore();
+    const target = store.singers[singerId];
+    if (!target || target.approvalStatus !== 'approved' || target.isDisabled) {
+      return errorResponse('Singer not found.', 404);
+    }
+    if (await isBlockedEitherWay(auth.user.id, singerId)) {
+      return errorResponse('Action unavailable.', 403);
+    }
+
+    const currentFollowers = Array.isArray(store.singerFollowers[singerId])
+      ? [...store.singerFollowers[singerId]]
+      : [];
+    const idx = currentFollowers.indexOf(auth.user.id);
+    let isFollowing = false;
+    if (idx >= 0) {
+      currentFollowers.splice(idx, 1);
+      isFollowing = false;
+    } else {
+      currentFollowers.push(auth.user.id);
+      isFollowing = true;
+      void createNotification({
+        userId: singerId,
+        actorId: auth.user.id,
+        type: 'artist_follow',
+        entityId: singerId,
+        messageText: `started following you on Artist Meet`,
+      });
+    }
+    store.singerFollowers[singerId] = currentFollowers;
+    await saveArtistMeetStore(store);
+    return jsonResponse({ isFollowing, followersCount: currentFollowers.length });
+  }
+
+  const singerCollabMatch = path.match(/^\/api\/artist-meet\/singers\/([^/]+)\/collab$/);
+  if (singerCollabMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const singerId = decodeURIComponent(singerCollabMatch[1]);
+    if (singerId === auth.user.id) {
+      return errorResponse('You cannot request a collab with yourself.', 400);
+    }
+
+    const store = await getArtistMeetStore();
+    const target = store.singers[singerId];
+    if (!target || target.approvalStatus !== 'approved' || target.isDisabled) {
+      return errorResponse('Singer not found.', 404);
+    }
+    if (!target.availableForCollab) {
+      return errorResponse('This singer is currently not available for collabs.', 400);
+    }
+    if (await isBlockedEitherWay(auth.user.id, singerId)) {
+      return errorResponse('Collab unavailable because a block is active.', 403);
+    }
+
+    const { json } = await parseRequestBody(init);
+    const songIdea = typeof json.songIdea === 'string' ? json.songIdea.trim().slice(0, 140) : '';
+    const message = typeof json.message === 'string' ? json.message.trim().slice(0, 500) : '';
+    if (songIdea.length < 2 && message.length < 3) {
+      return errorResponse('Please write a short collab idea or message.', 400);
+    }
+
+    const dmLines = [
+      `🎤 New Singer Collab Request`,
+      `From: ${auth.user.fullName} (@${auth.user.nickname})`,
+      ...(songIdea ? [`Track / Idea: ${songIdea}`] : []),
+      ...(message ? [`Details: ${message}`] : []),
+    ];
+    const now = Date.now();
+    const { error: msgErr } = await supabase.from('messages').insert({
+      id: generateUuid(),
+      sender_id: auth.user.id,
+      receiver_id: singerId,
+      type: 'text',
+      content: dmLines.join('\n'),
+      media_url: null,
+      media_urls: [],
+      duration_seconds: null,
+      market_item_id: null,
+      is_read: false,
+      deleted_for_sender: false,
+      deleted_for_receiver: false,
+      created_at: now,
+    });
+    if (msgErr) {
+      return errorResponse(msgErr.message || 'Could not send collab request.', 500);
+    }
+
+    void createNotification({
+      userId: singerId,
+      actorId: auth.user.id,
+      type: 'artist_booking',
+      entityId: singerId,
+      messageText: `${auth.user.fullName} sent you a singing collab request${songIdea ? `: ${songIdea}` : ''}`,
+    });
+
+    return jsonResponse({ ok: true, message: 'Collab request sent directly via DM!' }, 201);
+  }
+
+  const ownerSingerReviewMatch = path.match(/^\/api\/owner\/artist-meet\/singers\/([^/]+)\/review$/);
+  if (ownerSingerReviewMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) return errorResponse('Owner access required.', 403);
+
+    const singerId = decodeURIComponent(ownerSingerReviewMatch[1]);
+    const { json } = await parseRequestBody(init);
+    const action =
+      json.action === 'approve' ||
+      json.action === 'reject' ||
+      json.action === 'disable' ||
+      json.action === 'enable'
+        ? json.action
+        : null;
+    if (!action) {
+      return errorResponse('Action must be approve, reject, disable, or enable.', 400);
+    }
+
+    const store = await getArtistMeetStore();
+    const singer = store.singers[singerId];
+    if (!singer) return errorResponse('Singer application not found.', 404);
+
+    const now = Date.now();
+    if (action === 'approve') {
+      singer.approvalStatus = 'approved';
+      singer.rejectionReason = null;
+      singer.isDisabled = false;
+    } else if (action === 'reject') {
+      singer.approvalStatus = 'rejected';
+      singer.rejectionReason =
+        typeof json.reason === 'string' && json.reason.trim()
+          ? json.reason.trim().slice(0, 240)
+          : 'Please upload a clearer singing voice sample.';
+    } else if (action === 'disable') {
+      singer.isDisabled = true;
+    } else if (action === 'enable') {
+      singer.isDisabled = false;
+    }
+    singer.updatedAt = now;
+    await saveArtistMeetStore(store);
+
+    const msgMap: Record<typeof action, string> = {
+      approve: `Congratulations! Your Singer profile "${singer.stageName}" is now live on Artist Meet!`,
+      reject: `Your Singer application was not approved: ${singer.rejectionReason || 'Please try again with a clear voice sample.'}`,
+      disable: 'Your Singer profile on Artist Meet was temporarily hidden by Admin.',
+      enable: 'Your Singer profile on Artist Meet has been restored by Admin.',
+    };
+
+    void createNotification({
+      userId: singerId,
+      actorId: auth.user.id,
+      type: 'admin_announcement',
+      entityId: singerId,
+      messageText: msgMap[action],
+    });
+
+    return jsonResponse({
+      ok: true,
+      approvalStatus: singer.approvalStatus,
+      isDisabled: singer.isDisabled,
+    });
   }
 
   return null;

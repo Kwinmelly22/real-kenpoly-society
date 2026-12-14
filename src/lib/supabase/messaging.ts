@@ -113,20 +113,90 @@ export async function handleMessagingRoutes(
   if (path === '/api/messages/unread-count' && method === 'GET') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
-    const blockedSet = await getBlockedUserIdsFor(auth.user.id);
+    const currentUserId = auth.user.id;
+    const blockedSet = await getBlockedUserIdsFor(currentUserId);
 
     const { data } = await supabase
       .from('messages')
-      .select('sender_id')
-      .eq('receiver_id', auth.user.id)
-      .neq('sender_id', auth.user.id)
+      .select('id, sender_id, created_at')
+      .eq('receiver_id', currentUserId)
+      .neq('sender_id', currentUserId)
       .eq('is_read', false)
       .eq('deleted_for_receiver', false);
 
-    const count = (Array.isArray(data) ? (data as Array<{ sender_id: string }>) : []).filter(
-      (r) => r.sender_id !== auth.user.id && !blockedSet.has(r.sender_id),
-    ).length;
+    const unreadRows = (
+      Array.isArray(data)
+        ? (data as Array<{ id: string; sender_id: string; created_at: number }>)
+        : []
+    ).filter((r) => r.sender_id !== currentUserId && !blockedSet.has(r.sender_id));
+
+    if (unreadRows.length === 0) {
+      return jsonResponse({ count: 0 });
+    }
+
+    const senderIds = Array.from(new Set(unreadRows.map((r) => r.sender_id)));
+    const { data: sentRows } = await supabase
+      .from('messages')
+      .select('receiver_id, created_at')
+      .eq('sender_id', currentUserId)
+      .in('receiver_id', senderIds)
+      .eq('deleted_for_sender', false)
+      .order('created_at', { ascending: false })
+      .limit(200);
+
+    const latestSentAtByPartner = new Map<string, number>();
+    for (const s of Array.isArray(sentRows)
+      ? (sentRows as Array<{ receiver_id: string; created_at: number }>)
+      : []) {
+      const pid = String(s.receiver_id);
+      const ts = Number(s.created_at) || 0;
+      const prev = latestSentAtByPartner.get(pid) ?? 0;
+      if (ts > prev) latestSentAtByPartner.set(pid, ts);
+    }
+
+    const staleMsgIds: string[] = [];
+    let count = 0;
+    for (const r of unreadRows) {
+      const lastSentAt = latestSentAtByPartner.get(r.sender_id) ?? 0;
+      if (lastSentAt > 0 && Number(r.created_at) <= lastSentAt) {
+        staleMsgIds.push(r.id);
+      } else {
+        count += 1;
+      }
+    }
+
+    if (staleMsgIds.length > 0) {
+      await supabase
+        .from('messages')
+        .update({ is_read: true })
+        .in('id', staleMsgIds)
+        .eq('receiver_id', currentUserId);
+    }
+
     return jsonResponse({ count });
+  }
+
+  if (path === '/api/messages/mark-all-read' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const currentUserId = auth.user.id;
+
+    const { data: updatedRows, error: updateErr } = await supabase
+      .from('messages')
+      .update({ is_read: true })
+      .eq('receiver_id', currentUserId)
+      .eq('is_read', false)
+      .select('id');
+
+    if (updateErr) {
+      return errorResponse(updateErr.message || 'Could not mark all messages as read.', 500);
+    }
+
+    return jsonResponse({
+      ok: true,
+      clearedCount: Array.isArray(updatedRows) ? updatedRows.length : 0,
+      unreadCount: 0,
+    });
   }
 
   if (path === '/api/messages' && method === 'GET') {
@@ -166,6 +236,7 @@ export async function handleMessagingRoutes(
 
     const latestByPartner = new Map<string, Record<string, unknown>>();
     const unreadByPartner = new Map<string, number>();
+    const stalePartnersToMarkRead = new Set<string>();
 
     for (const r of combined) {
       const senderId = String(r.sender_id);
@@ -194,9 +265,31 @@ export async function handleMessagingRoutes(
           createdAt: Number(r.created_at),
         });
       }
-      if (senderId !== currentUserId && receiverId === currentUserId && !r.is_read) {
-        unreadByPartner.set(partnerId, (unreadByPartner.get(partnerId) || 0) + 1);
+      // Explicit rule:
+      // IF sender_id == current_user_id THEN unread for me stays 0
+      // ELSE IF receiver_id == current_user_id AND not read -> count unread only when I am not the last sender
+      if (senderId === currentUserId) {
+        if (!unreadByPartner.has(partnerId)) {
+          unreadByPartner.set(partnerId, 0);
+        }
+      } else if (receiverId === currentUserId && !r.is_read) {
+        const latestMsg = latestByPartner.get(partnerId);
+        if (latestMsg && String(latestMsg.senderId) === currentUserId) {
+          unreadByPartner.set(partnerId, 0);
+          stalePartnersToMarkRead.add(partnerId);
+        } else {
+          unreadByPartner.set(partnerId, (unreadByPartner.get(partnerId) || 0) + 1);
+        }
       }
+    }
+
+    if (stalePartnersToMarkRead.size > 0) {
+      await supabase
+        .from('messages')
+        .update({ is_read: true })
+        .eq('receiver_id', currentUserId)
+        .in('sender_id', Array.from(stalePartnersToMarkRead))
+        .eq('is_read', false);
     }
 
     const allPartnerIds = Array.from(latestByPartner.keys());
@@ -213,10 +306,12 @@ export async function handleMessagingRoutes(
         const partner = profilesMap.get(pid);
         const lastMessage = latestByPartner.get(pid);
         if (!partner || !lastMessage) return null;
+        const unreadCount =
+          String(lastMessage.senderId) === currentUserId ? 0 : unreadByPartner.get(pid) || 0;
         return {
           user: applyArtistBadgeToUserSummary(formatUserSummary(partner), badgeMap),
           lastMessage,
-          unreadCount: unreadByPartner.get(pid) || 0,
+          unreadCount,
         };
       })
       .filter(Boolean);
@@ -526,14 +621,17 @@ export async function handleMessagingRoutes(
       return errorResponse('Messaging is unavailable because a block is active.', 403);
     }
 
-    if (before === null) {
-      void supabase
+    if (before === null && !isSilent) {
+      const { error: markReadErr } = await supabase
         .from('messages')
         .update({ is_read: true })
         .eq('sender_id', partnerId)
         .eq('receiver_id', currentUserId)
         .eq('is_read', false)
         .eq('deleted_for_receiver', false);
+      if (markReadErr) {
+        console.error('Failed to mark DM messages read:', markReadErr);
+      }
     }
 
     const mergedDesc = [
@@ -639,7 +737,10 @@ export async function handleMessagingRoutes(
             : typeof m.market_item_id === 'string'
               ? m.market_item_id
               : null,
-          isRead: Boolean(m.is_read),
+          isRead:
+            before === null && !isSilent && String(m.sender_id) === partnerId
+              ? true
+              : Boolean(m.is_read),
           editedAt: isDeleted ? null : meta.editedAt ?? null,
           isDeleted,
           replyTo: isDeleted ? null : meta.replyTo ?? null,
@@ -766,6 +867,18 @@ export async function handleMessagingRoutes(
     if (insertErr) {
       if (finalMediaUrls.length > 0) void removeSupabaseStorageUrls(finalMediaUrls);
       return errorResponse(insertErr.message || 'Could not send message.', 500);
+    }
+
+    // Replying in a conversation means prior incoming messages from this partner are read
+    const { error: clearPriorErr } = await supabase
+      .from('messages')
+      .update({ is_read: true })
+      .eq('sender_id', partnerId)
+      .eq('receiver_id', currentUserId)
+      .eq('is_read', false)
+      .eq('deleted_for_receiver', false);
+    if (clearPriorErr) {
+      console.error('Failed to clear prior unread on reply:', clearPriorErr);
     }
 
     if (replyTo) {

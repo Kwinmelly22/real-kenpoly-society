@@ -181,3 +181,37 @@ export const ARTIST_PRICE_RANGES = [
   { id: '50k_plus', label: '₦50,000+' },
 ] as const;
 
+export const SINGER_GENRES = [
+  'Afrobeats',
+  'Gospel',
+  'Rap / Hip Hop',
+  'R&B / Soul',
+  'Pop',
+  'Highlife / Afro-fusion',
+  'Rock / Alternative',
+  'Choir / Vocalist',
+] as const;
+
+export type SingerGenre = (typeof SINGER_GENRES)[number];
+
+export function isValidSingerGenre(value: unknown): value is SingerGenre {
+  return typeof value === 'string' && (SINGER_GENRES as readonly string[]).includes(value.trim());
+}
+
+export const SINGER_VOCAL_TYPES = [
+  'Soprano',
+  'Alto',
+  'Tenor',
+  'Bass',
+  'Rapper',
+] as const;
+
+export type SingerVocalType = (typeof SINGER_VOCAL_TYPES)[number];
+
+export function isValidSingerVocalType(value: unknown): value is SingerVocalType {
+  return (
+    typeof value === 'string' && (SINGER_VOCAL_TYPES as readonly string[]).includes(value.trim())
+  );
+}
+
+

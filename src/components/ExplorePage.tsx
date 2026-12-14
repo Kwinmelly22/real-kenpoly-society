@@ -81,7 +81,7 @@ const EXPLORE_LOWER_SECTIONS: ExploreSectionItem[] = [
     id: 'artist-meet',
     title: 'Artist Meet',
     description:
-      'Meet Kenpoly artists, musicians, designers and creatives. Discover talent around campus.',
+      'Meet Kenpoly singers, listen to their voice, connect and collaborate.',
     icon: <Music size={20} />,
     isLive: true,
   },

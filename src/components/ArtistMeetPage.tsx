@@ -10,51 +10,38 @@ import {
 import {
   ArrowLeft,
   BadgeCheck,
-  Bookmark,
-  Calendar,
-  Camera,
   Check,
   Crown,
-  Flame,
-  Heart,
+  Headphones,
+  Loader2,
   MapPin,
   MessageCircle,
-  Palette,
+  Mic,
+  Music,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Search,
-  Send,
-  Share2,
-  Sparkles,
+  Square,
   Trash2,
+  Upload,
   UserCheck,
+  UserPlus,
   Users,
   Video,
   X,
 } from 'lucide-react';
-import { ARTIST_PRICE_RANGES, ARTIST_SKILLS, BORI_LOCATIONS } from '../constants/kenpoly';
-import type {
-  ArtistAccountSummary,
-  ArtistOnboardingState,
-  ArtistPost,
-  ArtistPostComment,
-  User,
-  UserSummary,
-} from '../types';
-import { compressImageFiles } from '../utils/imageCompress';
+import {
+  BORI_LOCATIONS,
+  SINGER_GENRES,
+  SINGER_VOCAL_TYPES,
+} from '../constants/kenpoly';
+import type { SingerProfile, SingerSong, User, UserSummary } from '../types';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
-import { formatRelativeTime } from '../utils/time';
-import {
-  formatVideoDuration,
-  inspectVideoFile,
-  uploadFormDataWithProgress,
-} from '../utils/videoUpload';
+import { formatVideoDuration, inspectVideoFile, uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
-import {
-  FullscreenMediaModal,
-  PostVideoPlayer,
-  SwipeablePhotoGallery,
-} from './MediaViewer';
+import { PostVideoPlayer } from './MediaViewer';
 
 interface ArtistMeetPageProps {
   token: string;
@@ -66,7 +53,24 @@ interface ArtistMeetPageProps {
   onShareToast: (msg: string) => void;
 }
 
-const OTHER_SKILL_VALUE = '__other__';
+const PREVIEW_MAX_SECONDS = 30;
+const FILTER_TABS = ['All Singers', ...SINGER_GENRES] as const;
+
+function formatTimer(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function getPreferredAudioMime(): string {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'];
+  for (const mime of candidates) {
+    if (MediaRecorder.isTypeSupported(mime)) return mime;
+  }
+  return '';
+}
 
 export function ArtistMeetPage({
   token,
@@ -77,136 +81,181 @@ export function ArtistMeetPage({
   onOpenChat,
   onShareToast,
 }: ArtistMeetPageProps) {
-  const [onboarding, setOnboarding] = useState<ArtistOnboardingState | null>(null);
-  const [posts, setPosts] = useState<ArtistPost[]>([]);
-  const [artists, setArtists] = useState<ArtistAccountSummary[]>([]);
-  const [availableSkills, setAvailableSkills] = useState<string[]>([...ARTIST_SKILLS]);
-  const [totalPosts, setTotalPosts] = useState(0);
+  const [singers, setSingers] = useState<SingerProfile[]>([]);
+  const [mySingerProfile, setMySingerProfile] = useState<SingerProfile | null>(null);
+  const [totalSingers, setTotalSingers] = useState(0);
   const [hasMore, setHasMore] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState('');
 
-  // Tabs & filters
-  const [activeTab, setActiveTab] = useState<'feed' | 'artists' | 'saved'>('feed');
+  // Search & Genre filters
+  const [selectedGenre, setSelectedGenre] = useState<string>('All Singers');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [selectedSkill, setSelectedSkill] = useState<string>('All');
-  const [selectedPriceRange, setSelectedPriceRange] = useState<string>('all');
-  const [filterArtistUserId, setFilterArtistUserId] = useState<string>(initialArtistId ?? '');
 
-  // Onboarding / Manage Skills modal
-  const [onboardingModalOpen, setOnboardingModalOpen] = useState(false);
-  const [obStep, setObStep] = useState<'role' | 'artist_details'>('role');
-  const [obRole, setObRole] = useState<'artist' | 'non_artist'>('artist');
-  const [obSkillChoice, setObSkillChoice] = useState<string>(ARTIST_SKILLS[0]);
-  const [obCustomSkill, setObCustomSkill] = useState('');
-  const [obSkillSearch, setObSkillSearch] = useState('');
-  const [obExtraSkills, setObExtraSkills] = useState<string[]>([]);
-  const [obExtraInput, setObExtraInput] = useState('');
-  const [obStageName, setObStageName] = useState(currentUser.fullName);
-  const [obLocation, setObLocation] = useState<string>(BORI_LOCATIONS[1]);
-  const [obSaving, setObSaving] = useState(false);
-  const [obError, setObError] = useState('');
+  // Shared 30s Preview Audio Player state
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playingTrackKey, setPlayingTrackKey] = useState<string | null>(null);
+  const [playingAudioUrl, setPlayingAudioUrl] = useState<string | null>(null);
+  const [audioCurrentTime, setAudioCurrentTime] = useState(0);
+  const [audioDuration, setAudioDuration] = useState(PREVIEW_MAX_SECONDS);
+  const [audioLoadingKey, setAudioLoadingKey] = useState<string | null>(null);
 
-  // Composer modal
-  const [composerOpen, setComposerOpen] = useState(false);
-  const [upgradePromptOpen, setUpgradePromptOpen] = useState(false);
-  const [postMediaType, setPostMediaType] = useState<'photo' | 'video'>('photo');
-  const [postTitle, setPostTitle] = useState('');
-  const [postSkill, setPostSkill] = useState('');
-  const [postCustomSkill, setPostCustomSkill] = useState('');
-  const [postPriceNgn, setPostPriceNgn] = useState('');
-  const [postPriceLabel, setPostPriceLabel] = useState('');
-  const [postLocation, setPostLocation] = useState<string>(BORI_LOCATIONS[1]);
-  const [postDescription, setPostDescription] = useState('');
-  const [photoFiles, setPhotoFiles] = useState<File[]>([]);
-  const [photoPreviews, setPhotoPreviews] = useState<string[]>([]);
-  const [videoFile, setVideoFile] = useState<File | null>(null);
-  const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
-  const [videoDuration, setVideoDuration] = useState<number>(0);
-  const [uploadPercent, setUploadPercent] = useState(0);
-  const [composerSaving, setComposerSaving] = useState(false);
-  const [composerError, setComposerError] = useState('');
-  const photoInputRef = useRef<HTMLInputElement | null>(null);
-  const videoInputRef = useRef<HTMLInputElement | null>(null);
+  // Selected Singer Profile Modal
+  const [selectedSinger, setSelectedSinger] = useState<SingerProfile | null>(null);
+  const [followBusyIds, setFollowBusyIds] = useState<Record<string, boolean>>({});
+  const [collabToggleBusy, setCollabToggleBusy] = useState(false);
 
-  // Post interactions & comments
-  const [openCommentsPostId, setOpenCommentsPostId] = useState<string | null>(null);
-  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
-  const [commentSendingId, setCommentSendingId] = useState<string | null>(null);
-  const [likeBusyIds, setLikeBusyIds] = useState<Record<string, boolean>>({});
-  const [saveBusyIds, setSaveBusyIds] = useState<Record<string, boolean>>({});
-  const [boostBusyId, setBoostBusyId] = useState<string | null>(null);
-  const [verifyBusy, setVerifyBusy] = useState(false);
-  const [deleteTargetPost, setDeleteTargetPost] = useState<ArtistPost | null>(null);
-  const [deletingPost, setDeletingPost] = useState(false);
-  const [noticeBanner, setNoticeBanner] = useState<string>('');
+  // Join as a Singer Modal
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [stageName, setStageName] = useState(currentUser.fullName);
+  const [selectedGenres, setSelectedGenres] = useState<string[]>([]);
+  const [vocalType, setVocalType] = useState<string>(SINGER_VOCAL_TYPES[0]);
+  const [location, setLocation] = useState<string>('Port Harcourt');
+  const [bio, setBio] = useState('');
+  const [sampleTitle, setSampleTitle] = useState('');
+  const [availableForCollab, setAvailableForCollab] = useState(true);
+  const [sampleAudioFile, setSampleAudioFile] = useState<File | null>(null);
+  const [samplePreviewUrl, setSamplePreviewUrl] = useState<string | null>(null);
+  const [joinSubmitting, setJoinSubmitting] = useState(false);
+  const [joinError, setJoinError] = useState('');
+  const sampleFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Fullscreen image viewer
-  const [viewerImages, setViewerImages] = useState<string[] | null>(null);
-  const [viewerIndex, setViewerIndex] = useState(0);
+  // Voice Note Recorder for Join Modal
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recorderStreamRef = useRef<MediaStream | null>(null);
+  const recorderChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
 
-  // Booking modal
-  const [bookTarget, setBookTarget] = useState<{
-    artistUserId: string;
-    artistSummary: UserSummary;
-    stageName: string;
-    primarySkill: string;
-    postId?: string;
-    postTitle?: string;
-  } | null>(null);
-  const [bookName, setBookName] = useState(currentUser.fullName);
-  const [bookDate, setBookDate] = useState('');
-  const [bookService, setBookService] = useState('');
-  const [bookNote, setBookNote] = useState('');
-  const [bookSubmitting, setBookSubmitting] = useState(false);
-  const [bookError, setBookError] = useState('');
-  const [bookSentArtist, setBookSentArtist] = useState<UserSummary | null>(null);
+  // Add Song / Singing Video Modal (for Approved Singers)
+  const [addMediaOpen, setAddMediaOpen] = useState(false);
+  const [addMediaKind, setAddMediaKind] = useState<'song' | 'video'>('song');
+  const [addMediaTitle, setAddMediaTitle] = useState('');
+  const [addMediaFile, setAddMediaFile] = useState<File | null>(null);
+  const [addMediaDuration, setAddMediaDuration] = useState<number>(0);
+  const [addMediaPercent, setAddMediaPercent] = useState(0);
+  const [addMediaSaving, setAddMediaSaving] = useState(false);
+  const [addMediaError, setAddMediaError] = useState('');
+  const [deletingMediaId, setDeletingMediaId] = useState<string | null>(null);
+  const addMediaInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    setFilterArtistUserId(initialArtistId ?? '');
-  }, [initialArtistId]);
+  // Collab Request Modal
+  const [collabTarget, setCollabTarget] = useState<SingerProfile | null>(null);
+  const [collabSongIdea, setCollabSongIdea] = useState('');
+  const [collabMessage, setCollabMessage] = useState('');
+  const [collabSubmitting, setCollabSubmitting] = useState(false);
+  const [collabError, setCollabError] = useState('');
+  const [collabSentUser, setCollabSentUser] = useState<UserSummary | null>(null);
 
+  // Debounce search input
   useEffect(() => {
     const t = window.setTimeout(() => {
       setDebouncedQuery(searchInput.trim());
-    }, 280);
+    }, 220);
     return () => window.clearTimeout(t);
   }, [searchInput]);
 
-  // Clean up object URLs on unmount
+  // Cleanup preview audio + object URLs + microphone stream on unmount
   useEffect(() => {
     return () => {
-      photoPreviews.forEach((u) => URL.revokeObjectURL(u));
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.src = '';
+      }
+      if (recordTimerRef.current) {
+        window.clearInterval(recordTimerRef.current);
+      }
+      if (recorderStreamRef.current) {
+        recorderStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      }
     };
-  }, [photoPreviews]);
+  }, []);
 
   useEffect(() => {
     return () => {
-      if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
+      if (samplePreviewUrl) {
+        URL.revokeObjectURL(samplePreviewUrl);
+      }
     };
-  }, [videoPreviewUrl]);
+  }, [samplePreviewUrl]);
+
+  const stopAudioPlayback = useCallback(() => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+    }
+    setPlayingTrackKey(null);
+    setPlayingAudioUrl(null);
+    setAudioCurrentTime(0);
+    setAudioLoadingKey(null);
+  }, []);
+
+  const togglePlayTrack = useCallback(
+    (trackKey: string, audioUrl: string, limitTo30Sec = true) => {
+      if (!audioUrl) return;
+      const el = audioRef.current;
+      if (!el) return;
+
+      if (playingTrackKey === trackKey && playingAudioUrl === audioUrl) {
+        if (!el.paused) {
+          el.pause();
+          setPlayingTrackKey(null);
+        } else {
+          void el.play().catch(() => {
+            onShareToast('Tap play again to listen to this voice sample.');
+          });
+          setPlayingTrackKey(trackKey);
+        }
+        return;
+      }
+
+      setAudioLoadingKey(trackKey);
+      setPlayingTrackKey(trackKey);
+      setPlayingAudioUrl(audioUrl);
+      setAudioCurrentTime(0);
+      setAudioDuration(PREVIEW_MAX_SECONDS);
+
+      el.pause();
+      el.src = audioUrl;
+      el.currentTime = 0;
+      el.dataset.previewLimit = limitTo30Sec ? String(PREVIEW_MAX_SECONDS) : '0';
+
+      el.play()
+        .then(() => {
+          setAudioLoadingKey(null);
+        })
+        .catch(() => {
+          setAudioLoadingKey(null);
+          setPlayingTrackKey(null);
+          onShareToast('Could not play audio sample.');
+        });
+    },
+    [onShareToast, playingAudioUrl, playingTrackKey],
+  );
 
   const buildFeedUrl = useCallback(
-    (offset: number) => {
+    (offset: number, genreOverride?: string, queryOverride?: string) => {
       const params = new URLSearchParams();
       params.set('limit', '10');
       params.set('offset', String(offset));
-      if (selectedSkill && selectedSkill !== 'All') params.set('skill', selectedSkill);
-      if (selectedPriceRange && selectedPriceRange !== 'all') {
-        params.set('priceRange', selectedPriceRange);
+      const genre = genreOverride ?? selectedGenre;
+      const q = queryOverride ?? debouncedQuery;
+      if (genre && genre !== 'All Singers') {
+        params.set('genre', genre);
       }
-      if (debouncedQuery) params.set('q', debouncedQuery);
-      if (activeTab === 'saved') params.set('savedOnly', '1');
-      if (filterArtistUserId) params.set('artistUserId', filterArtistUserId);
-      return `/api/artist-meet/feed?${params.toString()}`;
+      if (q) {
+        params.set('q', q);
+      }
+      return `/api/artist-meet/singers?${params.toString()}`;
     },
-    [selectedSkill, selectedPriceRange, debouncedQuery, activeTab, filterArtistUserId],
+    [debouncedQuery, selectedGenre],
   );
 
-  const loadFeed = useCallback(
+  const loadSingers = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       setLoadError('');
@@ -221,25 +270,23 @@ export function ArtistMeetPage({
           setLoadError(
             typeof data.error === 'string'
               ? data.error
-              : 'Could not load Artist Meet. Tap to retry.',
+              : 'Could not load singers right now.',
           );
           return;
         }
-        const nextOb = (data.onboarding as ArtistOnboardingState | null) ?? null;
-        setOnboarding(nextOb);
-        setPosts(Array.isArray(data.posts) ? (data.posts as ArtistPost[]) : []);
+        const loadedList = Array.isArray(data.singers) ? (data.singers as SingerProfile[]) : [];
+        setSingers(loadedList);
+        setMySingerProfile((data.mySingerProfile as SingerProfile | null) ?? null);
         setHasMore(Boolean(data.hasMore));
-        setTotalPosts(Number(data.total || 0));
-        if (Array.isArray(data.artists)) {
-          setArtists(data.artists as ArtistAccountSummary[]);
-        }
-        if (Array.isArray(data.availableSkills) && data.availableSkills.length > 0) {
-          setAvailableSkills(data.availableSkills as string[]);
-        }
+        setTotalSingers(Number(data.total || 0));
+
+        // Keep open modal synced with fresh data
+        setSelectedSinger((prev) => {
+          if (!prev) return null;
+          return loadedList.find((s) => s.userId === prev.userId) ?? prev;
+        });
       } catch {
-        setLoadError(
-          navigator.onLine ? 'Could not load Artist Meet. Tap to retry.' : 'No internet connection. Tap to retry.',
-        );
+        setLoadError('Network timeout. Tap Retry.');
       } finally {
         setLoading(false);
       }
@@ -248,466 +295,313 @@ export function ArtistMeetPage({
   );
 
   useEffect(() => {
-    void loadFeed(false);
-  }, [loadFeed]);
+    void loadSingers(false);
+  }, [loadSingers]);
 
-  const loadMorePosts = useCallback(async () => {
+  // Open specific singer profile if navigated from notification
+  useEffect(() => {
+    if (!initialArtistId) return;
+    const matched = singers.find((s) => s.userId === initialArtistId);
+    if (matched) {
+      setSelectedSinger(matched);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetchWithTimeout(
+          `/api/artist-meet/singers?singerId=${encodeURIComponent(initialArtistId)}&limit=1`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && res.ok && Array.isArray(data.singers) && data.singers[0]) {
+          setSelectedSinger(data.singers[0] as SingerProfile);
+        }
+      } catch {
+        // Ignore if not an approved singer
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialArtistId, singers, token]);
+
+  async function handleLoadMore() {
     if (loadingMore || !hasMore) return;
     setLoadingMore(true);
     try {
       const res = await fetchWithTimeout(
-        buildFeedUrl(posts.length),
+        buildFeedUrl(singers.length),
         { headers: { Authorization: `Bearer ${token}` } },
         DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        onShareToast('Could not load more artist posts. Tap to retry.');
-        return;
+      if (res.ok && Array.isArray(data.singers)) {
+        const extra = data.singers as SingerProfile[];
+        setSingers((prev) => {
+          const seen = new Set(prev.map((s) => s.userId));
+          return [...prev, ...extra.filter((s) => !seen.has(s.userId))];
+        });
+        setHasMore(Boolean(data.hasMore));
       }
-      const incoming = Array.isArray(data.posts) ? (data.posts as ArtistPost[]) : [];
-      setPosts((prev) => {
-        const seen = new Set(prev.map((p) => p.id));
-        const merged = [...prev];
-        for (const item of incoming) {
-          if (!seen.has(item.id)) {
-            seen.add(item.id);
-            merged.push(item);
-          }
-        }
-        return merged;
-      });
-      setHasMore(Boolean(data.hasMore));
     } catch {
-      onShareToast('Network timeout. Tap to retry.');
+      onShareToast('Could not load more singers. Tap to retry.');
     } finally {
       setLoadingMore(false);
     }
-  }, [loadingMore, hasMore, buildFeedUrl, posts.length, token, onShareToast]);
-
-  const filteredOnboardingSkills = useMemo(() => {
-    const q = obSkillSearch.trim().toLowerCase();
-    if (!q) return ARTIST_SKILLS;
-    return ARTIST_SKILLS.filter((s) => s.toLowerCase().includes(q));
-  }, [obSkillSearch]);
-
-  function openManageSkillsModal() {
-    setObError('');
-    if (onboarding?.role === 'artist') {
-      const prim = onboarding.primarySkill || ARTIST_SKILLS[0];
-      const inList = (ARTIST_SKILLS as readonly string[]).includes(prim);
-      setObRole('artist');
-      setObStep('artist_details');
-      setObSkillChoice(inList ? prim : OTHER_SKILL_VALUE);
-      setObCustomSkill(inList ? '' : prim);
-      setObExtraSkills(onboarding.extraSkills || []);
-      setObStageName(onboarding.stageName || currentUser.fullName);
-      setObLocation(onboarding.location || BORI_LOCATIONS[1]);
-    } else {
-      setObRole('non_artist');
-      setObStep('role');
-      setObSkillChoice(ARTIST_SKILLS[0]);
-      setObCustomSkill('');
-      setObExtraSkills([]);
-      setObStageName(currentUser.fullName);
-      setObLocation(BORI_LOCATIONS[1]);
-    }
-    setOnboardingModalOpen(true);
   }
 
-  async function submitOnboarding(roleOverride?: 'artist' | 'non_artist') {
-    if (obSaving) return;
-    const role = roleOverride ?? obRole;
-    const resolvedPrimarySkill =
-      role === 'artist'
-        ? obSkillChoice === OTHER_SKILL_VALUE
-          ? obCustomSkill.trim()
-          : obSkillChoice
-        : '';
-
-    if (role === 'artist' && resolvedPrimarySkill.length < 2) {
-      setObError('Please choose your main art/skill or type your own.');
-      return;
-    }
-
-    setObSaving(true);
-    setObError('');
-    try {
-      const res = await fetchWithTimeout(
-        '/api/artist-meet/onboarding',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            role,
-            primarySkill: resolvedPrimarySkill,
-            extraSkills: obExtraSkills,
-            stageName: obStageName.trim() || currentUser.fullName,
-            location: obLocation.trim() || BORI_LOCATIONS[1],
-          }),
-        },
-        DEFAULT_FETCH_TIMEOUT_MS,
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setObError(typeof data.error === 'string' ? data.error : 'Could not save choice.');
-        return;
+  // Instant client-side filtering on top of loaded singers so tapping a genre or typing shows instant results
+  const visibleSingers = useMemo(() => {
+    const q = searchInput.trim().toLowerCase();
+    return singers.filter((s) => {
+      if (selectedGenre !== 'All Singers') {
+        const matches = s.genres.some((g) => g.toLowerCase() === selectedGenre.toLowerCase());
+        if (!matches) return false;
       }
-      if (data.onboarding) {
-        setOnboarding(data.onboarding as ArtistOnboardingState);
+      if (q) {
+        const hay = [
+          s.stageName,
+          s.user.fullName,
+          s.user.nickname,
+          ...s.genres,
+          s.vocalType,
+          s.location,
+          s.bio,
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
       }
-      setOnboardingModalOpen(false);
-      onShareToast(
-        role === 'artist'
-          ? `Welcome to Artist Meet as ${resolvedPrimarySkill}!`
-          : 'Welcome! You can browse, like, comment, and book artists.',
-      );
-      await loadFeed(true);
-    } catch {
-      setObError('Network timeout. Please try again.');
-    } finally {
-      setObSaving(false);
-    }
-  }
+      return true;
+    });
+  }, [searchInput, selectedGenre, singers]);
 
-  function addExtraSkillChip() {
-    const trimmed = obExtraInput.trim().slice(0, 60);
-    if (trimmed.length < 2) return;
-    const prim = obSkillChoice === OTHER_SKILL_VALUE ? obCustomSkill.trim() : obSkillChoice;
-    if (trimmed.toLowerCase() === prim.toLowerCase()) {
-      setObExtraInput('');
-      return;
-    }
-    if (!obExtraSkills.some((s) => s.toLowerCase() === trimmed.toLowerCase())) {
-      setObExtraSkills((prev) => [...prev, trimmed].slice(0, 10));
-    }
-    setObExtraInput('');
-  }
-
-  function openComposer() {
-    if (!onboarding || onboarding.role !== 'artist') {
-      openManageSkillsModal();
-      return;
-    }
-    if (onboarding.isDisabled) {
-      setNoticeBanner('Your Artist Meet posting access is currently turned off by Admin.');
-      onShareToast('Artist Meet posting access is turned off.');
-      return;
-    }
-    if (onboarding.monthlyPostCount >= onboarding.freeMonthlyLimit) {
-      setUpgradePromptOpen(true);
-      return;
-    }
-
-    setComposerError('');
-    setPostMediaType('photo');
-    setPostTitle('');
-    setPostSkill(onboarding.primarySkill || ARTIST_SKILLS[0]);
-    setPostCustomSkill('');
-    setPostPriceNgn('');
-    setPostPriceLabel('');
-    setPostLocation(onboarding.location || BORI_LOCATIONS[1]);
-    setPostDescription('');
-    photoPreviews.forEach((u) => URL.revokeObjectURL(u));
-    setPhotoFiles([]);
-    setPhotoPreviews([]);
-    if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
-    setVideoFile(null);
-    setVideoPreviewUrl(null);
-    setVideoDuration(0);
-    setUploadPercent(0);
-    setComposerOpen(true);
-  }
-
-  async function handlePhotosSelected(e: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = '';
-    if (files.length === 0) return;
-
-    const combined = [...photoFiles, ...files].slice(0, 5);
-    if (photoFiles.length + files.length > 5) {
-      setComposerError('You can upload up to 5 photos per work post.');
+  // Open Join as a Singer Modal
+  function openJoinModal() {
+    setJoinError('');
+    if (mySingerProfile) {
+      setStageName(mySingerProfile.stageName || currentUser.fullName);
+      setSelectedGenres(mySingerProfile.genres || []);
+      setVocalType(mySingerProfile.vocalType || SINGER_VOCAL_TYPES[0]);
+      setLocation(mySingerProfile.location || 'Port Harcourt');
+      setBio(mySingerProfile.bio || '');
+      setSampleTitle(mySingerProfile.sampleSongTitle || '');
+      setAvailableForCollab(mySingerProfile.availableForCollab);
     } else {
-      setComposerError('');
+      setStageName(currentUser.fullName);
+      setSelectedGenres([]);
+      setVocalType(SINGER_VOCAL_TYPES[0]);
+      setLocation('Port Harcourt');
+      setBio('');
+      setSampleTitle('');
+      setAvailableForCollab(true);
     }
-    const compressed = await compressImageFiles(combined, { maxDimension: 1080 });
-    photoPreviews.forEach((u) => URL.revokeObjectURL(u));
-    setPhotoFiles(compressed);
-    setPhotoPreviews(compressed.map((f) => URL.createObjectURL(f)));
+    setSampleAudioFile(null);
+    if (samplePreviewUrl) {
+      URL.revokeObjectURL(samplePreviewUrl);
+      setSamplePreviewUrl(null);
+    }
+    setJoinOpen(true);
   }
 
-  async function handleVideoSelected(e: ChangeEvent<HTMLInputElement>) {
+  function toggleJoinGenre(genre: string) {
+    setSelectedGenres((prev) =>
+      prev.includes(genre) ? prev.filter((g) => g !== genre) : [...prev, genre],
+    );
+  }
+
+  function handleSelectSampleAudio(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setComposerError('');
-    const result = await inspectVideoFile(file);
-    if (result.ok === false) {
-      setComposerError(result.error);
+    if (file.size > 20 * 1024 * 1024) {
+      setJoinError('Sample song must be under 20MB.');
       return;
     }
-    if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
-    setVideoFile(file);
-    setVideoPreviewUrl(result.objectUrl);
-    setVideoDuration(result.durationSeconds);
+    if (samplePreviewUrl) URL.revokeObjectURL(samplePreviewUrl);
+    setSampleAudioFile(file);
+    setSamplePreviewUrl(URL.createObjectURL(file));
+    if (!sampleTitle.trim()) {
+      setSampleTitle(file.name.replace(/\.[^/.]+$/, '').slice(0, 60));
+    }
+    setJoinError('');
   }
 
-  async function handleSubmitWorkPost(e: FormEvent) {
+  async function startVoiceRecording() {
+    setJoinError('');
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setJoinError('Voice recording is not supported in this browser. Please upload an audio file instead.');
+      return;
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      setJoinError('Voice recording is unavailable. Please upload an audio file instead.');
+      return;
+    }
+
+    stopAudioPlayback();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recorderStreamRef.current = stream;
+      const mimeType = getPreferredAudioMime();
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recorderRef.current = recorder;
+      recorderChunksRef.current = [];
+      setRecordSeconds(0);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recorderChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const finalType = recorder.mimeType || mimeType || 'audio/webm';
+        const ext = finalType.includes('mp4') ? 'm4a' : finalType.includes('ogg') ? 'ogg' : 'webm';
+        const blob = new Blob(recorderChunksRef.current, { type: finalType });
+        if (blob.size > 0) {
+          const recordedFile = new File([blob], `voice-sample-${Date.now()}.${ext}`, {
+            type: finalType,
+          });
+          setSampleAudioFile(recordedFile);
+          setSamplePreviewUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return URL.createObjectURL(recordedFile);
+          });
+          if (!sampleTitle.trim()) {
+            setSampleTitle('My Voice Note Sample');
+          }
+        }
+        if (recorderStreamRef.current) {
+          recorderStreamRef.current.getTracks().forEach((tr) => tr.stop());
+          recorderStreamRef.current = null;
+        }
+        if (recordTimerRef.current) {
+          window.clearInterval(recordTimerRef.current);
+          recordTimerRef.current = null;
+        }
+        setIsRecording(false);
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordSeconds((prev) => {
+          const next = prev + 1;
+          if (next >= PREVIEW_MAX_SECONDS) {
+            recorder.stop();
+          }
+          return next;
+        });
+      }, 1000);
+    } catch {
+      setJoinError('Microphone permission denied. Please upload an audio file or allow mic access.');
+    }
+  }
+
+  function stopVoiceRecording() {
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+  }
+
+  async function handleSubmitJoin(e: FormEvent) {
     e.preventDefault();
-    if (composerSaving) return;
+    if (joinSubmitting) return;
+    setJoinError('');
 
-    const resolvedSkill =
-      postSkill === OTHER_SKILL_VALUE
-        ? postCustomSkill.trim()
-        : postSkill || onboarding?.primarySkill || '';
-    if (postTitle.trim().length < 2) {
-      setComposerError('Enter a work title (at least 2 characters).');
+    if (stageName.trim().length < 2) {
+      setJoinError('Please enter your Stage Name (at least 2 characters).');
       return;
     }
-    if (!resolvedSkill) {
-      setComposerError('Select or enter your art/skill for this post.');
+    if (selectedGenres.length === 0) {
+      setJoinError('Please select at least one singing genre.');
       return;
     }
-    if (postDescription.trim().length < 3) {
-      setComposerError('Describe your work (at least 3 characters).');
+    if (!location.trim()) {
+      setJoinError('Please enter your location.');
       return;
     }
-    if (postMediaType === 'photo' && photoFiles.length === 0) {
-      setComposerError('Please add 1 to 5 photos of your work.');
+    if (bio.trim().length < 3) {
+      setJoinError('Please write a short bio about what you sing.');
       return;
     }
-    if (postMediaType === 'video' && !videoFile) {
-      setComposerError('Please select a short video (1s to 30s).');
+    if (!sampleAudioFile) {
+      setJoinError('Please upload or record a sample song / voice note to prove you sing.');
       return;
     }
 
-    setComposerSaving(true);
-    setComposerError('');
-    setUploadPercent(10);
-
+    setJoinSubmitting(true);
     try {
       const fd = new FormData();
-      fd.set('type', postMediaType);
-      fd.set('title', postTitle.trim());
-      fd.set('skill', resolvedSkill);
-      const numericPrice = Number(postPriceNgn.replace(/[^0-9]/g, '')) || 0;
-      fd.set('priceNgn', String(numericPrice));
-      fd.set(
-        'priceLabel',
-        postPriceLabel.trim() ||
-          (numericPrice > 0 ? `From ₦${numericPrice.toLocaleString('en-NG')}` : 'Price on request'),
-      );
-      fd.set('location', postLocation.trim() || BORI_LOCATIONS[1]);
-      fd.set('description', postDescription.trim());
+      fd.append('stageName', stageName.trim());
+      fd.append('genres', JSON.stringify(selectedGenres));
+      fd.append('vocalType', vocalType);
+      fd.append('location', location.trim());
+      fd.append('bio', bio.trim());
+      fd.append('sampleSongTitle', sampleTitle.trim() || `${stageName.trim()} - Voice Sample`);
+      fd.append('availableForCollab', String(availableForCollab));
+      fd.append('sampleAudio', sampleAudioFile);
 
-      if (postMediaType === 'photo') {
-        for (const f of photoFiles) {
-          fd.append('media', f);
-        }
-      } else if (videoFile) {
-        fd.set('videoDurationSeconds', String(videoDuration || 5));
-        fd.append('media', videoFile);
-      }
-
-      const res = await uploadFormDataWithProgress<{
-        post?: ArtistPost;
-        onboarding?: ArtistOnboardingState;
-        error?: string;
-        upgradeRequired?: boolean;
-      }>({
-        url: '/api/artist-meet/posts',
-        token,
-        formData: fd,
-        method: 'POST',
-        onProgress: setUploadPercent,
-      });
-
-      if (!res.ok) {
-        if (res.data?.upgradeRequired) {
-          setComposerOpen(false);
-          setUpgradePromptOpen(true);
-          return;
-        }
-        setComposerError(
-          typeof res.data?.error === 'string' ? res.data.error : 'Could not publish work post.',
-        );
-        return;
-      }
-
-      if (res.data.post) {
-        setPosts((prev) => [res.data.post!, ...prev]);
-        setTotalPosts((c) => c + 1);
-      }
-      if (res.data.onboarding) {
-        setOnboarding(res.data.onboarding);
-      }
-      setComposerOpen(false);
-      setActiveTab('feed');
-      onShareToast('Your Artist Work post is live!');
-      await loadFeed(true);
-    } catch {
-      setComposerError('Upload failed. Please check your connection and retry.');
-    } finally {
-      setComposerSaving(false);
-    }
-  }
-
-  async function handleToggleLike(post: ArtistPost) {
-    if (likeBusyIds[post.id]) return;
-    setLikeBusyIds((prev) => ({ ...prev, [post.id]: true }));
-    const prevLiked = post.likedByMe;
-    const prevCount = post.likesCount;
-    const nextLiked = !prevLiked;
-    setPosts((prev) =>
-      prev.map((p) =>
-        p.id === post.id
-          ? {
-              ...p,
-              likedByMe: nextLiked,
-              likesCount: Math.max(0, prevCount + (nextLiked ? 1 : -1)),
-            }
-          : p,
-      ),
-    );
-    try {
       const res = await fetchWithTimeout(
-        `/api/artist-meet/posts/${encodeURIComponent(post.id)}/like`,
-        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
-        DEFAULT_FETCH_TIMEOUT_MS,
-      );
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && typeof data.likedByMe === 'boolean') {
-        setPosts((prev) =>
-          prev.map((p) =>
-            p.id === post.id
-              ? { ...p, likedByMe: data.likedByMe, likesCount: Number(data.likesCount ?? p.likesCount) }
-              : p,
-          ),
-        );
-      } else {
-        setPosts((prev) =>
-          prev.map((p) =>
-            p.id === post.id ? { ...p, likedByMe: prevLiked, likesCount: prevCount } : p,
-          ),
-        );
-      }
-    } catch {
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === post.id ? { ...p, likedByMe: prevLiked, likesCount: prevCount } : p,
-        ),
-      );
-      onShareToast('Could not update like. Check network.');
-    } finally {
-      setLikeBusyIds((prev) => ({ ...prev, [post.id]: false }));
-    }
-  }
-
-  async function handleToggleSave(post: ArtistPost) {
-    if (saveBusyIds[post.id]) return;
-    setSaveBusyIds((prev) => ({ ...prev, [post.id]: true }));
-    const nextSaved = !post.savedByMe;
-    setPosts((prev) =>
-      prev.map((p) => (p.id === post.id ? { ...p, savedByMe: nextSaved } : p)),
-    );
-    try {
-      const res = await fetchWithTimeout(
-        `/api/artist-meet/posts/${encodeURIComponent(post.id)}/save`,
-        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
-        DEFAULT_FETCH_TIMEOUT_MS,
-      );
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && typeof data.savedByMe === 'boolean') {
-        if (activeTab === 'saved' && !data.savedByMe) {
-          setPosts((prev) => prev.filter((p) => p.id !== post.id));
-        } else {
-          setPosts((prev) =>
-            prev.map((p) => (p.id === post.id ? { ...p, savedByMe: data.savedByMe } : p)),
-          );
-        }
-        onShareToast(data.savedByMe ? 'Saved to your Artist Meet list.' : 'Removed from Saved.');
-      }
-    } catch {
-      onShareToast('Could not update saved state.');
-    } finally {
-      setSaveBusyIds((prev) => ({ ...prev, [post.id]: false }));
-    }
-  }
-
-  async function handleAddComment(postId: string, e: FormEvent) {
-    e.preventDefault();
-    const text = (commentDrafts[postId] || '').trim();
-    if (!text || commentSendingId === postId) return;
-    setCommentSendingId(postId);
-    try {
-      const res = await fetchWithTimeout(
-        `/api/artist-meet/posts/${encodeURIComponent(postId)}/comment`,
+        '/api/artist-meet/singers/apply',
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ content: text }),
+          headers: { Authorization: `Bearer ${token}` },
+          body: fd,
         },
-        DEFAULT_FETCH_TIMEOUT_MS,
+        45_000,
       );
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.comment) {
-        onShareToast(typeof data.error === 'string' ? data.error : 'Could not post comment.');
+      if (!res.ok) {
+        setJoinError(
+          typeof data.error === 'string'
+            ? data.error
+            : 'Could not submit singer application.',
+        );
         return;
       }
-      const newComment = data.comment as ArtistPostComment;
-      setCommentDrafts((prev) => ({ ...prev, [postId]: '' }));
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === postId
-            ? {
-                ...p,
-                comments: [...(p.comments || []), newComment],
-                commentsCount: Number(data.commentsCount ?? p.commentsCount + 1),
-              }
-            : p,
-        ),
-      );
+
+      if (data.singer) {
+        setMySingerProfile(data.singer as SingerProfile);
+      }
+      setJoinOpen(false);
+      onShareToast('Application submitted! Waiting for Admin approval.');
+      await loadSingers(true);
     } catch {
-      onShareToast('Could not post comment.');
+      setJoinError('Network timeout while uploading your sample song. Please try again.');
     } finally {
-      setCommentSendingId(null);
+      setJoinSubmitting(false);
     }
   }
 
-  async function handleSharePost(post: ArtistPost) {
-    const shareText = `${post.title} (${post.skill} · ${post.priceLabel}) by ${post.author.fullName} on Kenpoly Artist Meet`;
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      try {
-        await navigator.share({
-          title: post.title,
-          text: shareText,
-          url: window.location.href,
-        });
-        return;
-      } catch {
-        // Fallback to clipboard
-      }
-    }
-    try {
-      await navigator.clipboard.writeText(`${shareText} — ${window.location.href}`);
-      onShareToast('Artist post link copied!');
-    } catch {
-      onShareToast('Share ready.');
-    }
-  }
+  async function handleFollowToggle(singer: SingerProfile) {
+    if (singer.userId === currentUser.id) return;
+    if (followBusyIds[singer.userId]) return;
 
-  async function handleBoostPost(post: ArtistPost) {
-    if (boostBusyId) return;
-    setBoostBusyId(post.id);
+    const prevFollow = singer.isFollowing;
+    const prevCount = singer.followersCount;
+    const nextFollow = !prevFollow;
+    const nextCount = Math.max(0, prevCount + (nextFollow ? 1 : -1));
+
+    setFollowBusyIds((m) => ({ ...m, [singer.userId]: true }));
+    setSingers((prev) =>
+      prev.map((s) =>
+        s.userId === singer.userId
+          ? { ...s, isFollowing: nextFollow, followersCount: nextCount }
+          : s,
+      ),
+    );
+    setSelectedSinger((prev) =>
+      prev && prev.userId === singer.userId
+        ? { ...prev, isFollowing: nextFollow, followersCount: nextCount }
+        : prev,
+    );
+
     try {
       const res = await fetchWithTimeout(
-        `/api/artist-meet/posts/${encodeURIComponent(post.id)}/boost`,
+        `/api/artist-meet/singers/${encodeURIComponent(singer.userId)}/follow`,
         {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
@@ -716,125 +610,240 @@ export function ArtistMeetPage({
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        onShareToast(typeof data.error === 'string' ? data.error : 'Could not request Boost.');
-        return;
+        throw new Error('failed');
       }
-      const msg =
-        typeof data.message === 'string'
-          ? data.message
-          : 'Payment coming soon. Contact Admin to activate.';
-      setNoticeBanner(msg);
-      onShareToast(msg);
-      setPosts((prev) =>
-        prev.map((p) => (p.id === post.id ? { ...p, boostStatus: 'pending' } : p)),
+      setSingers((prev) =>
+        prev.map((s) =>
+          s.userId === singer.userId
+            ? {
+                ...s,
+                isFollowing: Boolean(data.isFollowing),
+                followersCount: Number(data.followersCount ?? nextCount),
+              }
+            : s,
+        ),
+      );
+      setSelectedSinger((prev) =>
+        prev && prev.userId === singer.userId
+          ? {
+              ...prev,
+              isFollowing: Boolean(data.isFollowing),
+              followersCount: Number(data.followersCount ?? nextCount),
+            }
+          : prev,
       );
     } catch {
-      onShareToast('Could not request Boost. Tap to retry.');
+      setSingers((prev) =>
+        prev.map((s) =>
+          s.userId === singer.userId
+            ? { ...s, isFollowing: prevFollow, followersCount: prevCount }
+            : s,
+        ),
+      );
+      setSelectedSinger((prev) =>
+        prev && prev.userId === singer.userId
+          ? { ...prev, isFollowing: prevFollow, followersCount: prevCount }
+          : prev,
+      );
+      onShareToast('Could not update follow status.');
     } finally {
-      setBoostBusyId(null);
+      setFollowBusyIds((m) => {
+        const next = { ...m };
+        delete next[singer.userId];
+        return next;
+      });
     }
   }
 
-  async function handleVerifyRequest() {
-    if (verifyBusy) return;
-    setVerifyBusy(true);
+  async function handleToggleMyCollabAvailability() {
+    if (!mySingerProfile || collabToggleBusy) return;
+    const nextVal = !mySingerProfile.availableForCollab;
+    setCollabToggleBusy(true);
     try {
       const res = await fetchWithTimeout(
-        '/api/artist-meet/verify-request',
+        '/api/artist-meet/singers/me',
         {
-          method: 'POST',
+          method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ note: 'Verified Artist application from Artist Meet' }),
+          body: JSON.stringify({ availableForCollab: nextVal }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.singer) {
+        const updated = data.singer as SingerProfile;
+        setMySingerProfile(updated);
+        setSingers((prev) =>
+          prev.map((s) => (s.userId === updated.userId ? updated : s)),
+        );
+        setSelectedSinger((prev) =>
+          prev && prev.userId === updated.userId ? updated : prev,
+        );
+        onShareToast(
+          nextVal
+            ? 'You are now listed as Available for Collab.'
+            : 'Collab status set to Not Available.',
+        );
+      }
+    } catch {
+      onShareToast('Could not update collab availability.');
+    } finally {
+      setCollabToggleBusy(false);
+    }
+  }
+
+  function openAddMediaModal(kind: 'song' | 'video') {
+    setAddMediaKind(kind);
+    setAddMediaTitle('');
+    setAddMediaFile(null);
+    setAddMediaDuration(0);
+    setAddMediaPercent(0);
+    setAddMediaError('');
+    setAddMediaOpen(true);
+  }
+
+  async function handleSelectAddMediaFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAddMediaError('');
+
+    if (addMediaKind === 'video') {
+      try {
+        const info = await inspectVideoFile(file);
+        if (!info.ok) {
+          setAddMediaError(info.error);
+          return;
+        }
+        URL.revokeObjectURL(info.objectUrl);
+        if (info.durationSeconds > 30.05) {
+          setAddMediaError(
+            `Singing video must be 30 seconds or less (selected is ${formatVideoDuration(info.durationSeconds)}).`,
+          );
+          return;
+        }
+        setAddMediaFile(file);
+        setAddMediaDuration(info.durationSeconds);
+      } catch (err) {
+        setAddMediaError(err instanceof Error ? err.message : 'Invalid video file.');
+      }
+      return;
+    }
+
+    if (file.size > 20 * 1024 * 1024) {
+      setAddMediaError('Song file must be under 20MB.');
+      return;
+    }
+    setAddMediaFile(file);
+    if (!addMediaTitle.trim()) {
+      setAddMediaTitle(file.name.replace(/\.[^/.]+$/, '').slice(0, 60));
+    }
+  }
+
+  async function handleSubmitAddMedia(e: FormEvent) {
+    e.preventDefault();
+    if (addMediaSaving) return;
+    setAddMediaError('');
+    if (addMediaTitle.trim().length < 2) {
+      setAddMediaError('Please enter a title (at least 2 characters).');
+      return;
+    }
+    if (!addMediaFile) {
+      setAddMediaError(
+        addMediaKind === 'video' ? 'Please choose a singing video.' : 'Please choose a song file.',
+      );
+      return;
+    }
+
+    setAddMediaSaving(true);
+    setAddMediaPercent(0);
+    try {
+      const fd = new FormData();
+      fd.append('mediaKind', addMediaKind);
+      fd.append('title', addMediaTitle.trim());
+      if (addMediaDuration > 0) {
+        fd.append('durationSeconds', String(addMediaDuration));
+      }
+      fd.append('media', addMediaFile);
+
+      const { ok, status, data } = await uploadFormDataWithProgress({
+        url: '/api/artist-meet/singers/me/songs',
+        token,
+        formData: fd,
+        onProgress: setAddMediaPercent,
+      });
+      if (!ok || status >= 400) {
+        setAddMediaError(
+          typeof data.error === 'string' ? data.error : 'Upload failed.',
+        );
+        return;
+      }
+
+      setAddMediaOpen(false);
+      onShareToast(addMediaKind === 'video' ? 'Singing video added!' : 'Song added to your profile!');
+      await loadSingers(true);
+    } catch {
+      setAddMediaError('Network timeout during upload.');
+    } finally {
+      setAddMediaSaving(false);
+    }
+  }
+
+  async function handleDeleteMyMedia(mediaId: string) {
+    if (deletingMediaId) return;
+    setDeletingMediaId(mediaId);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/artist-meet/singers/me/songs/${encodeURIComponent(mediaId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
         },
         DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        onShareToast(typeof data.error === 'string' ? data.error : 'Verification request failed.');
+        onShareToast(typeof data.error === 'string' ? data.error : 'Could not delete.');
         return;
       }
-      const msg =
-        typeof data.message === 'string'
-          ? data.message
-          : 'Payment coming soon. Contact Admin to activate.';
-      setNoticeBanner(msg);
-      onShareToast(msg);
-      setOnboarding((prev) => (prev ? { ...prev, verificationStatus: 'pending' } : prev));
+      onShareToast('Removed from your singer profile.');
+      await loadSingers(true);
     } catch {
-      onShareToast('Verification request failed.');
+      onShareToast('Could not remove item.');
     } finally {
-      setVerifyBusy(false);
+      setDeletingMediaId(null);
     }
   }
 
-  async function confirmDeletePost() {
-    if (!deleteTargetPost || deletingPost) return;
-    const targetId = deleteTargetPost.id;
-    setDeletingPost(true);
-    try {
-      const res = await fetchWithTimeout(
-        `/api/artist-meet/posts/${encodeURIComponent(targetId)}`,
-        { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } },
-        DEFAULT_FETCH_TIMEOUT_MS,
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        onShareToast(typeof data.error === 'string' ? data.error : 'Could not delete post.');
-        return;
-      }
-      setPosts((prev) => prev.filter((p) => p.id !== targetId));
-      setTotalPosts((c) => Math.max(0, c - 1));
-      if (data.onboarding) setOnboarding(data.onboarding as ArtistOnboardingState);
-      setDeleteTargetPost(null);
-      onShareToast('Artist work post deleted.');
-    } catch {
-      onShareToast('Could not delete post.');
-    } finally {
-      setDeletingPost(false);
+  function openCollabModal(singer: SingerProfile) {
+    if (singer.userId === currentUser.id) {
+      onShareToast('This is your own Singer profile.');
+      return;
     }
+    setCollabTarget(singer);
+    setCollabSongIdea('');
+    setCollabMessage('');
+    setCollabError('');
+    setCollabSentUser(null);
   }
 
-  function openBookModal(params: {
-    artistUserId: string;
-    artistSummary: UserSummary;
-    stageName: string;
-    primarySkill: string;
-    postId?: string;
-    postTitle?: string;
-  }) {
-    setBookTarget(params);
-    setBookName(currentUser.fullName);
-    setBookDate('');
-    setBookService(params.postTitle || params.primarySkill || '');
-    setBookNote('');
-    setBookError('');
-    setBookSentArtist(null);
-  }
-
-  async function handleSubmitBooking(e: FormEvent) {
+  async function handleSubmitCollab(e: FormEvent) {
     e.preventDefault();
-    if (!bookTarget || bookSubmitting) return;
-    if (!bookName.trim()) {
-      setBookError('Please enter your name.');
-      return;
-    }
-    if (!bookDate.trim()) {
-      setBookError('Please select or enter your booking date.');
-      return;
-    }
-    if (!bookService.trim()) {
-      setBookError('Please enter the service you want to book.');
+    if (!collabTarget || collabSubmitting) return;
+    setCollabError('');
+
+    if (collabSongIdea.trim().length < 2 && collabMessage.trim().length < 3) {
+      setCollabError('Please enter your collab idea or message.');
       return;
     }
 
-    setBookSubmitting(true);
-    setBookError('');
+    setCollabSubmitting(true);
     try {
       const res = await fetchWithTimeout(
-        '/api/artist-meet/book',
+        `/api/artist-meet/singers/${encodeURIComponent(collabTarget.userId)}/collab`,
         {
           method: 'POST',
           headers: {
@@ -842,1440 +851,1113 @@ export function ArtistMeetPage({
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            artistUserId: bookTarget.artistUserId,
-            postId: bookTarget.postId || '',
-            customerName: bookName.trim(),
-            eventDate: bookDate.trim(),
-            service: bookService.trim(),
-            note: bookNote.trim(),
+            songIdea: collabSongIdea.trim(),
+            message: collabMessage.trim(),
           }),
         },
         DEFAULT_FETCH_TIMEOUT_MS,
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setBookError(typeof data.error === 'string' ? data.error : 'Could not send booking.');
+        setCollabError(
+          typeof data.error === 'string'
+            ? data.error
+            : 'Could not send collab request.',
+        );
         return;
       }
-      setBookSentArtist(bookTarget.artistSummary);
-      onShareToast('Booking request sent directly to the Artist via DM!');
+
+      setCollabSentUser(collabTarget.user);
+      onShareToast(`Collab request sent to ${collabTarget.stageName}!`);
     } catch {
-      setBookError('Network timeout. Please try again.');
+      setCollabError('Network timeout. Please try again.');
     } finally {
-      setBookSubmitting(false);
+      setCollabSubmitting(false);
     }
   }
 
-  const artistSkillOptionsForComposer = useMemo(() => {
-    const mine: string[] = [];
-    if (onboarding?.primarySkill) mine.push(onboarding.primarySkill);
-    for (const ex of onboarding?.extraSkills || []) {
-      if (ex && !mine.includes(ex)) mine.push(ex);
-    }
-    const merged = Array.from(new Set([...mine, ...ARTIST_SKILLS]));
-    return merged;
-  }, [onboarding]);
+  function renderSongRow(
+    trackKey: string,
+    song: SingerSong,
+    canDelete: boolean,
+  ) {
+    const isPlaying = playingTrackKey === trackKey;
+    const isLoadingAudio = audioLoadingKey === trackKey;
+    const elapsed = isPlaying ? Math.min(audioCurrentTime, PREVIEW_MAX_SECONDS) : 0;
+    const maxSec = Math.min(audioDuration || PREVIEW_MAX_SECONDS, PREVIEW_MAX_SECONDS);
+    const pct = isPlaying ? Math.min(100, Math.round((elapsed / Math.max(1, maxSec)) * 100)) : 0;
 
-  const showOnboardingGate = !loading && !loadError && onboarding && onboarding.role === null;
-
-  return (
-    <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 px-4 py-3.5 border-b border-[#EDE9FE] dark:border-[#2C2342]">
-        <div className="flex items-center gap-2 min-w-0">
+    return (
+      <div
+        key={song.id}
+        onClick={(e) => e.stopPropagation()}
+        className="rounded-xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-2.5 space-y-2"
+      >
+        <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={onBack}
-            aria-label="Back"
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer shrink-0"
+            onClick={() => togglePlayTrack(trackKey, song.audioUrl, true)}
+            aria-label={isPlaying ? `Pause ${song.title}` : `Play ${song.title}`}
+            className="w-10 h-10 rounded-full bg-[#6D28D9] hover:bg-[#5B21B6] text-white flex items-center justify-center shrink-0 shadow-xs cursor-pointer"
           >
-            <ArrowLeft size={20} />
+            {isLoadingAudio ? (
+              <Loader2 size={16} className="animate-spin" />
+            ) : isPlaying ? (
+              <Pause size={16} />
+            ) : (
+              <Play size={16} className="ml-0.5" />
+            )}
           </button>
-          <div className="min-w-0">
-            <h1 className="font-display text-lg font-bold text-[#111111] dark:text-white truncate flex items-center gap-1.5">
-              <span>Artist Meet</span>
-              <Sparkles size={16} className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0" />
-            </h1>
-            <p className="text-[11px] font-medium text-[#4B4458] dark:text-[#B8AECB] truncate">
-              Discover, book & showcase creative campus talents
+
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+              {song.title}
             </p>
+            <p className="text-[11px] text-[#5B21B6] dark:text-[#C4B5FD] tabular-nums">
+              {isPlaying
+                ? `${formatTimer(elapsed)} / ${formatTimer(maxSec)} (30s preview)`
+                : song.isSample
+                  ? '30s voice sample'
+                  : '30s song preview'}
+            </p>
+          </div>
+
+          {canDelete && !song.isSample && (
+            <button
+              type="button"
+              disabled={deletingMediaId === song.id}
+              onClick={() => void handleDeleteMyMedia(song.id)}
+              aria-label="Delete song"
+              className="min-w-[34px] min-h-[34px] rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center justify-center cursor-pointer"
+            >
+              <Trash2 size={15} />
+            </button>
+          )}
+        </div>
+
+        <div className="w-full h-1.5 rounded-full bg-[#EDE9FE] dark:bg-[#2C2342] overflow-hidden">
+          <div
+            className="h-full bg-[#6D28D9] transition-[width] duration-150"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-label="Artist Meet - Singers Only"
+      className="min-h-screen bg-[#FAF8FF] dark:bg-[#0E0B16] pb-16 max-w-full box-border overflow-x-hidden"
+    >
+      {/* Hidden Shared HTML5 Audio Player for 30s Song/Voice Previews */}
+      <audio
+        ref={audioRef}
+        preload="none"
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget;
+          if (Number.isFinite(el.duration) && el.duration > 0) {
+            setAudioDuration(Math.min(el.duration, PREVIEW_MAX_SECONDS));
+          }
+        }}
+        onTimeUpdate={(e) => {
+          const el = e.currentTarget;
+          setAudioCurrentTime(el.currentTime);
+          const limit = Number(el.dataset.previewLimit || PREVIEW_MAX_SECONDS);
+          if (limit > 0 && el.currentTime >= limit) {
+            el.pause();
+            el.currentTime = 0;
+            setPlayingTrackKey(null);
+            setAudioCurrentTime(0);
+          }
+        }}
+        onEnded={() => {
+          setPlayingTrackKey(null);
+          setAudioCurrentTime(0);
+        }}
+        onPause={() => {
+          if (audioRef.current && audioRef.current.ended) {
+            setPlayingTrackKey(null);
+          }
+        }}
+      />
+
+      {/* Sticky Top Header */}
+      <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#161221]/95 backdrop-blur-md border-b border-[#EDE9FE] dark:border-[#2C2342] px-3 py-3 space-y-2.5 max-w-full box-border">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                stopAudioPlayback();
+                onBack();
+              }}
+              aria-label="Back to Explore"
+              className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-[#111111] dark:text-white hover:bg-[#F5F2FF] dark:hover:bg-[#231B36] shrink-0 cursor-pointer"
+            >
+              <ArrowLeft size={20} />
+            </button>
+            <div className="min-w-0">
+              <h1 className="font-display text-base sm:text-lg font-extrabold text-[#111111] dark:text-white truncate">
+                Artist Meet - Singers Only
+              </h1>
+              <p className="text-[11px] sm:text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+                Meet singers, listen to their voice, connect and collaborate
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadSingers(false)}
+              aria-label="Refresh singers"
+              className="min-w-[38px] min-h-[38px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#5B21B6] dark:text-[#C4B5FD] flex items-center justify-center cursor-pointer"
+            >
+              <RefreshCw size={15} />
+            </button>
+
+            {mySingerProfile?.approvalStatus === 'approved' && !mySingerProfile.isDisabled ? (
+              <button
+                type="button"
+                onClick={() => setSelectedSinger(mySingerProfile)}
+                className="min-h-[38px] px-3 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                <Mic size={14} />
+                <span>My Profile</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={openJoinModal}
+                className="min-h-[38px] px-3 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                <Plus size={14} />
+                <span>Join as a Singer</span>
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {onboarding?.role === 'artist' && (
+        {/* Search bar: Name, stage name, or genre */}
+        <div className="relative">
+          <Search
+            size={16}
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-[#6D28D9]/70 dark:text-[#C4B5FD]/70 pointer-events-none"
+          />
+          <input
+            type="search"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Search by name, stage name, or genre"
+            aria-label="Search by name, stage name, or genre"
+            className="w-full min-h-[42px] pl-9 pr-9 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] text-base text-[#111111] dark:text-white placeholder:text-[#6B6180] dark:placeholder:text-[#9D92B6]"
+          />
+          {searchInput && (
             <button
               type="button"
-              onClick={openComposer}
-              className="min-h-[40px] px-3 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+              onClick={() => setSearchInput('')}
+              aria-label="Clear search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-[#4B4458] dark:text-[#B8AECB] cursor-pointer"
             >
-              <Plus size={15} />
-              <span>Post Work</span>
+              <X size={15} />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => void loadFeed(false)}
-            aria-label="Refresh Artist Meet"
-            className="min-w-[40px] min-h-[40px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#5B21B6] dark:text-[#C4B5FD] flex items-center justify-center cursor-pointer"
-          >
-            <RefreshCw size={16} />
-          </button>
         </div>
-      </div>
 
-      {/* First-Entry Onboarding Gate */}
-      {showOnboardingGate ? (
-        <div className="p-5 sm:p-6 space-y-5">
-          <div className="rounded-2xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-5 space-y-4">
-            <div className="flex items-center gap-2.5">
-              <div className="w-10 h-10 rounded-xl bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
-                <Palette size={20} />
+        {/* Horizontal Scrollable Genre Filters */}
+        <div
+          role="tablist"
+          aria-label="Singer genre filters"
+          className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5"
+        >
+          {FILTER_TABS.map((genre) => {
+            const active = selectedGenre === genre;
+            return (
+              <button
+                key={genre}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSelectedGenre(genre)}
+                className={`min-h-[34px] px-3 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[#6D28D9] text-white shadow-xs'
+                    : 'bg-[#F5F2FF] dark:bg-[#1E182D] text-[#4B4458] dark:text-[#C4B5FD] border border-[#DDD6FE] dark:border-[#34294D]'
+                }`}
+              >
+                {genre}
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      <div className="max-w-2xl mx-auto px-3 pt-3 space-y-3 box-border">
+        {/* Applicant Status Banner (Pending / Rejected / Approved Self Bar) */}
+        {mySingerProfile && mySingerProfile.approvalStatus === 'pending' && (
+          <div className="rounded-2xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] p-3.5 space-y-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-[#5B21B6] dark:text-[#C4B5FD] uppercase tracking-wide">
+                  Application Pending Admin Approval
+                </p>
+                <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] mt-0.5">
+                  Admin is reviewing your sample voice ({mySingerProfile.stageName} ·{' '}
+                  {mySingerProfile.genres.join(', ')}). Once approved, you will appear publicly here.
+                </p>
               </div>
-              <div>
-                <h2 className="font-display text-lg font-bold text-[#111111] dark:text-white">
-                  Are you an Artist or Non-Artist?
-                </h2>
-                <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
-                  Choose how you want to join Kenpoly Artist Meet.
+              <button
+                type="button"
+                onClick={openJoinModal}
+                className="min-h-[32px] px-2.5 rounded-lg border border-[#DDD6FE] dark:border-[#34294D] text-[11px] font-bold text-[#5B21B6] dark:text-[#C4B5FD] shrink-0 cursor-pointer"
+              >
+                Edit
+              </button>
+            </div>
+            {mySingerProfile.songs[0] &&
+              renderSongRow(`my-pending-${mySingerProfile.userId}`, mySingerProfile.songs[0], false)}
+          </div>
+        )}
+
+        {mySingerProfile && mySingerProfile.approvalStatus === 'rejected' && (
+          <div className="rounded-2xl border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 p-3.5 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-extrabold text-red-700 dark:text-red-300">
+                Singer Application Not Approved
+              </p>
+              <p className="text-xs text-red-600 dark:text-red-300/90 mt-0.5">
+                {mySingerProfile.rejectionReason || 'Please upload a clearer singing voice sample and apply again.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={openJoinModal}
+              className="min-h-[36px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold shrink-0 cursor-pointer"
+            >
+              Re-apply
+            </button>
+          </div>
+        )}
+
+        {mySingerProfile && mySingerProfile.approvalStatus === 'approved' && (
+          <div className="rounded-2xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] p-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
+                <Mic size={16} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                  Approved Singer: {mySingerProfile.stageName}
+                </p>
+                <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
+                  Collab: {mySingerProfile.availableForCollab ? 'Yes' : 'No'} ·{' '}
+                  {mySingerProfile.songsCount} {mySingerProfile.songsCount === 1 ? 'song' : 'songs'}
                 </p>
               </div>
             </div>
-
-            {obStep === 'role' ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setObRole('artist');
-                    setObStep('artist_details');
-                    setObError('');
-                  }}
-                  className="text-left p-4 rounded-2xl border-2 border-[#6D28D9] bg-white dark:bg-[#161221] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] transition-colors space-y-1.5 cursor-pointer"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-display text-base font-bold text-[#6D28D9] dark:text-[#C4B5FD]">
-                      I am an Artist
-                    </span>
-                    <Sparkles size={18} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
-                  </div>
-                  <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
-                    Choose your skill, post up to 3 free works per month, get booked by students,
-                    and apply for Verified Artist.
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={obSaving}
-                  onClick={() => void submitOnboarding('non_artist')}
-                  className="text-left p-4 rounded-2xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] transition-colors space-y-1.5 cursor-pointer"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-display text-base font-bold text-[#111111] dark:text-white">
-                      Non-Artist / Fan / Customer
-                    </span>
-                    <Users size={18} className="text-[#5B21B6] dark:text-[#C4B5FD]" />
-                  </div>
-                  <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
-                    Browse creative works, like & save favorites, comment, and book campus artists
-                    directly via DM.
-                  </p>
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-bold uppercase tracking-wider text-[#6D28D9] dark:text-[#C4B5FD]">
-                    Choose ONE Main Art / Skill
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setObStep('role')}
-                    className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:underline cursor-pointer"
-                  >
-                    Back
-                  </button>
-                </div>
-
-                {/* Quick search inside 40 skills */}
-                <div className="relative">
-                  <Search
-                    size={16}
-                    className="absolute left-3 top-1/2 -translate-y-1/2 text-[#4B4458]"
-                  />
-                  <input
-                    type="text"
-                    value={obSkillSearch}
-                    onChange={(e) => setObSkillSearch(e.target.value)}
-                    placeholder="Search 40 skills (e.g. Makeup, Barber, DJ...)"
-                    className="w-full min-h-[44px] pl-9 pr-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
-                  />
-                </div>
-
-                <div className="max-h-56 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-2 pr-1">
-                  {filteredOnboardingSkills.map((skill) => {
-                    const selected = obSkillChoice === skill;
-                    return (
-                      <button
-                        key={skill}
-                        type="button"
-                        onClick={() => setObSkillChoice(skill)}
-                        className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-semibold text-left border transition-colors cursor-pointer flex items-center justify-between gap-1 ${
-                          selected
-                            ? 'bg-[#6D28D9] text-white border-[#6D28D9]'
-                            : 'bg-white dark:bg-[#161221] text-[#111111] dark:text-white border-[#EDE9FE] dark:border-[#2C2342] hover:bg-[#F5F3FF]'
-                        }`}
-                      >
-                        <span className="truncate">{skill}</span>
-                        {selected && <Check size={13} className="shrink-0" />}
-                      </button>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    onClick={() => setObSkillChoice(OTHER_SKILL_VALUE)}
-                    className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-left border transition-colors cursor-pointer flex items-center justify-between gap-1 ${
-                      obSkillChoice === OTHER_SKILL_VALUE
-                        ? 'bg-[#6D28D9] text-white border-[#6D28D9]'
-                        : 'bg-[#F5F3FF] dark:bg-[#231B36] text-[#5B21B6] dark:text-[#C4B5FD] border-[#DDD6FE] dark:border-[#34294D]'
-                    }`}
-                  >
-                    <span className="truncate">Other - Type Your Own</span>
-                    {obSkillChoice === OTHER_SKILL_VALUE && <Check size={13} className="shrink-0" />}
-                  </button>
-                </div>
-
-                {obSkillChoice === OTHER_SKILL_VALUE && (
-                  <div>
-                    <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                      Type Your Main Skill
-                    </label>
-                    <input
-                      type="text"
-                      value={obCustomSkill}
-                      onChange={(e) => setObCustomSkill(e.target.value)}
-                      maxLength={60}
-                      placeholder="e.g. Resin Artist, Tattoo Apprentice..."
-                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
-                    />
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                      Stage / Brand Name
-                    </label>
-                    <input
-                      type="text"
-                      value={obStageName}
-                      onChange={(e) => setObStageName(e.target.value)}
-                      maxLength={80}
-                      placeholder="e.g. Glam By Chioma"
-                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                      Campus / Bori Location
-                    </label>
-                    <input
-                      type="text"
-                      value={obLocation}
-                      onChange={(e) => setObLocation(e.target.value)}
-                      maxLength={120}
-                      placeholder="e.g. Kenpoly Gate, Bori"
-                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
-                    />
-                  </div>
-                </div>
-
-                {obError && (
-                  <p role="alert" className="text-xs font-bold text-red-600">
-                    {obError}
-                  </p>
-                )}
-
-                <button
-                  type="button"
-                  disabled={obSaving}
-                  onClick={() => void submitOnboarding('artist')}
-                  className="w-full min-h-[48px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
-                >
-                  {obSaving ? 'Saving Profile...' : 'Continue as Artist'}
-                </button>
-              </div>
-            )}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => openAddMediaModal('song')}
+                className="min-h-[34px] px-2.5 rounded-lg bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus size={13} />
+                <span>Add Song</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openAddMediaModal('video')}
+                className="min-h-[34px] px-2.5 rounded-lg border border-[#DDD6FE] dark:border-[#34294D] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Video size={13} />
+                <span>Add Video</span>
+              </button>
+            </div>
           </div>
-        </div>
-      ) : (
-        <>
-          {/* Status Strip for Onboarded User */}
-          {onboarding && onboarding.role !== null && (
-            <div className="px-4 py-3 bg-[#FAF8FF] dark:bg-[#1B1529] border-b border-[#EDE9FE] dark:border-[#2C2342] flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0 flex flex-wrap items-center gap-1.5">
-                {onboarding.role === 'artist' ? (
-                  <>
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#6D28D9] text-white text-xs font-bold">
-                      <Palette size={13} />
-                      <span>{onboarding.primarySkill || 'Artist'}</span>
-                    </span>
-                    {onboarding.extraSkills.map((sk) => (
-                      <span
-                        key={sk}
-                        className="px-2 py-0.5 rounded-md bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-[11px] font-semibold"
-                      >
-                        {sk}
-                      </span>
-                    ))}
-                    {onboarding.isVerified && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600 text-white text-[11px] font-bold">
-                        <BadgeCheck size={13} />
-                        <span>Verified Artist</span>
-                      </span>
-                    )}
-                    <span className="text-[11px] font-semibold text-[#4B4458] dark:text-[#B8AECB] tabular-nums">
-                      {onboarding.monthlyPostCount}/{onboarding.freeMonthlyLimit} free posts this
-                      month
-                    </span>
-                  </>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold">
-                    <UserCheck size={13} />
-                    <span>Non-Artist / Fan / Customer</span>
-                  </span>
-                )}
-              </div>
+        )}
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {onboarding.role === 'artist' && !onboarding.isVerified && (
-                  <button
-                    type="button"
-                    disabled={verifyBusy || onboarding.verificationStatus === 'pending'}
-                    onClick={() => void handleVerifyRequest()}
-                    className="min-h-[34px] px-2.5 rounded-lg border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                  >
-                    <BadgeCheck size={14} />
-                    <span>
-                      {onboarding.verificationStatus === 'pending'
-                        ? 'Verification Pending'
-                        : verifyBusy
-                          ? 'Submitting...'
-                          : 'Apply for Verified Artist'}
-                    </span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={openManageSkillsModal}
-                  className="min-h-[34px] px-2.5 rounded-lg border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-[#111111] dark:text-white text-xs font-semibold cursor-pointer"
-                >
-                  {onboarding.role === 'artist' ? 'Manage Skills / Role' : 'Switch to Artist'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Notice Banner (Boost / Verification / Limit) */}
-          {noticeBanner && (
-            <div className="mx-4 mt-3 px-3.5 py-2.5 rounded-xl bg-[#F5F3FF] dark:bg-[#231B36] border border-[#DDD6FE] dark:border-[#34294D] flex items-center justify-between gap-2">
-              <p className="text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD]">
-                {noticeBanner}
-              </p>
-              <button
-                type="button"
-                onClick={() => setNoticeBanner('')}
-                aria-label="Dismiss notice"
-                className="text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer shrink-0"
+        {/* Loading Skeletons */}
+        {loading && singers.length === 0 ? (
+          <div className="space-y-3" aria-label="Loading singers">
+            {[0, 1, 2].map((i) => (
+              <div
+                key={i}
+                className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221] p-4 space-y-3"
               >
-                <X size={15} />
-              </button>
-            </div>
-          )}
-
-          {/* Tabs */}
-          <div className="flex border-b border-[#EDE9FE] dark:border-[#2C2342] px-2">
-            {(
-              [
-                {
-                  id: 'feed',
-                  label: loading && totalPosts === 0 ? 'Work Feed' : `Work Feed (${totalPosts})`,
-                },
-                {
-                  id: 'artists',
-                  label: loading && artists.length === 0 ? 'Artists' : `Artists (${artists.length})`,
-                },
-                { id: 'saved', label: 'Saved' },
-              ] as const
-            ).map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setActiveTab(t.id)}
-                className={`flex-1 min-h-[44px] text-xs font-bold border-b-2 transition-colors cursor-pointer ${
-                  activeTab === t.id
-                    ? 'border-[#6D28D9] text-[#6D28D9] dark:text-[#C4B5FD]'
-                    : 'border-transparent text-[#4B4458] dark:text-[#B8AECB]'
-                }`}
-              >
-                {t.label}
-              </button>
+                <div className="flex items-center gap-3">
+                  <div className="w-14 h-14 rounded-2xl bg-zinc-200 dark:bg-[#261E38] animate-pulse shrink-0" />
+                  <div className="flex-1 space-y-2">
+                    <div className="h-4 w-40 rounded bg-zinc-200 dark:bg-[#261E38] animate-pulse" />
+                    <div className="h-3 w-28 rounded bg-zinc-200 dark:bg-[#261E38] animate-pulse" />
+                  </div>
+                </div>
+                <div className="h-12 w-full rounded-xl bg-zinc-200 dark:bg-[#261E38] animate-pulse" />
+              </div>
             ))}
           </div>
-
-          {/* Search & Filters */}
-          <div className="p-3 sm:p-4 border-b border-[#EDE9FE] dark:border-[#2C2342] space-y-2.5 bg-[#FAF8FF]/60 dark:bg-[#161221]">
-            <div className="relative">
-              <Search
-                size={16}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-[#4B4458]"
-              />
-              <input
-                type="text"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Search artist name or skill (e.g. Makeup, DJ, Barber)..."
-                className="w-full min-h-[44px] pl-9 pr-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
-              />
+        ) : loadError && singers.length === 0 ? (
+          <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221] p-6 text-center space-y-3">
+            <p className="text-sm font-semibold text-[#4B4458] dark:text-[#B8AECB]">
+              {loadError}
+            </p>
+            <button
+              type="button"
+              onClick={() => void loadSingers(false)}
+              className="min-h-[40px] px-5 rounded-xl bg-[#6D28D9] text-white text-xs font-bold cursor-pointer"
+            >
+              Tap to retry
+            </button>
+          </div>
+        ) : visibleSingers.length === 0 ? (
+          <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221] p-7 text-center space-y-3">
+            <div className="w-12 h-12 rounded-2xl bg-[#EDE9FE] dark:bg-[#2E2347] text-[#6D28D9] dark:text-[#C4B5FD] flex items-center justify-center mx-auto">
+              <Music size={22} />
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <select
-                aria-label="Filter by skill"
-                value={selectedSkill}
-                onChange={(e) => setSelectedSkill(e.target.value)}
-                className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+            <div className="space-y-1">
+              <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
+                {searchInput.trim() || selectedGenre !== 'All Singers'
+                  ? 'No singers match this filter yet'
+                  : 'No approved singers yet'}
+              </h2>
+              <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] max-w-sm mx-auto">
+                Artist Meet is now exclusively for singers. Tap &ldquo;Join as a Singer&rdquo; and upload a sample song or voice note to be featured here.
+              </p>
+            </div>
+            {!mySingerProfile && (
+              <button
+                type="button"
+                onClick={openJoinModal}
+                className="min-h-[42px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <option value="All">All Skills ({availableSkills.length})</option>
-                {availableSkills.map((sk) => (
-                  <option key={sk} value={sk}>
-                    {sk}
-                  </option>
-                ))}
-              </select>
-
-              {activeTab !== 'artists' && (
-                <select
-                  aria-label="Filter by price range"
-                  value={selectedPriceRange}
-                  onChange={(e) => setSelectedPriceRange(e.target.value)}
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
-                >
-                  {ARTIST_PRICE_RANGES.map((pr) => (
-                    <option key={pr.id} value={pr.id}>
-                      {pr.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            {filterArtistUserId && (
-              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#EDE9FE] dark:bg-[#2E2347]">
-                <span className="text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD]">
-                  Showing work from selected artist
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setFilterArtistUserId('')}
-                  className="text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] underline cursor-pointer"
-                >
-                  Show All
-                </button>
-              </div>
+                <Plus size={15} />
+                <span>Join as a Singer</span>
+              </button>
             )}
           </div>
+        ) : (
+          <>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#5B21B6] dark:text-[#C4B5FD] px-1">
+              {selectedGenre === 'All Singers'
+                ? `${totalSingers || visibleSingers.length} Approved ${(totalSingers || visibleSingers.length) === 1 ? 'Singer' : 'Singers'}`
+                : `${visibleSingers.length} ${selectedGenre} ${visibleSingers.length === 1 ? 'Singer' : 'Singers'}`}
+            </p>
 
-          {/* Content Area */}
-          {loading ? (
-            <div className="p-4 space-y-3" aria-label="Loading Artist Meet">
-              {[0, 1, 2].map((i) => (
-                <div
-                  key={i}
-                  className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-3 animate-pulse"
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] shrink-0" />
-                    <div className="flex-1 space-y-1.5">
-                      <div className="h-3.5 w-36 rounded bg-zinc-200 dark:bg-[#241D35]" />
-                      <div className="h-3 w-24 rounded bg-zinc-200 dark:bg-[#241D35]" />
+            {/* Singer Cards */}
+            <div className="space-y-3">
+              {visibleSingers.map((singer) => {
+                const isMe = singer.userId === currentUser.id;
+                const primaryGenre = singer.genres[0] || 'Singer';
+                const sampleSong: SingerSong = singer.songs[0] || {
+                  id: `sample-${singer.userId}`,
+                  title: singer.sampleSongTitle || 'Voice Sample',
+                  audioUrl: singer.sampleSongUrl,
+                  durationSeconds: 30,
+                  isSample: true,
+                  createdAt: singer.createdAt,
+                };
+                const cardTrackKey = `card-${singer.userId}`;
+                const isCardPlaying = playingTrackKey === cardTrackKey;
+
+                return (
+                  <article
+                    key={singer.userId}
+                    onClick={() => setSelectedSinger(singer)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedSinger(singer);
+                      }
+                    }}
+                    className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221] hover:border-[#6D28D9]/50 p-4 space-y-3 transition-colors cursor-pointer max-w-full box-border"
+                  >
+                    {/* Header: Photo, Stage Name + Real Name, Genre Badge, Vocal Type, Location */}
+                    <div className="flex items-start gap-3">
+                      <Avatar
+                        src={singer.user.profilePhoto}
+                        alt={singer.stageName}
+                        size="lg"
+                      />
+
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <h2 className="font-display text-base font-extrabold text-[#111111] dark:text-white truncate flex items-center gap-1">
+                              <span className="truncate">{singer.stageName}</span>
+                              {singer.user.isOwner && (
+                                <Crown size={14} className="text-[#6D28D9] shrink-0" />
+                              )}
+                              {singer.user.artistVerified && (
+                                <BadgeCheck size={14} className="text-blue-600 shrink-0" />
+                              )}
+                            </h2>
+                            <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+                              {singer.user.fullName} · @{singer.user.nickname}
+                            </p>
+                          </div>
+
+                          <span
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 ${
+                              singer.availableForCollab
+                                ? 'bg-green-100 text-green-800 dark:bg-green-950/50 dark:text-green-300'
+                                : 'bg-zinc-100 text-zinc-600 dark:bg-[#231B36] dark:text-[#B8AECB]'
+                            }`}
+                          >
+                            {singer.availableForCollab ? 'Collab: Yes' : 'Collab: No'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <span className="px-2 py-0.5 rounded-md bg-[#6D28D9] text-white text-[11px] font-bold">
+                            {primaryGenre} Singer
+                          </span>
+                          {singer.genres.slice(1).map((g) => (
+                            <span
+                              key={g}
+                              className="px-2 py-0.5 rounded-md bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-[11px] font-bold"
+                            >
+                              {g}
+                            </span>
+                          ))}
+                          <span className="px-2 py-0.5 rounded-md bg-[#FAF8FF] dark:bg-[#1E182D] border border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white text-[11px] font-bold inline-flex items-center gap-1">
+                            <Mic size={11} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+                            <span>{singer.vocalType}</span>
+                          </span>
+                          <span className="text-[11px] font-medium text-[#4B4458] dark:text-[#B8AECB] inline-flex items-center gap-1 truncate">
+                            <MapPin size={11} className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0" />
+                            <span className="truncate">{singer.location}</span>
+                          </span>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                  <div className="h-44 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35]" />
-                </div>
-              ))}
+
+                    {/* Short Bio */}
+                    <p className="text-xs text-[#111111] dark:text-zinc-200 leading-relaxed line-clamp-2 break-words">
+                      {singer.bio}
+                    </p>
+
+                    {/* Sample Song / Voice Note 30s Preview Player */}
+                    {renderSongRow(cardTrackKey, sampleSong, false)}
+
+                    {/* Stats + Action Buttons */}
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-[#4B4458] dark:text-[#B8AECB] px-0.5">
+                      <span className="inline-flex items-center gap-1 tabular-nums">
+                        <Users size={13} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+                        <span>
+                          {singer.followersCount} {singer.followersCount === 1 ? 'Follower' : 'Followers'}
+                        </span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 tabular-nums">
+                        <Music size={13} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
+                        <span>
+                          {singer.songsCount} {singer.songsCount === 1 ? 'Song' : 'Songs'}
+                        </span>
+                      </span>
+                    </div>
+
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="grid grid-cols-4 gap-1.5 pt-0.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => togglePlayTrack(cardTrackKey, sampleSong.audioUrl, true)}
+                        className={`min-h-[38px] px-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer ${
+                          isCardPlaying
+                            ? 'bg-[#5B21B6] text-white'
+                            : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD]'
+                        }`}
+                      >
+                        <Headphones size={13} />
+                        <span>{isCardPlaying ? 'Pause' : 'Listen'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isMe || Boolean(followBusyIds[singer.userId])}
+                        onClick={() => void handleFollowToggle(singer)}
+                        className={`min-h-[38px] px-2 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 ${
+                          singer.isFollowing
+                            ? 'bg-[#6D28D9] text-white'
+                            : 'border border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white'
+                        }`}
+                      >
+                        {singer.isFollowing ? <UserCheck size={13} /> : <UserPlus size={13} />}
+                        <span>{singer.isFollowing ? 'Following' : 'Follow'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isMe}
+                        onClick={() => onOpenChat(singer.user)}
+                        className="min-h-[38px] px-2 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <MessageCircle size={13} />
+                        <span>Message</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isMe || !singer.availableForCollab}
+                        onClick={() => openCollabModal(singer)}
+                        className="min-h-[38px] px-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-45 text-white text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <Mic size={13} />
+                        <span>Collab</span>
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
-          ) : loadError ? (
-            <div className="py-12 px-6 text-center space-y-3">
-              <p role="alert" className="text-sm font-bold text-red-600">
-                {loadError}
-              </p>
+
+            {hasMore && (
               <button
                 type="button"
-                onClick={() => void loadFeed(false)}
-                className="min-h-[44px] px-5 rounded-xl bg-[#6D28D9] text-white text-sm font-semibold cursor-pointer"
+                disabled={loadingMore}
+                onClick={() => void handleLoadMore()}
+                className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
               >
-                Tap to retry
+                {loadingMore ? 'Loading more singers...' : 'Load More Singers'}
               </button>
-            </div>
-          ) : activeTab === 'artists' ? (
-            <div className="p-4 space-y-3">
-              {artists.length === 0 ? (
-                <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-8 text-center">
-                  <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
-                    No artists match your filter yet.
-                  </p>
-                </div>
-              ) : (
-                artists.map((artist) => {
-                  const isSelf = artist.userId === currentUser.id;
-                  return (
-                    <div
-                      key={artist.userId}
-                      className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-3"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <button
-                          type="button"
-                          onClick={() => onOpenProfile(artist.userId)}
-                          className="flex items-center gap-3 min-w-0 text-left cursor-pointer"
-                        >
-                          <Avatar
-                            src={artist.user.profilePhoto}
-                            alt={artist.user.fullName}
-                            size="md"
-                          />
-                          <div className="min-w-0">
-                            <p className="text-sm font-bold text-[#111111] dark:text-white flex items-center gap-1 truncate">
-                              <span className="truncate">
-                                {artist.stageName || artist.user.fullName}
-                              </span>
-                              {artist.isVerified && (
-                                <BadgeCheck
-                                  size={15}
-                                  className="text-blue-600 shrink-0"
-                                  aria-label="Verified Artist"
-                                />
-                              )}
-                            </p>
-                            <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
-                              @{artist.user.nickname} · {artist.user.department} -{' '}
-                              {artist.user.level}
-                            </p>
-                          </div>
-                        </button>
+            )}
+          </>
+        )}
+      </div>
 
-                        <span className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] tabular-nums shrink-0">
-                          {artist.postsCount} {artist.postsCount === 1 ? 'work' : 'works'}
-                        </span>
-                      </div>
-
-                      <div className="flex flex-wrap gap-1.5">
-                        {artist.primarySkill && (
-                          <span className="px-2.5 py-1 rounded-lg bg-[#6D28D9] text-white text-[11px] font-bold">
-                            {artist.primarySkill}
-                          </span>
-                        )}
-                        {artist.extraSkills.map((sk) => (
-                          <span
-                            key={sk}
-                            className="px-2 py-1 rounded-lg bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-[11px] font-semibold"
-                          >
-                            {sk}
-                          </span>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setFilterArtistUserId(artist.userId);
-                            setActiveTab('feed');
-                          }}
-                          className="min-h-[38px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold cursor-pointer"
-                        >
-                          View Work
-                        </button>
-                        {!isSelf && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openBookModal({
-                                  artistUserId: artist.userId,
-                                  artistSummary: artist.user,
-                                  stageName: artist.stageName || artist.user.fullName,
-                                  primarySkill: artist.primarySkill || 'Artist Service',
-                                })
-                              }
-                              className="min-h-[38px] px-3 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Calendar size={14} />
-                              <span>Book Artist</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onOpenChat(artist.user)}
-                              className="min-h-[38px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-[#111111] dark:text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <MessageCircle size={14} />
-                              <span>Message</span>
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          ) : (
-            /* Work Feed & Saved Tabs */
-            <div className="p-3 sm:p-4 space-y-4">
-              {posts.length === 0 ? (
-                <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-8 text-center space-y-2">
-                  <p className="text-sm font-bold text-[#111111] dark:text-white">
-                    {activeTab === 'saved'
-                      ? 'No saved artist works yet.'
-                      : 'No artist work posts match your filter yet.'}
-                  </p>
-                  <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
-                    {onboarding?.role === 'artist'
-                      ? 'Be the first in this skill — tap Post Work above!'
-                      : 'Try clearing filters or browsing all campus skills.'}
-                  </p>
-                </div>
-              ) : (
-                posts.map((post) => {
-                  const isOwn = post.userId === currentUser.id;
-                  const canDelete = isOwn || currentUser.isOwner;
-                  const commentsOpen = openCommentsPostId === post.id;
-
-                  return (
-                    <article
-                      key={post.id}
-                      className={`rounded-2xl border ${
-                        post.isFeatured
-                          ? 'border-[#6D28D9] ring-1 ring-[#6D28D9]/25'
-                          : 'border-[#EDE9FE] dark:border-[#2C2342]'
-                      } bg-[#FAF8FF] dark:bg-[#1B1529] overflow-hidden`}
-                    >
-                      {/* Featured Banner */}
-                      {post.isFeatured && (
-                        <div className="px-4 py-1.5 bg-[#6D28D9] text-white text-[11px] font-bold flex items-center justify-between">
-                          <span className="inline-flex items-center gap-1">
-                            <Flame size={13} />
-                            <span>Featured Artist Work</span>
-                          </span>
-                          <span>Sponsored 24h</span>
-                        </div>
-                      )}
-
-                      {/* Author Header */}
-                      <div className="p-3.5 flex items-center justify-between gap-2">
-                        <button
-                          type="button"
-                          onClick={() => onOpenProfile(post.userId)}
-                          className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
-                        >
-                          <Avatar
-                            src={post.author.profilePhoto}
-                            alt={post.author.fullName}
-                            size="sm"
-                          />
-                          <div className="min-w-0">
-                            <p className="text-sm font-bold text-[#111111] dark:text-white flex items-center gap-1 truncate">
-                              <span className="truncate hover:underline">
-                                {post.author.fullName}
-                              </span>
-                              {(post.author.artistVerified || post.author.isOwner) && (
-                                <BadgeCheck
-                                  size={15}
-                                  className="text-blue-600 shrink-0"
-                                  aria-label="Verified"
-                                />
-                              )}
-                              {post.author.isOwner && (
-                                <Crown
-                                  size={13}
-                                  className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0"
-                                />
-                              )}
-                            </p>
-                            <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
-                              @{post.author.nickname} · {formatRelativeTime(post.createdAt)}
-                            </p>
-                          </div>
-                        </button>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span className="px-2.5 py-1 rounded-lg bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-[11px] font-bold">
-                            {post.skill}
-                          </span>
-                          {canDelete && (
-                            <button
-                              type="button"
-                              onClick={() => setDeleteTargetPost(post)}
-                              aria-label="Delete work post"
-                              className="min-w-[36px] min-h-[36px] rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center justify-center cursor-pointer"
-                            >
-                              <Trash2 size={15} />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Media */}
-                      {post.mediaType === 'photo' && post.mediaUrls.length > 0 ? (
-                        <SwipeablePhotoGallery
-                          images={post.mediaUrls}
-                          altPrefix={post.title}
-                          onOpenFullscreen={(idx) => {
-                            setViewerImages(post.mediaUrls);
-                            setViewerIndex(idx);
-                          }}
-                        />
-                      ) : post.mediaType === 'video' && post.mediaUrls[0] ? (
-                        <PostVideoPlayer src={post.mediaUrls[0]} />
-                      ) : null}
-
-                      {/* Details */}
-                      <div className="p-3.5 space-y-2.5">
-                        <div className="flex items-start justify-between gap-3">
-                          <h2 className="font-display text-base font-bold text-[#111111] dark:text-white leading-snug">
-                            {post.title}
-                          </h2>
-                          <span className="px-2.5 py-1 rounded-lg bg-[#6D28D9] text-white text-xs font-extrabold tabular-nums shrink-0">
-                            {post.priceLabel}
-                          </span>
-                        </div>
-
-                        <p className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] inline-flex items-center gap-1">
-                          <MapPin size={13} />
-                          <span>{post.location}</span>
-                        </p>
-
-                        <p className="text-sm text-[#111111] dark:text-white whitespace-pre-wrap break-words">
-                          {post.description}
-                        </p>
-
-                        {/* Action Bar */}
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EDE9FE] dark:border-[#2C2342]">
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleLike(post)}
-                              className={`min-h-[38px] px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
-                                post.likedByMe
-                                  ? 'text-red-600 bg-red-50 dark:bg-red-950/30'
-                                  : 'text-[#4B4458] dark:text-[#B8AECB] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36]'
-                              }`}
-                            >
-                              <Heart
-                                size={15}
-                                className={post.likedByMe ? 'fill-current' : ''}
-                              />
-                              <span className="tabular-nums">{post.likesCount}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setOpenCommentsPostId((cur) => (cur === post.id ? null : post.id))
-                              }
-                              className="min-h-[38px] px-2.5 rounded-lg text-xs font-bold text-[#4B4458] dark:text-[#B8AECB] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <MessageCircle size={15} />
-                              <span className="tabular-nums">{post.commentsCount}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleSave(post)}
-                              aria-label="Save post"
-                              className={`min-h-[38px] px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer ${
-                                post.savedByMe
-                                  ? 'text-[#6D28D9] dark:text-[#C4B5FD] bg-[#EDE9FE] dark:bg-[#2E2347]'
-                                  : 'text-[#4B4458] dark:text-[#B8AECB] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36]'
-                              }`}
-                            >
-                              <Bookmark
-                                size={15}
-                                className={post.savedByMe ? 'fill-current' : ''}
-                              />
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => void handleSharePost(post)}
-                              aria-label="Share post"
-                              className="min-h-[38px] px-2.5 rounded-lg text-xs font-bold text-[#4B4458] dark:text-[#B8AECB] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Share2 size={15} />
-                            </button>
-                          </div>
-
-                          <div className="flex items-center gap-2">
-                            {isOwn ? (
-                              <button
-                                type="button"
-                                disabled={boostBusyId === post.id || post.boostStatus === 'pending' || post.isFeatured}
-                                onClick={() => void handleBoostPost(post)}
-                                className="min-h-[38px] px-3 rounded-xl border border-[#6D28D9] text-[#6D28D9] dark:text-[#C4B5FD] text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                              >
-                                <Flame size={14} />
-                                <span>
-                                  {post.isFeatured
-                                    ? 'Featured Active'
-                                    : post.boostStatus === 'pending'
-                                      ? 'Boost Pending'
-                                      : 'Boost Post'}
-                                </span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openBookModal({
-                                    artistUserId: post.userId,
-                                    artistSummary: post.author,
-                                    stageName: post.author.fullName,
-                                    primarySkill: post.skill,
-                                    postId: post.id,
-                                    postTitle: post.title,
-                                  })
-                                }
-                                className="min-h-[38px] px-3.5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <Calendar size={14} />
-                                <span>Book Artist</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Comments Drawer */}
-                        {commentsOpen && (
-                          <div className="pt-2.5 border-t border-[#EDE9FE] dark:border-[#2C2342] space-y-2.5">
-                            {(post.comments || []).length === 0 ? (
-                              <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
-                                No comments yet. Ask about pricing or availability!
-                              </p>
-                            ) : (
-                              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                                {post.comments.map((cm) => (
-                                  <div
-                                    key={cm.id}
-                                    className="flex items-start gap-2 rounded-xl bg-white dark:bg-[#161221] p-2.5 border border-[#EDE9FE] dark:border-[#2C2342]"
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => onOpenProfile(cm.userId)}
-                                      className="shrink-0 cursor-pointer"
-                                    >
-                                      <Avatar
-                                        src={cm.author.profilePhoto}
-                                        alt={cm.author.fullName}
-                                        size="xs"
-                                      />
-                                    </button>
-                                    <div className="min-w-0 flex-1">
-                                      <button
-                                        type="button"
-                                        onClick={() => onOpenProfile(cm.userId)}
-                                        className="text-xs font-bold text-[#111111] dark:text-white hover:underline cursor-pointer"
-                                      >
-                                        {cm.author.fullName}
-                                      </button>
-                                      <p className="text-xs text-[#111111] dark:text-white break-words">
-                                        {cm.content}
-                                      </p>
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-
-                            <form
-                              onSubmit={(e) => void handleAddComment(post.id, e)}
-                              className="flex items-center gap-2"
-                            >
-                              <input
-                                type="text"
-                                value={commentDrafts[post.id] || ''}
-                                onChange={(e) =>
-                                  setCommentDrafts((prev) => ({
-                                    ...prev,
-                                    [post.id]: e.target.value,
-                                  }))
-                                }
-                                maxLength={500}
-                                placeholder="Write a comment..."
-                                className="flex-1 min-h-[42px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-base text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
-                              />
-                              <button
-                                type="submit"
-                                disabled={
-                                  commentSendingId === post.id ||
-                                  !(commentDrafts[post.id] || '').trim()
-                                }
-                                aria-label="Send comment"
-                                className="min-w-[44px] min-h-[42px] rounded-xl bg-[#6D28D9] disabled:opacity-50 text-white flex items-center justify-center cursor-pointer shrink-0"
-                              >
-                                <Send size={16} />
-                              </button>
-                            </form>
-                          </div>
-                        )}
-                      </div>
-                    </article>
-                  );
-                })
-              )}
-
-              {hasMore && (
-                <button
-                  type="button"
-                  disabled={loadingMore}
-                  onClick={() => void loadMorePosts()}
-                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold cursor-pointer"
-                >
-                  {loadingMore ? 'Loading more...' : 'Load More Works'}
-                </button>
-              )}
-            </div>
-          )}
-        </>
-      )}
-
-      {/* Manage Skills / Role Modal */}
-      {onboardingModalOpen && (
+      {/* =================================================================== */}
+      {/* SINGER PROFILE MODAL (When User Taps Any Singer)                    */}
+      {/* =================================================================== */}
+      {selectedSinger && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Manage Artist Skills and Role"
+          aria-label={`${selectedSinger.stageName} singer profile`}
         >
-          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-[#161221] rounded-t-2xl sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-lg font-bold text-[#111111] dark:text-white">
-                Artist Meet Profile & Skills
-              </h2>
+          <div className="w-full max-w-lg max-h-[92vh] overflow-y-auto bg-white dark:bg-[#161221] rounded-t-2xl sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4 box-border">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <Avatar
+                  src={selectedSinger.user.profilePhoto}
+                  alt={selectedSinger.stageName}
+                  size="xl"
+                />
+                <div className="min-w-0 space-y-1">
+                  <h2 className="font-display text-lg font-extrabold text-[#111111] dark:text-white truncate flex items-center gap-1.5">
+                    <span className="truncate">{selectedSinger.stageName}</span>
+                    {selectedSinger.user.isOwner && (
+                      <Crown size={15} className="text-[#6D28D9] shrink-0" />
+                    )}
+                  </h2>
+                  <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+                    {selectedSinger.user.fullName} · @{selectedSinger.user.nickname}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selectedSinger.genres.map((g) => (
+                      <span
+                        key={g}
+                        className="px-2 py-0.5 rounded-md bg-[#6D28D9] text-white text-[11px] font-bold"
+                      >
+                        {g} Singer
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
               <button
                 type="button"
-                onClick={() => setOnboardingModalOpen(false)}
-                aria-label="Close"
-                className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-[#4B4458] dark:text-[#B8AECB] cursor-pointer"
+                onClick={() => setSelectedSinger(null)}
+                aria-label="Close singer profile"
+                className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-[#4B4458] dark:text-[#B8AECB] shrink-0 cursor-pointer"
               >
                 <X size={20} />
               </button>
             </div>
 
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setObRole('artist')}
-                className={`flex-1 min-h-[42px] rounded-xl text-xs font-bold border cursor-pointer ${
-                  obRole === 'artist'
-                    ? 'bg-[#6D28D9] text-white border-[#6D28D9]'
-                    : 'border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white'
-                }`}
-              >
-                Artist
-              </button>
-              <button
-                type="button"
-                onClick={() => setObRole('non_artist')}
-                className={`flex-1 min-h-[42px] rounded-xl text-xs font-bold border cursor-pointer ${
-                  obRole === 'non_artist'
-                    ? 'bg-[#6D28D9] text-white border-[#6D28D9]'
-                    : 'border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white'
-                }`}
-              >
-                Non-Artist / Fan / Customer
-              </button>
+            {/* Key Info Strip: Vocal Range, Location, Available for Collab */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="rounded-xl bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#EDE9FE] dark:border-[#2C2342] p-2.5">
+                <p className="text-[10px] font-bold uppercase text-[#6D28D9] dark:text-[#C4B5FD]">
+                  Vocal Range / Type
+                </p>
+                <p className="text-xs font-extrabold text-[#111111] dark:text-white mt-0.5">
+                  {selectedSinger.vocalType}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#EDE9FE] dark:border-[#2C2342] p-2.5">
+                <p className="text-[10px] font-bold uppercase text-[#6D28D9] dark:text-[#C4B5FD]">
+                  Location
+                </p>
+                <p className="text-xs font-extrabold text-[#111111] dark:text-white mt-0.5 truncate">
+                  {selectedSinger.location}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#EDE9FE] dark:border-[#2C2342] p-2.5">
+                <p className="text-[10px] font-bold uppercase text-[#6D28D9] dark:text-[#C4B5FD]">
+                  Available for Collab
+                </p>
+                {selectedSinger.userId === currentUser.id ? (
+                  <button
+                    type="button"
+                    disabled={collabToggleBusy}
+                    onClick={() => void handleToggleMyCollabAvailability()}
+                    className={`mt-0.5 px-2 py-0.5 rounded text-xs font-extrabold cursor-pointer ${
+                      selectedSinger.availableForCollab
+                        ? 'bg-green-100 text-green-800 dark:bg-green-950/60 dark:text-green-300'
+                        : 'bg-zinc-200 text-zinc-700 dark:bg-[#2C2342] dark:text-zinc-300'
+                    }`}
+                  >
+                    {selectedSinger.availableForCollab ? 'Yes (Tap to toggle)' : 'No (Tap to toggle)'}
+                  </button>
+                ) : (
+                  <p
+                    className={`text-xs font-extrabold mt-0.5 ${
+                      selectedSinger.availableForCollab
+                        ? 'text-green-700 dark:text-green-300'
+                        : 'text-[#4B4458] dark:text-[#B8AECB]'
+                    }`}
+                  >
+                    {selectedSinger.availableForCollab ? 'Yes' : 'No'}
+                  </p>
+                )}
+              </div>
             </div>
 
-            {obRole === 'artist' && (
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                    Main Art / Skill (Select One)
-                  </label>
-                  <select
-                    value={obSkillChoice}
-                    onChange={(e) => setObSkillChoice(e.target.value)}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
+            {/* About / Bio */}
+            <div className="space-y-1">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#5B21B6] dark:text-[#C4B5FD]">
+                About
+              </h3>
+              <p className="text-sm text-[#111111] dark:text-zinc-200 whitespace-pre-wrap break-words leading-relaxed">
+                {selectedSinger.bio}
+              </p>
+            </div>
+
+            {/* Action Buttons: Follow, Message, Request Collab */}
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedSinger.userId !== currentUser.id ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={Boolean(followBusyIds[selectedSinger.userId])}
+                    onClick={() => void handleFollowToggle(selectedSinger)}
+                    className={`flex-1 min-h-[42px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                      selectedSinger.isFollowing
+                        ? 'bg-[#6D28D9] text-white'
+                        : 'border border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white'
+                    }`}
                   >
-                    {ARTIST_SKILLS.map((sk) => (
-                      <option key={sk} value={sk}>
-                        {sk}
-                      </option>
-                    ))}
-                    <option value={OTHER_SKILL_VALUE}>Other - Type Your Own</option>
-                  </select>
+                    {selectedSinger.isFollowing ? <UserCheck size={15} /> : <UserPlus size={15} />}
+                    <span>
+                      {selectedSinger.isFollowing ? 'Following' : 'Follow'} ({selectedSinger.followersCount})
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetUser = selectedSinger.user;
+                      setSelectedSinger(null);
+                      onOpenChat(targetUser);
+                    }}
+                    className="flex-1 min-h-[42px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <MessageCircle size={15} />
+                    <span>Message</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!selectedSinger.availableForCollab}
+                    onClick={() => openCollabModal(selectedSinger)}
+                    className="w-full sm:w-auto flex-1 min-h-[42px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-45 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Mic size={15} />
+                    <span>
+                      {selectedSinger.availableForCollab ? 'Request Collab' : 'Not Available for Collab'}
+                    </span>
+                  </button>
+                </>
+              ) : (
+                <div className="w-full flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openAddMediaModal('song')}
+                    className="flex-1 min-h-[42px] rounded-xl bg-[#6D28D9] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus size={15} />
+                    <span>Upload Song</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAddMediaModal('video')}
+                    className="flex-1 min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Video size={15} />
+                    <span>Upload Singing Video</span>
+                  </button>
                 </div>
+              )}
+            </div>
 
-                {obSkillChoice === OTHER_SKILL_VALUE && (
-                  <input
-                    type="text"
-                    value={obCustomSkill}
-                    onChange={(e) => setObCustomSkill(e.target.value)}
-                    maxLength={60}
-                    placeholder="Type your custom main skill..."
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-                  />
+            {/* Songs List */}
+            <div className="space-y-2 pt-1 border-t border-[#EDE9FE] dark:border-[#2C2342]">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#5B21B6] dark:text-[#C4B5FD]">
+                Songs & Voice Samples ({selectedSinger.songs.length})
+              </h3>
+              <div className="space-y-2">
+                {selectedSinger.songs.map((song) =>
+                  renderSongRow(
+                    `profile-${selectedSinger.userId}-${song.id}`,
+                    song,
+                    selectedSinger.userId === currentUser.id,
+                  ),
                 )}
+              </div>
+            </div>
 
-                {/* Add Extra Skills */}
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-bold text-[#111111] dark:text-white">
-                    Add Extra Skills (Optional)
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={obExtraInput}
-                      onChange={(e) => setObExtraInput(e.target.value)}
-                      maxLength={60}
-                      placeholder="e.g. Video Editor, Lash Tech..."
-                      className="flex-1 min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={addExtraSkillChip}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-bold cursor-pointer"
+            {/* Videos of them singing (if any) */}
+            {selectedSinger.videos && selectedSinger.videos.length > 0 && (
+              <div className="space-y-2 pt-1 border-t border-[#EDE9FE] dark:border-[#2C2342]">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#5B21B6] dark:text-[#C4B5FD]">
+                  Singing Videos ({selectedSinger.videos.length})
+                </h3>
+                <div className="space-y-3">
+                  {selectedSinger.videos.map((vid) => (
+                    <div
+                      key={vid.id}
+                      className="rounded-xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-2.5 space-y-2"
                     >
-                      Add
-                    </button>
-                  </div>
-                  {obExtraSkills.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {obExtraSkills.map((sk) => (
-                        <span
-                          key={sk}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-semibold"
-                        >
-                          <span>{sk}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                          {vid.title}
+                        </p>
+                        {selectedSinger.userId === currentUser.id && (
                           <button
                             type="button"
-                            onClick={() =>
-                              setObExtraSkills((prev) => prev.filter((item) => item !== sk))
-                            }
-                            aria-label={`Remove ${sk}`}
-                            className="cursor-pointer"
+                            disabled={deletingMediaId === vid.id}
+                            onClick={() => void handleDeleteMyMedia(vid.id)}
+                            className="text-xs font-bold text-red-600 cursor-pointer"
                           >
-                            <X size={13} />
+                            Remove
                           </button>
-                        </span>
-                      ))}
+                        )}
+                      </div>
+                      <PostVideoPlayer src={vid.videoUrl} />
                     </div>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                      Stage / Brand Name
-                    </label>
-                    <input
-                      type="text"
-                      value={obStageName}
-                      onChange={(e) => setObStageName(e.target.value)}
-                      maxLength={80}
-                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                      Location
-                    </label>
-                    <input
-                      type="text"
-                      value={obLocation}
-                      onChange={(e) => setObLocation(e.target.value)}
-                      maxLength={120}
-                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-                    />
-                  </div>
+                  ))}
                 </div>
               </div>
             )}
 
-            {obError && (
-              <p role="alert" className="text-xs font-bold text-red-600">
-                {obError}
-              </p>
-            )}
-
             <button
               type="button"
-              disabled={obSaving}
-              onClick={() => void submitOnboarding()}
-              className="w-full min-h-[46px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
+              onClick={() => {
+                const uid = selectedSinger.userId;
+                setSelectedSinger(null);
+                onOpenProfile(uid);
+              }}
+              className="w-full min-h-[40px] rounded-xl bg-[#F5F2FF] dark:bg-[#231B36] text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
             >
-              {obSaving ? 'Saving...' : 'Save Role & Skills'}
+              Open Full Campus Profile
             </button>
           </div>
         </div>
       )}
 
-      {/* Post Artist Work Modal */}
-      {composerOpen && (
+      {/* =================================================================== */}
+      {/* JOIN AS A SINGER MODAL                                              */}
+      {/* =================================================================== */}
+      {joinOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Post Artist Work"
+          aria-label="Join as a Singer"
         >
-          <form
-            onSubmit={(e) => void handleSubmitWorkPost(e)}
-            className="w-full max-w-lg max-h-[92vh] overflow-y-auto bg-white dark:bg-[#161221] rounded-t-2xl sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4"
-          >
-            <div className="flex items-center justify-between">
+          <div className="w-full max-w-lg max-h-[92vh] overflow-y-auto bg-white dark:bg-[#161221] rounded-t-2xl sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4 box-border">
+            <div className="flex items-center justify-between gap-2">
               <div>
-                <h2 className="font-display text-lg font-bold text-[#111111] dark:text-white">
-                  Post Artist Work
+                <h2 className="font-display text-lg font-extrabold text-[#111111] dark:text-white">
+                  Join as a Singer
                 </h2>
-                {onboarding && (
-                  <p className="text-[11px] font-semibold text-[#6D28D9] dark:text-[#C4B5FD]">
-                    {onboarding.monthlyPostCount}/{onboarding.freeMonthlyLimit} free posts used this
-                    month
-                  </p>
-                )}
+                <p className="text-xs text-[#5B21B6] dark:text-[#C4B5FD]">
+                  Singers Only · Admin approval required before going live
+                </p>
               </div>
               <button
                 type="button"
-                onClick={() => setComposerOpen(false)}
-                aria-label="Close composer"
+                onClick={() => {
+                  if (isRecording) stopVoiceRecording();
+                  setJoinOpen(false);
+                }}
+                aria-label="Close Join as a Singer"
                 className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-[#4B4458] dark:text-[#B8AECB] cursor-pointer"
               >
                 <X size={20} />
               </button>
             </div>
 
-            {/* Photo or Video Switch */}
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setPostMediaType('photo')}
-                className={`flex-1 min-h-[42px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 border cursor-pointer ${
-                  postMediaType === 'photo'
-                    ? 'bg-[#6D28D9] text-white border-[#6D28D9]'
-                    : 'border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white'
-                }`}
-              >
-                <Camera size={15} />
-                <span>Photos (1–5)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPostMediaType('video')}
-                className={`flex-1 min-h-[42px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 border cursor-pointer ${
-                  postMediaType === 'video'
-                    ? 'bg-[#6D28D9] text-white border-[#6D28D9]'
-                    : 'border-[#DDD6FE] dark:border-[#34294D] text-[#111111] dark:text-white'
-                }`}
-              >
-                <Video size={15} />
-                <span>Short Video (1–30s)</span>
-              </button>
+            <div className="rounded-xl bg-[#F5F2FF] dark:bg-[#231B36] border border-[#DDD6FE] dark:border-[#34294D] p-3 text-xs text-[#4B4458] dark:text-[#C4B5FD]">
+              Artist Meet is strictly for singers. Painters, dancers, designers, and other non-singers cannot join here. You must upload or record a sample song / voice note to prove you sing.
             </div>
 
-            {postMediaType === 'photo' ? (
-              <div className="space-y-2">
-                <input
-                  ref={photoInputRef}
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  onChange={(e) => void handlePhotosSelected(e)}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={() => photoInputRef.current?.click()}
-                  className="w-full min-h-[44px] rounded-xl border-2 border-dashed border-[#DDD6FE] dark:border-[#34294D] text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
-                >
-                  {photoFiles.length > 0
-                    ? `${photoFiles.length}/5 photos selected · Tap to add more`
-                    : 'Tap to upload 1–5 photos of your work'}
-                </button>
-                {photoPreviews.length > 0 && (
-                  <div className="grid grid-cols-3 gap-2">
-                    {photoPreviews.map((src, idx) => (
-                      <div key={src} className="relative rounded-xl overflow-hidden h-24 bg-black/5">
-                        <img src={src} alt={`Work ${idx + 1}`} className="w-full h-full object-cover" />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            URL.revokeObjectURL(src);
-                            setPhotoFiles((prev) => prev.filter((_, i) => i !== idx));
-                            setPhotoPreviews((prev) => prev.filter((_, i) => i !== idx));
-                          }}
-                          aria-label="Remove photo"
-                          className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/70 text-white flex items-center justify-center cursor-pointer"
-                        >
-                          <X size={13} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <input
-                  ref={videoInputRef}
-                  type="file"
-                  accept="video/*"
-                  onChange={(e) => void handleVideoSelected(e)}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={() => videoInputRef.current?.click()}
-                  className="w-full min-h-[44px] rounded-xl border-2 border-dashed border-[#DDD6FE] dark:border-[#34294D] text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
-                >
-                  {videoFile
-                    ? `${videoFile.name} (${formatVideoDuration(videoDuration)})`
-                    : 'Tap to select 1 short video (1s to 30s)'}
-                </button>
-                {videoPreviewUrl && (
-                  <video
-                    src={videoPreviewUrl}
-                    controls
-                    playsInline
-                    className="w-full max-h-48 rounded-xl bg-black"
-                  />
-                )}
-              </div>
-            )}
-
-            <div>
-              <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                Work Title
-              </label>
-              <input
-                type="text"
-                value={postTitle}
-                onChange={(e) => setPostTitle(e.target.value)}
-                maxLength={100}
-                placeholder="e.g. Soft Bridal Glam Makeup"
-                className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <form onSubmit={(e) => void handleSubmitJoin(e)} className="space-y-3.5">
+              {/* 1. Stage Name */}
               <div>
                 <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                  Skill Category
-                </label>
-                <select
-                  value={postSkill}
-                  onChange={(e) => setPostSkill(e.target.value)}
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-                >
-                  {artistSkillOptionsForComposer.map((sk) => (
-                    <option key={sk} value={sk}>
-                      {sk}
-                    </option>
-                  ))}
-                  <option value={OTHER_SKILL_VALUE}>Other - Type Your Own</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                  Price (₦)
-                </label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  min={0}
-                  value={postPriceNgn}
-                  onChange={(e) => setPostPriceNgn(e.target.value)}
-                  placeholder="e.g. 10000"
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-                />
-              </div>
-            </div>
-
-            {postSkill === OTHER_SKILL_VALUE && (
-              <input
-                type="text"
-                value={postCustomSkill}
-                onChange={(e) => setPostCustomSkill(e.target.value)}
-                maxLength={60}
-                placeholder="Type custom skill..."
-                className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-              />
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                  Price Label (Optional)
+                  Stage Name
                 </label>
                 <input
                   type="text"
-                  value={postPriceLabel}
-                  onChange={(e) => setPostPriceLabel(e.target.value)}
-                  maxLength={50}
-                  placeholder="e.g. From ₦10,000"
+                  value={stageName}
+                  onChange={(e) => setStageName(e.target.value)}
+                  maxLength={80}
+                  placeholder="e.g. Lil Praise, Starboy Ken"
                   className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
                 />
               </div>
+
+              {/* 2. Genre (Multi-select) */}
+              <div>
+                <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1.5">
+                  Genre (Select one or more)
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {SINGER_GENRES.map((genre) => {
+                    const checked = selectedGenres.includes(genre);
+                    return (
+                      <button
+                        key={genre}
+                        type="button"
+                        onClick={() => toggleJoinGenre(genre)}
+                        className={`min-h-[36px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                          checked
+                            ? 'bg-[#6D28D9] text-white'
+                            : 'bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#DDD6FE] dark:border-[#34294D] text-[#4B4458] dark:text-[#C4B5FD]'
+                        }`}
+                      >
+                        {checked && <Check size={12} />}
+                        <span>{genre}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 3. Vocal Type */}
+              <div>
+                <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
+                  Vocal Type
+                </label>
+                <select
+                  value={vocalType}
+                  onChange={(e) => setVocalType(e.target.value)}
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
+                >
+                  {SINGER_VOCAL_TYPES.map((vt) => (
+                    <option key={vt} value={vt}>
+                      {vt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* 4. Location */}
               <div>
                 <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
                   Location
                 </label>
                 <input
                   type="text"
-                  value={postLocation}
-                  onChange={(e) => setPostLocation(e.target.value)}
+                  value={location}
+                  onChange={(e) => setLocation(e.target.value)}
                   maxLength={120}
-                  placeholder="e.g. Kenpoly Gate"
+                  placeholder="e.g. Port Harcourt, Kenpoly Gate"
                   className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
                 />
+                <div className="flex flex-wrap gap-1 mt-1.5">
+                  {['Port Harcourt', BORI_LOCATIONS[1], BORI_LOCATIONS[5]].map((loc) => (
+                    <button
+                      key={loc}
+                      type="button"
+                      onClick={() => setLocation(loc)}
+                      className="px-2 py-1 rounded-lg bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#EDE9FE] dark:border-[#2C2342] text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
+                    >
+                      {loc}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
 
-            <div>
-              <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                Description
-              </label>
-              <textarea
-                rows={3}
-                value={postDescription}
-                onChange={(e) => setPostDescription(e.target.value)}
-                maxLength={1500}
-                placeholder="Describe what is included, turnaround time, or booking availability..."
-                className="w-full p-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-              />
-            </div>
-
-            {composerSaving && (
-              <div className="space-y-1">
-                <progress
-                  value={uploadPercent}
-                  max={100}
-                  aria-label="Upload progress"
-                  className="w-full h-2 rounded-full overflow-hidden accent-[#6D28D9]"
+              {/* 5. Short Bio */}
+              <div>
+                <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
+                  Short Bio
+                </label>
+                <textarea
+                  rows={3}
+                  value={bio}
+                  onChange={(e) => setBio(e.target.value)}
+                  maxLength={500}
+                  placeholder="e.g. I sing Afrobeats and Gospel acoustic covers around campus..."
+                  className="w-full p-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
                 />
-                <p className="text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] text-right tabular-nums">
-                  Uploading {uploadPercent}%
-                </p>
               </div>
-            )}
 
-            {composerError && (
-              <p role="alert" className="text-xs font-bold text-red-600">
-                {composerError}
-              </p>
-            )}
+              {/* 6. Upload Sample Song / Voice Note (REQUIRED) */}
+              <div className="rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-2.5">
+                <div>
+                  <p className="text-xs font-extrabold text-[#111111] dark:text-white">
+                    Sample Song or Voice Note (Required)
+                  </p>
+                  <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
+                    Upload an audio track or record up to 30 seconds of you singing.
+                  </p>
+                </div>
 
-            <button
-              type="submit"
-              disabled={composerSaving}
-              className="w-full min-h-[48px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
-            >
-              {composerSaving ? 'Publishing Work...' : 'Publish Work Post'}
-            </button>
-          </form>
-        </div>
-      )}
+                <input
+                  type="text"
+                  value={sampleTitle}
+                  onChange={(e) => setSampleTitle(e.target.value)}
+                  maxLength={80}
+                  placeholder="Sample song title (optional)"
+                  className="w-full min-h-[42px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-base text-[#111111] dark:text-white"
+                />
 
-      {/* Upgrade to Post More Modal */}
-      {upgradePromptOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Free monthly limit reached"
-        >
-          <div className="w-full max-w-sm bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-3 text-center">
-            <div className="w-12 h-12 rounded-2xl bg-[#EDE9FE] dark:bg-[#2E2347] text-[#6D28D9] dark:text-[#C4B5FD] flex items-center justify-center mx-auto">
-              <Sparkles size={22} />
-            </div>
-            <h2 className="font-display text-lg font-bold text-[#111111] dark:text-white">
-              Upgrade to post more
-            </h2>
-            <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
-              You have used your {onboarding?.freeMonthlyLimit ?? 3} free Artist Meet posts for
-              this month. Payment coming soon. Contact Admin to activate extra post slots or Boost.
-            </p>
-            <button
-              type="button"
-              onClick={() => setUpgradePromptOpen(false)}
-              className="w-full min-h-[44px] rounded-xl bg-[#6D28D9] text-white text-sm font-bold cursor-pointer"
-            >
-              Okay
-            </button>
+                <input
+                  ref={sampleFileInputRef}
+                  type="file"
+                  accept="audio/*"
+                  onChange={handleSelectSampleAudio}
+                  className="hidden"
+                />
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => sampleFileInputRef.current?.click()}
+                    className="flex-1 min-h-[42px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload size={15} />
+                    <span>Upload Audio</span>
+                  </button>
+
+                  {isRecording ? (
+                    <button
+                      type="button"
+                      onClick={stopVoiceRecording}
+                      className="flex-1 min-h-[42px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Square size={14} />
+                      <span>Stop ({formatTimer(recordSeconds)} / 0:30)</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void startVoiceRecording()}
+                      className="flex-1 min-h-[42px] px-3 rounded-xl bg-[#EDE9FE] dark:bg-[#2E2347] text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Mic size={15} />
+                      <span>Record Voice</span>
+                    </button>
+                  )}
+                </div>
+
+                {sampleAudioFile && samplePreviewUrl && (
+                  <div className="rounded-xl bg-white dark:bg-[#161221] border border-[#EDE9FE] dark:border-[#2C2342] p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-green-700 dark:text-green-300 truncate">
+                        Attached: {sampleAudioFile.name}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSampleAudioFile(null);
+                          if (samplePreviewUrl) URL.revokeObjectURL(samplePreviewUrl);
+                          setSamplePreviewUrl(null);
+                        }}
+                        className="text-xs font-bold text-red-600 cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    <audio controls src={samplePreviewUrl} className="w-full h-9" />
+                  </div>
+                )}
+              </div>
+
+              {/* 7. Available for Collab? Yes / No */}
+              <div>
+                <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1.5">
+                  Available for Collab?
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAvailableForCollab(true)}
+                    className={`min-h-[42px] rounded-xl text-xs font-bold cursor-pointer ${
+                      availableForCollab
+                        ? 'bg-[#6D28D9] text-white'
+                        : 'border border-[#DDD6FE] dark:border-[#34294D] text-[#4B4458] dark:text-[#C4B5FD]'
+                    }`}
+                  >
+                    Yes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAvailableForCollab(false)}
+                    className={`min-h-[42px] rounded-xl text-xs font-bold cursor-pointer ${
+                      !availableForCollab
+                        ? 'bg-[#6D28D9] text-white'
+                        : 'border border-[#DDD6FE] dark:border-[#34294D] text-[#4B4458] dark:text-[#C4B5FD]'
+                    }`}
+                  >
+                    No
+                  </button>
+                </div>
+              </div>
+
+              {joinError && (
+                <p role="alert" className="text-xs font-bold text-red-600">
+                  {joinError}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={joinSubmitting || isRecording}
+                className="w-full min-h-[48px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
+              >
+                {joinSubmitting ? 'Uploading & Submitting...' : 'Submit Singer Application'}
+              </button>
+            </form>
           </div>
         </div>
       )}
 
-      {/* Delete Work Confirmation Modal */}
-      {deleteTargetPost && (
+      {/* =================================================================== */}
+      {/* UPLOAD ADDITIONAL SONG OR SINGING VIDEO MODAL (Approved Singers)    */}
+      {/* =================================================================== */}
+      {addMediaOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Delete work post confirmation"
-        >
-          <div className="w-full max-w-sm bg-white dark:bg-[#161221] rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4">
-            <h2 className="font-display text-base font-bold text-[#111111] dark:text-white">
-              Are you sure you want to delete this post?
-            </h2>
-            <p className="text-xs text-[#4B4458] dark:text-[#B8AECB]">
-              &ldquo;{deleteTargetPost.title}&rdquo; and its media will be removed permanently.
-            </p>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={deletingPost}
-                onClick={() => setDeleteTargetPost(null)}
-                className="flex-1 min-h-[42px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-xs font-bold text-[#111111] dark:text-white cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={deletingPost}
-                onClick={() => void confirmDeletePost()}
-                className="flex-1 min-h-[42px] rounded-xl bg-red-600 text-white text-xs font-bold cursor-pointer"
-              >
-                {deletingPost ? 'Deleting...' : 'Yes'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Book Artist Modal */}
-      {bookTarget && (
-        <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Book Artist"
+          aria-label="Upload song or singing video"
         >
           <div className="w-full max-w-md bg-white dark:bg-[#161221] rounded-t-2xl sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <div className="min-w-0">
-                <h2 className="font-display text-lg font-bold text-[#111111] dark:text-white truncate">
-                  Book {bookTarget.stageName}
-                </h2>
-                <p className="text-xs text-[#6D28D9] dark:text-[#C4B5FD] truncate">
-                  {bookTarget.primarySkill} · Sends directly to Artist DM
-                </p>
-              </div>
+              <h2 className="font-display text-base font-extrabold text-[#111111] dark:text-white">
+                {addMediaKind === 'video' ? 'Upload Singing Video (Max 30s)' : 'Upload Song'}
+              </h2>
               <button
                 type="button"
-                onClick={() => setBookTarget(null)}
+                onClick={() => setAddMediaOpen(false)}
                 aria-label="Close"
                 className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-[#4B4458] dark:text-[#B8AECB] cursor-pointer"
               >
@@ -2283,21 +1965,121 @@ export function ArtistMeetPage({
               </button>
             </div>
 
-            {bookSentArtist ? (
+            <form onSubmit={(e) => void handleSubmitAddMedia(e)} className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
+                  Title
+                </label>
+                <input
+                  type="text"
+                  value={addMediaTitle}
+                  onChange={(e) => setAddMediaTitle(e.target.value)}
+                  maxLength={80}
+                  placeholder={addMediaKind === 'video' ? 'e.g. Live Acoustic Freestyle' : 'e.g. Campus Anthem'}
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
+                />
+              </div>
+
+              <input
+                ref={addMediaInputRef}
+                type="file"
+                accept={addMediaKind === 'video' ? 'video/*' : 'audio/*'}
+                onChange={(e) => void handleSelectAddMediaFile(e)}
+                className="hidden"
+              />
+
+              <button
+                type="button"
+                onClick={() => addMediaInputRef.current?.click()}
+                className="w-full min-h-[48px] px-3 rounded-xl border border-dashed border-[#6D28D9] bg-[#FAF8FF] dark:bg-[#1B1529] text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Upload size={16} />
+                <span>
+                  {addMediaFile
+                    ? `Selected: ${addMediaFile.name}`
+                    : addMediaKind === 'video'
+                      ? 'Choose Singing Video (MP4/MOV, max 30s)'
+                      : 'Choose Song File (MP3/M4A/WAV)'}
+                </span>
+              </button>
+
+              {addMediaSaving && (
+                <div className="space-y-1">
+                  <progress
+                    value={addMediaPercent}
+                    max={100}
+                    className="w-full h-2 rounded-full overflow-hidden accent-[#6D28D9]"
+                  />
+                  <p className="text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] text-right tabular-nums">
+                    Uploading {addMediaPercent}%
+                  </p>
+                </div>
+              )}
+
+              {addMediaError && (
+                <p role="alert" className="text-xs font-bold text-red-600">
+                  {addMediaError}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={addMediaSaving}
+                className="w-full min-h-[46px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
+              >
+                {addMediaSaving ? 'Uploading...' : 'Publish to Singer Profile'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* REQUEST COLLAB MODAL                                                */}
+      {/* =================================================================== */}
+      {collabTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Request Collab"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-[#161221] rounded-t-2xl sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="font-display text-lg font-extrabold text-[#111111] dark:text-white truncate">
+                  Collab with {collabTarget.stageName}
+                </h2>
+                <p className="text-xs text-[#6D28D9] dark:text-[#C4B5FD] truncate">
+                  {collabTarget.genres.join(', ')} · Sends directly to DM
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCollabTarget(null)}
+                aria-label="Close"
+                className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-[#4B4458] dark:text-[#B8AECB] cursor-pointer"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {collabSentUser ? (
               <div className="space-y-4 py-2 text-center">
                 <div className="w-12 h-12 rounded-2xl bg-green-100 text-green-700 flex items-center justify-center mx-auto">
                   <Check size={24} />
                 </div>
                 <p className="text-sm font-bold text-[#111111] dark:text-white">
-                  Booking details sent to {bookSentArtist.fullName}&apos;s DM!
+                  Collab request sent to {collabSentUser.fullName}&apos;s DM!
                 </p>
                 <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={() => {
-                      const target = bookSentArtist;
-                      setBookTarget(null);
-                      onOpenChat(target);
+                      const partner = collabSentUser;
+                      setCollabTarget(null);
+                      setSelectedSinger(null);
+                      onOpenChat(partner);
                     }}
                     className="flex-1 min-h-[44px] rounded-xl bg-[#6D28D9] text-white text-xs font-bold cursor-pointer"
                   >
@@ -2305,7 +2087,7 @@ export function ArtistMeetPage({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setBookTarget(null)}
+                    onClick={() => setCollabTarget(null)}
                     className="flex-1 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-xs font-bold text-[#111111] dark:text-white cursor-pointer"
                   >
                     Done
@@ -2313,84 +2095,53 @@ export function ArtistMeetPage({
                 </div>
               </div>
             ) : (
-              <form onSubmit={(e) => void handleSubmitBooking(e)} className="space-y-3">
+              <form onSubmit={(e) => void handleSubmitCollab(e)} className="space-y-3">
                 <div>
                   <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                    Your Name
+                    Song / Collab Idea
                   </label>
                   <input
                     type="text"
-                    value={bookName}
-                    onChange={(e) => setBookName(e.target.value)}
-                    maxLength={100}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                    Date
-                  </label>
-                  <input
-                    type="date"
-                    value={bookDate}
-                    onChange={(e) => setBookDate(e.target.value)}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                    Service
-                  </label>
-                  <input
-                    type="text"
-                    value={bookService}
-                    onChange={(e) => setBookService(e.target.value)}
+                    value={collabSongIdea}
+                    onChange={(e) => setCollabSongIdea(e.target.value)}
                     maxLength={140}
-                    placeholder="e.g. Makeup for Matriculation"
+                    placeholder="e.g. Afrobeats chorus feature or Gospel duet"
                     className="w-full min-h-[44px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-[#111111] dark:text-white mb-1">
-                    Extra Details (Optional)
+                    Message / Details
                   </label>
                   <textarea
-                    rows={2}
-                    value={bookNote}
-                    onChange={(e) => setBookNote(e.target.value)}
+                    rows={3}
+                    value={collabMessage}
+                    onChange={(e) => setCollabMessage(e.target.value)}
                     maxLength={500}
-                    placeholder="Location, time, or budget..."
+                    placeholder="Share your vocal style, studio plan, or schedule..."
                     className="w-full p-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#1B1529] text-base text-[#111111] dark:text-white"
                   />
                 </div>
 
-                {bookError && (
+                {collabError && (
                   <p role="alert" className="text-xs font-bold text-red-600">
-                    {bookError}
+                    {collabError}
                   </p>
                 )}
 
                 <button
                   type="submit"
-                  disabled={bookSubmitting}
+                  disabled={collabSubmitting}
                   className="w-full min-h-[46px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
                 >
-                  {bookSubmitting ? 'Sending Booking...' : 'Send Booking via DM'}
+                  {collabSubmitting ? 'Sending Collab Request...' : 'Send Collab Request'}
                 </button>
               </form>
             )}
           </div>
         </div>
       )}
-
-      <FullscreenMediaModal
-        images={viewerImages}
-        initialIndex={viewerIndex}
-        onClose={() => setViewerImages(null)}
-      />
     </section>
   );
 }

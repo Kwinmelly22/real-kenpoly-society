@@ -172,38 +172,45 @@ export function HomePage({
     return () => window.clearTimeout(t);
   }, [toastMessage]);
 
-  const fetchUnreadCounts = useCallback(async () => {
-    try {
-      const [notifRes, msgRes] = await Promise.all([
-        fetchWithTimeout(
-          '/api/notifications/unread-count',
-          { headers: { Authorization: `Bearer ${token}` } },
-          DEFAULT_FETCH_TIMEOUT_MS,
-        ),
-        fetchWithTimeout(
-          '/api/messages/unread-count',
-          { headers: { Authorization: `Bearer ${token}` } },
-          DEFAULT_FETCH_TIMEOUT_MS,
-        ),
-      ]);
-
-      if (notifRes.ok) {
-        const notifData = await notifRes.json().catch(() => ({ count: 0 }));
-        if (typeof notifData.count === 'number') {
-          setUnreadNotifications(notifData.count);
-        }
+  const fetchUnreadCounts = useCallback(
+    async (optimisticUnreadMessages?: number, skipFetch = false) => {
+      if (typeof optimisticUnreadMessages === 'number') {
+        setUnreadMessages(Math.max(0, optimisticUnreadMessages));
       }
+      if (skipFetch) return;
+      try {
+        const [notifRes, msgRes] = await Promise.all([
+          fetchWithTimeout(
+            '/api/notifications/unread-count',
+            { headers: { Authorization: `Bearer ${token}` } },
+            DEFAULT_FETCH_TIMEOUT_MS,
+          ),
+          fetchWithTimeout(
+            '/api/messages/unread-count',
+            { headers: { Authorization: `Bearer ${token}` } },
+            DEFAULT_FETCH_TIMEOUT_MS,
+          ),
+        ]);
 
-      if (msgRes.ok) {
-        const msgData = await msgRes.json().catch(() => ({ count: 0 }));
-        if (typeof msgData.count === 'number') {
-          setUnreadMessages(msgData.count);
+        if (notifRes.ok) {
+          const notifData = await notifRes.json().catch(() => ({ count: 0 }));
+          if (typeof notifData.count === 'number') {
+            setUnreadNotifications(notifData.count);
+          }
         }
+
+        if (msgRes.ok) {
+          const msgData = await msgRes.json().catch(() => ({ count: 0 }));
+          if (typeof msgData.count === 'number') {
+            setUnreadMessages(msgData.count);
+          }
+        }
+      } catch {
+        // Ignore transient network errors during background poll
       }
-    } catch {
-      // Ignore transient network errors during background poll
-    }
-  }, [token]);
+    },
+    [token],
+  );
 
   useEffect(() => {
     // Only poll unread counts while on top-level tabs and visible
@@ -588,6 +595,7 @@ export function HomePage({
     resetLegalUrlIfNeeded();
     setActiveTab(tab);
     setSubViewStack([]);
+    void fetchUnreadCounts();
   }
 
   function pushSubView(view: Exclude<SubView, null>) {
@@ -645,6 +653,7 @@ export function HomePage({
 
   function popSubView() {
     setSubViewStack((prev) => {
+      const leaving = prev[prev.length - 1];
       const next = prev.slice(0, -1);
       const nextTop = next[next.length - 1];
       if (nextTop?.type === 'legal') {
@@ -654,6 +663,9 @@ export function HomePage({
         }
       } else if (getLegalPageFromPath(window.location.pathname) !== null) {
         window.history.pushState(null, '', '/');
+      }
+      if (leaving?.type === 'chat') {
+        void fetchUnreadCounts();
       }
       return next;
     });

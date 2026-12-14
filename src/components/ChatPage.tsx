@@ -79,7 +79,15 @@ interface ChatPageProps {
   onBack: () => void;
   onOpenProfile: (userId: string) => void;
   onOpenMarketItem?: (itemId: string) => void;
-  onUnreadMessagesChanged?: () => void;
+  onUnreadMessagesChanged?: (optimisticUnreadMessages?: number, skipFetch?: boolean) => void;
+}
+
+function sanitizeThreadsForUser(list: ChatThread[], myUserId: string): ChatThread[] {
+  return list.map((t) =>
+    t.lastMessage?.senderId === myUserId && t.unreadCount !== 0
+      ? { ...t, unreadCount: 0 }
+      : t,
+  );
 }
 
 function formatThreadPreview(message: ChatMessage, currentUserId: string): string {
@@ -336,6 +344,8 @@ export function ChatPage({
   const [editMsgBusy, setEditMsgBusy] = useState(false);
   const [confirmDeleteMsg, setConfirmDeleteMsg] = useState<ChatMessage | null>(null);
   const [deleteMsgBusy, setDeleteMsgBusy] = useState(false);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+  const [markAllReadNotice, setMarkAllReadNotice] = useState('');
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
@@ -392,6 +402,12 @@ export function ChatPage({
     return `${pair[0]}__${pair[1]}`;
   }, [inDirectChat, activePartnerId, currentUser.id]);
 
+  useEffect(() => {
+    if (!markAllReadNotice) return;
+    const t = window.setTimeout(() => setMarkAllReadNotice(''), 2500);
+    return () => window.clearTimeout(t);
+  }, [markAllReadNotice]);
+
   const loadThreads = useCallback(
     async (offset = 0) => {
       if (offset === 0 && isFetchingThreadsRef.current) return;
@@ -401,9 +417,12 @@ export function ChatPage({
         const cached = await loadCachedThreads<ChatThread>(currentUser.id).catch(() => null);
         if (cached?.threads) {
           hasCached = true;
-          setThreads(cached.threads);
+          // Auto-fix on open: if lastMessage.senderId == my_id, force unread = 0
+          const sanitizedCached = sanitizeThreadsForUser(cached.threads, currentUser.id);
+          setThreads(sanitizedCached);
           setHasMoreThreads(Boolean(cached.hasMore));
           setLoadingThreads(false);
+          void saveCachedThreads(currentUser.id, sanitizedCached, Boolean(cached.hasMore));
           if (cached.isStale) {
             setSlowNotice(true);
           }
@@ -445,13 +464,16 @@ export function ChatPage({
           }
           return;
         }
-        const incoming = Array.isArray(data.threads) ? (data.threads as ChatThread[]) : [];
+        const incomingRaw = Array.isArray(data.threads) ? (data.threads as ChatThread[]) : [];
+        // Auto-fix on open: if lastMessage.senderId == my_id, force unread = 0
+        const incoming = sanitizeThreadsForUser(incomingRaw, currentUser.id);
         const more = Boolean(data.hasMore);
         setSlowNotice(false);
         if (offset === 0) {
           setThreads(incoming);
           setHasMoreThreads(more);
           void saveCachedThreads(currentUser.id, incoming, more);
+          onUnreadRef.current?.();
         } else {
           setThreads((prev) => {
             const seen = new Set(prev.map((t) => t.user.id));
@@ -823,11 +845,12 @@ export function ChatPage({
               });
 
               if (payload.eventType === 'INSERT' && senderId === activePartnerId) {
-                void supabase
+                await supabase
                   .from('messages')
                   .update({ is_read: true })
                   .eq('id', rowId)
                   .eq('receiver_id', currentUser.id);
+                clearPartnerUnread(activePartnerId);
                 onUnreadRef.current?.();
               }
             } catch {
@@ -903,6 +926,43 @@ export function ChatPage({
     };
   }, [searchQuery, token, currentUser.id]);
 
+  async function handleMarkAllAsRead() {
+    if (markingAllRead) return;
+    setMarkingAllRead(true);
+    setError('');
+    setMarkAllReadNotice('');
+    // Immediately clear all badges on screen & top bar icon
+    setThreads((prev) => {
+      const next = prev.map((t) => ({ ...t, unreadCount: 0 }));
+      void saveCachedThreads(currentUser.id, next, hasMoreThreads);
+      return next;
+    });
+    onUnreadRef.current?.(0, true);
+    try {
+      const res = await fetchWithTimeout(
+        '/api/messages/mark-all-read',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DM_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(typeof data.error === 'string' ? data.error : 'Could not mark all as read.');
+        onUnreadRef.current?.();
+        return;
+      }
+      setMarkAllReadNotice('All messages marked as read.');
+      onUnreadRef.current?.(0, false);
+    } catch {
+      setError('Network error. Could not mark all as read.');
+      onUnreadRef.current?.();
+    } finally {
+      setMarkingAllRead(false);
+    }
+  }
+
   async function handleConfirmDeleteChat() {
     if (!confirmDeleteUser || deletingChat) return;
     setDeletingChat(true);
@@ -912,7 +972,11 @@ export function ChatPage({
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
-        setThreads((prev) => prev.filter((t) => t.user.id !== confirmDeleteUser.id));
+        setThreads((prev) => {
+          const next = prev.filter((t) => t.user.id !== confirmDeleteUser.id);
+          void saveCachedThreads(currentUser.id, next, hasMoreThreads);
+          return next;
+        });
         setConfirmDeleteUser(null);
         setSwipedThreadId(null);
         onUnreadMessagesChanged?.();
@@ -1160,6 +1224,16 @@ export function ChatPage({
         }
         return next;
       });
+      // Sending a message MUST never increase unread for sender; force unreadCount = 0
+      setThreads((prev) => {
+        if (!prev.some((t) => t.user.id === activePartnerId)) return prev;
+        const next = prev.map((t) =>
+          t.user.id === activePartnerId ? { ...t, lastMessage: saved, unreadCount: 0 } : t,
+        );
+        void saveCachedThreads(currentUser.id, next, hasMoreThreads);
+        return next;
+      });
+      onUnreadRef.current?.();
     } catch {
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
       setError('Network error. Please try again.');
@@ -1255,6 +1329,16 @@ export function ChatPage({
         }
         return next;
       });
+      // Sending media MUST never increase unread for sender; force unreadCount = 0
+      setThreads((prev) => {
+        if (!prev.some((t) => t.user.id === activePartnerId)) return prev;
+        const next = prev.map((t) =>
+          t.user.id === activePartnerId ? { ...t, lastMessage: saved, unreadCount: 0 } : t,
+        );
+        void saveCachedThreads(currentUser.id, next, hasMoreThreads);
+        return next;
+      });
+      onUnreadRef.current?.();
     } catch {
       localPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
@@ -1264,7 +1348,11 @@ export function ChatPage({
 
   function openPartnerConversation(partner: UserSummary) {
     clearPartnerUnread(partner.id);
-    onUnreadRef.current?.();
+    const remainingUnread = threads.reduce(
+      (sum, t) => (t.user.id === partner.id ? sum : sum + (t.unreadCount || 0)),
+      0,
+    );
+    onUnreadRef.current?.(remainingUnread, true);
     setSelectedPartner(partner);
     setActivePartnerId(partner.id);
     setInDirectChat(true);
@@ -1286,20 +1374,39 @@ export function ChatPage({
 
     return (
       <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center gap-3 px-4 py-3.5 border-b border-[#EDE9FE] dark:border-[#2C2342]">
-          {canGoBack && (
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label="Back"
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
-            >
-              <ArrowLeft size={20} />
-            </button>
-          )}
-          <h1 className="font-display text-lg font-bold text-[#111111] dark:text-white">Messages</h1>
+        {/* Header with Emergency Mark All As Read Button */}
+        <div className="flex items-center justify-between gap-2 px-4 py-3.5 border-b border-[#EDE9FE] dark:border-[#2C2342]">
+          <div className="flex items-center gap-3 min-w-0">
+            {canGoBack && (
+              <button
+                type="button"
+                onClick={onBack}
+                aria-label="Back"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#111111] dark:text-white hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer shrink-0"
+              >
+                <ArrowLeft size={20} />
+              </button>
+            )}
+            <h1 className="font-display text-lg font-bold text-[#111111] dark:text-white truncate">
+              Messages
+            </h1>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleMarkAllAsRead()}
+            disabled={markingAllRead}
+            className="min-h-[38px] px-3 rounded-xl bg-[#F5F3FF] dark:bg-[#231B36] hover:bg-[#EDE9FE] dark:hover:bg-[#2E2446] border border-[#DDD6FE] dark:border-[#3D2E63] text-xs font-bold text-[#5B21B6] dark:text-[#C4B5FD] inline-flex items-center gap-1.5 shrink-0 disabled:opacity-60 cursor-pointer"
+          >
+            <CheckCheck size={14} />
+            <span>{markingAllRead ? 'Marking...' : 'Mark All As Read'}</span>
+          </button>
         </div>
+
+        {markAllReadNotice && (
+          <div className="px-4 py-2 bg-[#F5F3FF] dark:bg-[#1E1730] border-b border-[#EDE9FE] dark:border-[#2C2342] text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
+            {markAllReadNotice}
+          </div>
+        )}
 
         {/* Search Bar at Top (Full Name or Nickname) */}
         <div className="p-4 border-b border-[#EDE9FE] dark:border-[#2C2342] space-y-2.5">
