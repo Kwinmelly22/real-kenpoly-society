@@ -294,12 +294,13 @@ export function HomePage({
   // Global online presence tracking & incoming call listener (DM + Departmental Group Calls)
   useEffect(() => {
     const stopPresence = startGlobalOnlinePresence(user.id);
-    const stopCalls = callEngine.initForUser(user);
+    const stopCalls = callEngine.initForUser(user, token);
     return () => {
       stopPresence();
       stopCalls();
     };
   }, [
+    token,
     user.id,
     user.fullName,
     user.nickname,

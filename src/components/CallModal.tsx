@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   Mic,
   MicOff,
   Phone,
@@ -8,6 +9,8 @@ import {
   Users,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { User } from '../types';
 import { callEngine, type CallParticipant, type CallSessionState } from '../utils/callEngine';
@@ -17,9 +20,10 @@ import { Avatar } from './Avatar';
 interface RemoteStreamViewProps {
   participant: CallParticipant;
   isVideoCall: boolean;
+  speakerOn: boolean;
 }
 
-function RemoteStreamTile({ participant, isVideoCall }: RemoteStreamViewProps) {
+function RemoteStreamTile({ participant, isVideoCall, speakerOn }: RemoteStreamViewProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const hasVideo =
@@ -34,8 +38,15 @@ function RemoteStreamTile({ participant, isVideoCall }: RemoteStreamViewProps) {
     }
     if (audioRef.current && stream) {
       audioRef.current.srcObject = stream;
+      void audioRef.current.play().catch(() => {});
     }
   }, [participant.stream, hasVideo]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.volume = speakerOn ? 1 : 0.4;
+  }, [speakerOn]);
 
   return (
     <div className="relative rounded-2xl overflow-hidden bg-[#1D162D] border border-white/10 flex flex-col items-center justify-center min-h-[160px] h-full w-full">
@@ -94,7 +105,9 @@ export function CallModal({ currentUser }: CallModalProps) {
       return;
     }
     const tick = () => {
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - (callState.startedAt || Date.now())) / 1000)));
+      setElapsedSeconds(
+        Math.max(0, Math.floor((Date.now() - (callState.startedAt || Date.now())) / 1000)),
+      );
     };
     tick();
     const timer = window.setInterval(tick, 1000);
@@ -148,11 +161,11 @@ export function CallModal({ currentUser }: CallModalProps) {
               ? `Waiting for members · ${formatDuration(elapsedSeconds)}`
               : 'Connecting...';
 
-  // Incoming Call Ring Modal
+  // Full-Screen Incoming Call Ring Overlay (DM & Group)
   if (callState.status === 'incoming') {
     return (
       <div
-        className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
         role="dialog"
         aria-modal="true"
         aria-label="Incoming call"
@@ -160,7 +173,7 @@ export function CallModal({ currentUser }: CallModalProps) {
         <div className="w-full max-w-sm rounded-3xl bg-[#161221] border border-[#2C2342] p-6 text-center space-y-6 shadow-2xl">
           <div className="flex flex-col items-center gap-3">
             {isGroup ? (
-              <div className="w-20 h-20 rounded-full bg-[#6D28D9] text-white flex items-center justify-center shadow-lg">
+              <div className="w-20 h-20 rounded-full bg-[#6D28D9] text-white flex items-center justify-center shadow-lg ring-4 ring-[#6D28D9]/40 animate-pulse">
                 <Users size={34} />
               </div>
             ) : (
@@ -168,7 +181,7 @@ export function CallModal({ currentUser }: CallModalProps) {
                 src={callState.caller?.profilePhoto}
                 alt={displayTitle}
                 size="xl"
-                className="ring-4 ring-[#6D28D9]/40"
+                className="ring-4 ring-[#6D28D9]/50 animate-pulse"
               />
             )}
             <div className="space-y-1">
@@ -180,24 +193,30 @@ export function CallModal({ currentUser }: CallModalProps) {
             </div>
           </div>
 
-          <div className="flex items-center justify-center gap-5 pt-2">
-            <button
-              type="button"
-              onClick={() => callEngine.declineIncomingCall()}
-              aria-label="Decline call"
-              className="w-16 h-16 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
-            >
-              <PhoneOff size={26} />
-            </button>
+          <div className="flex items-center justify-center gap-6 pt-2">
+            <div className="flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => callEngine.declineIncomingCall()}
+                aria-label="Decline call"
+                className="w-16 h-16 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
+              >
+                <PhoneOff size={26} />
+              </button>
+              <span className="text-xs font-semibold text-zinc-300">Decline</span>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => void callEngine.acceptIncomingCall()}
-              aria-label="Accept call"
-              className="w-16 h-16 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
-            >
-              {isVideo ? <Video size={26} /> : <Phone size={26} />}
-            </button>
+            <div className="flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void callEngine.acceptIncomingCall()}
+                aria-label="Accept call"
+                className="w-16 h-16 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
+              >
+                {isVideo ? <Video size={26} /> : <Phone size={26} />}
+              </button>
+              <span className="text-xs font-semibold text-emerald-300">Accept</span>
+            </div>
           </div>
         </div>
       </div>
@@ -207,6 +226,7 @@ export function CallModal({ currentUser }: CallModalProps) {
   // Active / Outgoing Call Overlay
   const showLocalVideo = Boolean(callState.localStream && !callState.localCameraOff);
   const remoteList = callState.participants;
+  const retryInfo = callState.mediaPermissionRetry;
 
   return (
     <div
@@ -216,16 +236,32 @@ export function CallModal({ currentUser }: CallModalProps) {
       aria-label={displayTitle}
     >
       {/* Top Info Bar */}
-      <div className="px-4 pt-5 pb-3 text-center space-y-1 shrink-0 z-10 bg-gradient-to-b from-black/70 to-transparent">
+      <div className="px-4 pt-5 pb-3 text-center space-y-1 shrink-0 z-10 bg-gradient-to-b from-black/75 to-transparent">
         <p className="text-[11px] font-bold uppercase tracking-wider text-[#C4B5FD]">
           {isGroup ? 'Group Call' : isVideo ? 'Video Call' : 'Audio Call'}
         </p>
         <h2 className="font-display text-lg sm:text-xl font-bold truncate">{displayTitle}</h2>
         <p className="text-xs sm:text-sm text-[#D0C7E2] tabular-nums">{displaySubtitle}</p>
-        {callState.notice && (
+        {!retryInfo && callState.notice && (
           <p className="text-xs font-medium text-amber-300 pt-1">{callState.notice}</p>
         )}
       </div>
+
+      {/* Permission Retry Banner (Microphone / Camera & Microphone) */}
+      {retryInfo && (
+        <div className="mx-4 mt-1 rounded-2xl bg-[#1D162D] border border-[#6D28D9]/60 p-3.5 text-center space-y-2 z-10 shadow-lg">
+          <p className="text-xs font-bold text-amber-200">{retryInfo.message}</p>
+          <p className="text-[11px] text-[#D0C7E2] leading-snug">{retryInfo.guidance}</p>
+          <button
+            type="button"
+            onClick={() => void callEngine.retryMediaPermission()}
+            className="min-h-[38px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            {retryInfo.target === 'cam_mic' ? <Camera size={14} /> : <Mic size={14} />}
+            <span>{retryInfo.label}</span>
+          </button>
+        </div>
+      )}
 
       {/* Main Stage */}
       <div className="relative flex-1 min-h-0 p-4 flex items-center justify-center">
@@ -245,7 +281,7 @@ export function CallModal({ currentUser }: CallModalProps) {
             <p className="text-sm text-[#D0C7E2]">
               {isGroup
                 ? 'All group members are being notified. Anyone in the group can tap Join.'
-                : 'Waiting for answer...'}
+                : 'Ringing...'}
             </p>
           </div>
         ) : (
@@ -263,6 +299,7 @@ export function CallModal({ currentUser }: CallModalProps) {
                 key={participant.userId}
                 participant={participant}
                 isVideoCall={isVideo}
+                speakerOn={callState.localSpeakerOn}
               />
             ))}
           </div>
@@ -291,53 +328,85 @@ export function CallModal({ currentUser }: CallModalProps) {
         )}
       </div>
 
-      {/* Bottom Controls */}
-      <div className="px-4 py-6 bg-gradient-to-t from-black/80 to-transparent flex items-center justify-center gap-4 shrink-0">
-        <button
-          type="button"
-          onClick={() => callEngine.toggleMute()}
-          aria-label={callState.localMuted ? 'Unmute microphone' : 'Mute microphone'}
-          className={`w-13 h-13 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-            callState.localMuted
-              ? 'bg-white text-zinc-900'
-              : 'bg-white/15 hover:bg-white/25 text-white'
-          }`}
-        >
-          {callState.localMuted ? <MicOff size={22} /> : <Mic size={22} />}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => void callEngine.toggleCamera()}
-          aria-label={callState.localCameraOff ? 'Turn camera on' : 'Turn camera off'}
-          className={`w-13 h-13 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-            callState.localCameraOff
-              ? 'bg-white/15 hover:bg-white/25 text-white'
-              : 'bg-[#6D28D9] text-white'
-          }`}
-        >
-          {callState.localCameraOff ? <VideoOff size={22} /> : <Video size={22} />}
-        </button>
-
-        {!callState.localCameraOff && (
+      {/* WhatsApp-Style Bottom Controls: Mute, Speaker, Video On/Off, Switch Camera, End Call */}
+      <div className="px-4 py-5 bg-gradient-to-t from-black/85 to-transparent flex flex-wrap items-center justify-center gap-3.5 sm:gap-4 shrink-0">
+        <div className="flex flex-col items-center gap-1">
           <button
             type="button"
-            onClick={() => void callEngine.switchCamera()}
-            aria-label="Switch camera"
-            className="w-13 h-13 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+            onClick={() => callEngine.toggleMute()}
+            aria-label={callState.localMuted ? 'Unmute microphone' : 'Mute microphone'}
+            className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              callState.localMuted
+                ? 'bg-white text-zinc-900'
+                : 'bg-white/15 hover:bg-white/25 text-white'
+            }`}
           >
-            <SwitchCamera size={22} />
+            {callState.localMuted ? <MicOff size={20} /> : <Mic size={20} />}
           </button>
+          <span className="text-[10px] font-medium text-zinc-300">
+            {callState.localMuted ? 'Unmute' : 'Mute'}
+          </span>
+        </div>
+
+        <div className="flex flex-col items-center gap-1">
+          <button
+            type="button"
+            onClick={() => callEngine.toggleSpeaker()}
+            aria-label={callState.localSpeakerOn ? 'Turn speaker off' : 'Turn speaker on'}
+            className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              callState.localSpeakerOn
+                ? 'bg-white text-zinc-900'
+                : 'bg-white/15 hover:bg-white/25 text-white'
+            }`}
+          >
+            {callState.localSpeakerOn ? <Volume2 size={20} /> : <VolumeX size={20} />}
+          </button>
+          <span className="text-[10px] font-medium text-zinc-300">Speaker</span>
+        </div>
+
+        <div className="flex flex-col items-center gap-1">
+          <button
+            type="button"
+            onClick={() => void callEngine.toggleCamera()}
+            aria-label={callState.localCameraOff ? 'Turn camera on' : 'Turn camera off'}
+            className={`w-12 h-12 sm:w-13 sm:h-13 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              callState.localCameraOff
+                ? 'bg-white/15 hover:bg-white/25 text-white'
+                : 'bg-[#6D28D9] text-white'
+            }`}
+          >
+            {callState.localCameraOff ? <VideoOff size={20} /> : <Video size={20} />}
+          </button>
+          <span className="text-[10px] font-medium text-zinc-300">
+            {callState.localCameraOff ? 'Video' : 'Cam On'}
+          </span>
+        </div>
+
+        {!callState.localCameraOff && (
+          <div className="flex flex-col items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void callEngine.switchCamera()}
+              aria-label="Switch camera"
+              className="w-12 h-12 sm:w-13 sm:h-13 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+            >
+              <SwitchCamera size={20} />
+            </button>
+            <span className="text-[10px] font-medium text-zinc-300">Flip</span>
+          </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => callEngine.endCall()}
-          aria-label="End call"
-          className="w-14 h-14 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
-        >
-          <PhoneOff size={24} />
-        </button>
+        <div className="flex flex-col items-center gap-1">
+          <button
+            type="button"
+            onClick={() => callEngine.endCall()}
+            aria-label="End call"
+            className="w-13 h-13 sm:w-14 sm:h-14 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
+          >
+            <PhoneOff size={22} />
+          </button>
+          <span className="text-[10px] font-medium text-red-300">End</span>
+        </div>
       </div>
     </div>
   );

@@ -1,5 +1,11 @@
 import { isValidDepartment, isValidLevel } from '../../constants/kenpoly';
-import type { ChatMessageType, MessageReplyPreview, User } from '../../types';
+import type {
+  CallMessageMeta,
+  CallMessageStatus,
+  ChatMessageType,
+  MessageReplyPreview,
+  User,
+} from '../../types';
 import {
   generateUuid,
   isImageMime,
@@ -30,7 +36,7 @@ import {
   validateVideoDurationInput,
   type RawProfileRow,
 } from './helpers';
-import { getMsgMetaStore } from './messaging';
+import { formatCallLogMessageContent, getMsgMetaStore } from './messaging';
 
 const DEPT_GROUP_CACHE_TTL_MS = 60_000;
 
@@ -721,6 +727,7 @@ export async function handleGroupsRoutes(
           editedAt: isDeleted ? null : mMeta.editedAt ?? null,
           isDeleted,
           replyTo: isDeleted ? null : mMeta.replyTo ?? null,
+          callMeta: isDeleted ? null : mMeta.callMeta ?? null,
           createdAt: Number(r.created_at),
           sender: applyArtistBadgeToUserSummary(formatUserSummary(sender), badgeMap),
         };
@@ -781,8 +788,14 @@ export async function handleGroupsRoutes(
         ? Math.min(3600, Math.round(rawDuration))
         : null;
 
-    if (type !== 'text' && type !== 'voice' && type !== 'photo' && type !== 'video') {
-      return errorResponse('Message type must be text, voice, photo, or video.', 400);
+    if (
+      type !== 'text' &&
+      type !== 'voice' &&
+      type !== 'photo' &&
+      type !== 'video' &&
+      type !== 'call'
+    ) {
+      return errorResponse('Message type must be text, voice, photo, video, or call.', 400);
     }
     if (content.length > 1000) {
       return errorResponse('Message cannot exceed 1000 characters.', 400);
@@ -791,7 +804,10 @@ export async function handleGroupsRoutes(
       return errorResponse('Message cannot be empty.', 400);
     }
 
-    const mediaCheck = validatePostMediaSelection(type, uploadedFiles);
+    const mediaCheck =
+      type === 'call'
+        ? ({ ok: true as const, selectedFiles: [] as File[] })
+        : validatePostMediaSelection(type, uploadedFiles);
     if (mediaCheck.ok === false) {
       return errorResponse(mediaCheck.error, 400);
     }
@@ -841,8 +857,38 @@ export async function handleGroupsRoutes(
 
     const msgId = generateUuid();
     const createdAt = Date.now();
-    const savedDuration = type === 'voice' ? durationSeconds ?? 0 : null;
     const groupName = makeGroupName(membership.department, membership.level);
+
+    let callMeta: CallMessageMeta | null = null;
+    let finalContent = content;
+    let savedDuration: number | null = type === 'voice' ? durationSeconds ?? 0 : null;
+
+    if (type === 'call') {
+      const callType: 'audio' | 'video' = json.callType === 'video' ? 'video' : 'audio';
+      const rawStatus = typeof json.callStatus === 'string' ? json.callStatus.trim() : 'calling';
+      const callStatus: CallMessageStatus =
+        rawStatus === 'connected' ||
+        rawStatus === 'ended' ||
+        rawStatus === 'missed' ||
+        rawStatus === 'declined'
+          ? rawStatus
+          : 'calling';
+      savedDuration =
+        callStatus === 'ended' && durationSeconds !== null && durationSeconds > 0
+          ? durationSeconds
+          : null;
+      callMeta = {
+        callId:
+          typeof json.callId === 'string' && json.callId.trim() ? json.callId.trim() : msgId,
+        callType,
+        status: callStatus,
+        durationSeconds: savedDuration,
+        mode: 'group',
+      };
+      if (!finalContent) {
+        finalContent = formatCallLogMessageContent(callType, callStatus, savedDuration, true);
+      }
+    }
 
     const { error: insertErr } = await supabase.from('group_messages').insert({
       id: msgId,
@@ -851,7 +897,7 @@ export async function handleGroupsRoutes(
       level: membership.level,
       sender_id: user.id,
       type,
-      content,
+      content: finalContent,
       media_url: finalPrimaryUrl,
       media_urls: finalMediaUrls,
       duration_seconds: savedDuration,
@@ -862,60 +908,65 @@ export async function handleGroupsRoutes(
       return errorResponse(insertErr.message || 'Could not send group message.', 500);
     }
 
-    if (replyTo) {
+    if (replyTo || callMeta) {
       const msgMeta = await getMsgMetaStore();
-      msgMeta.group[msgId] = { replyTo };
+      msgMeta.group[msgId] = {
+        ...(replyTo ? { replyTo } : {}),
+        ...(callMeta ? { callMeta } : {}),
+      };
       await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
     }
 
-    // Notify unmuted classmates in the exact same Department + Level
-    const [{ data: classmates }, { data: memberSettings }] = await Promise.all([
-      supabase
-        .from('profiles')
-        .select('id')
-        .eq('department', membership.department)
-        .eq('level', membership.level)
-        .eq('department_unlocked', false)
-        .neq('id', user.id),
-      supabase
-        .from('department_group_members')
-        .select('user_id, notifications_muted')
-        .eq('department', membership.department)
-        .eq('level', membership.level),
-    ]);
+    if (type !== 'call') {
+      // Notify unmuted classmates in the exact same Department + Level
+      const [{ data: classmates }, { data: memberSettings }] = await Promise.all([
+        supabase
+          .from('profiles')
+          .select('id')
+          .eq('department', membership.department)
+          .eq('level', membership.level)
+          .eq('department_unlocked', false)
+          .neq('id', user.id),
+        supabase
+          .from('department_group_members')
+          .select('user_id, notifications_muted')
+          .eq('department', membership.department)
+          .eq('level', membership.level),
+      ]);
 
-    const mutedMap = new Map<string, boolean>();
-    if (Array.isArray(memberSettings)) {
-      for (const m of memberSettings as Array<{ user_id: string; notifications_muted: boolean }>) {
-        mutedMap.set(m.user_id, Boolean(m.notifications_muted));
+      const mutedMap = new Map<string, boolean>();
+      if (Array.isArray(memberSettings)) {
+        for (const m of memberSettings as Array<{ user_id: string; notifications_muted: boolean }>) {
+          mutedMap.set(m.user_id, Boolean(m.notifications_muted));
+        }
       }
-    }
 
-    const notifAction =
-      type === 'voice'
-        ? `sent a voice note in ${groupName}`
-        : type === 'photo'
-          ? finalMediaUrls.length > 1
-            ? `sent ${finalMediaUrls.length} photos in ${groupName}`
-            : `sent a photo in ${groupName}`
-          : type === 'video'
-            ? `sent a video in ${groupName}`
-            : `sent a message in ${groupName}`;
+      const notifAction =
+        type === 'voice'
+          ? `sent a voice note in ${groupName}`
+          : type === 'photo'
+            ? finalMediaUrls.length > 1
+              ? `sent ${finalMediaUrls.length} photos in ${groupName}`
+              : `sent a photo in ${groupName}`
+            : type === 'video'
+              ? `sent a video in ${groupName}`
+              : `sent a message in ${groupName}`;
 
-    if (Array.isArray(classmates)) {
-      await Promise.allSettled(
-        (classmates as Array<{ id: string }>)
-          .filter((c) => !mutedMap.get(c.id))
-          .map((c) =>
-            createNotification({
-              userId: c.id,
-              actorId: user.id,
-              type: 'group_message',
-              entityId: groupKey,
-              messageText: notifAction,
-            }),
-          ),
-      );
+      if (Array.isArray(classmates)) {
+        await Promise.allSettled(
+          (classmates as Array<{ id: string }>)
+            .filter((c) => !mutedMap.get(c.id))
+            .map((c) =>
+              createNotification({
+                userId: c.id,
+                actorId: user.id,
+                type: 'group_message',
+                entityId: groupKey,
+                messageText: notifAction,
+              }),
+            ),
+        );
+      }
     }
 
     return jsonResponse(
@@ -925,10 +976,11 @@ export async function handleGroupsRoutes(
           groupKey,
           senderId: user.id,
           type,
-          content,
+          content: finalContent,
           mediaUrl: finalPrimaryUrl,
           mediaUrls: finalMediaUrls,
           durationSeconds: savedDuration,
+          callMeta,
           editedAt: null,
           isDeleted: false,
           replyTo,
@@ -948,6 +1000,149 @@ export async function handleGroupsRoutes(
       },
       201,
     );
+  }
+
+  const groupCallUpdateMatch = path.match(/^\/api\/department-group\/messages\/([^/]+)\/call$/);
+  if (groupCallUpdateMatch && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const user = auth.user;
+    const membership = await ensureUserDepartmentMembershipStrict(user);
+    if (!membership || user.departmentUnlocked) {
+      return errorResponse('Only active group members can update group call logs.', 403);
+    }
+    const groupKey = makeGroupKey(membership.department, membership.level);
+    const groupName = makeGroupName(membership.department, membership.level);
+    const messageId = decodeURIComponent(groupCallUpdateMatch[1]);
+    const { json } = await parseRequestBody(init);
+
+    const [{ data: msgRow }, msgMeta, badgeMap] = await Promise.all([
+      supabase
+        .from('group_messages')
+        .select('*')
+        .eq('id', messageId)
+        .eq('group_key', groupKey)
+        .maybeSingle(),
+      getMsgMetaStore(),
+      getArtistBadgesMap(),
+    ]);
+    if (!msgRow) return errorResponse('Group call message not found.', 404);
+
+    const existingMeta = msgMeta.group[messageId] || {};
+    const prevCallMeta = existingMeta.callMeta;
+    const rawStatus = typeof json.status === 'string' ? json.status.trim() : 'ended';
+    const nextStatus: CallMessageStatus =
+      rawStatus === 'calling' ||
+      rawStatus === 'connected' ||
+      rawStatus === 'ended' ||
+      rawStatus === 'missed' ||
+      rawStatus === 'declined'
+        ? rawStatus
+        : 'ended';
+    const nextCallType: 'audio' | 'video' =
+      json.callType === 'video' || prevCallMeta?.callType === 'video' ? 'video' : 'audio';
+    const rawDur = Number(json.durationSeconds);
+    const nextDuration =
+      nextStatus === 'ended' && Number.isFinite(rawDur) && rawDur > 0
+        ? Math.min(86400, Math.round(rawDur))
+        : nextStatus === 'ended'
+          ? prevCallMeta?.durationSeconds ?? null
+          : null;
+
+    const nextCallMeta: CallMessageMeta = {
+      callId:
+        typeof json.callId === 'string' && json.callId.trim()
+          ? json.callId.trim()
+          : prevCallMeta?.callId || messageId,
+      callType: nextCallType,
+      status: nextStatus,
+      durationSeconds: nextDuration,
+      mode: 'group',
+    };
+    const nextContent = formatCallLogMessageContent(nextCallType, nextStatus, nextDuration, true);
+
+    await supabase
+      .from('group_messages')
+      .update({
+        content: nextContent,
+        duration_seconds: nextDuration,
+      })
+      .eq('id', messageId);
+
+    msgMeta.group[messageId] = { ...existingMeta, callMeta: nextCallMeta };
+    await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
+
+    if (nextStatus === 'missed' && prevCallMeta?.status !== 'missed') {
+      const [{ data: classmates }, { data: memberSettings }] = await Promise.all([
+        supabase
+          .from('profiles')
+          .select('id')
+          .eq('department', membership.department)
+          .eq('level', membership.level)
+          .eq('department_unlocked', false)
+          .neq('id', String(msgRow.sender_id)),
+        supabase
+          .from('department_group_members')
+          .select('user_id, notifications_muted')
+          .eq('department', membership.department)
+          .eq('level', membership.level),
+      ]);
+
+      const mutedMap = new Map<string, boolean>();
+      if (Array.isArray(memberSettings)) {
+        for (const m of memberSettings as Array<{ user_id: string; notifications_muted: boolean }>) {
+          mutedMap.set(m.user_id, Boolean(m.notifications_muted));
+        }
+      }
+
+      if (Array.isArray(classmates)) {
+        await Promise.allSettled(
+          (classmates as Array<{ id: string }>)
+            .filter((c) => !mutedMap.get(c.id))
+            .map((c) =>
+              createNotification({
+                userId: c.id,
+                actorId: String(msgRow.sender_id),
+                type: 'missed_call',
+                entityId: groupKey,
+                messageText: `missed a group ${nextCallType === 'video' ? 'video' : 'audio'} call in ${groupName}`,
+              }),
+            ),
+        );
+      }
+    }
+
+    const senderMap = await fetchProfilesMap([String(msgRow.sender_id)]);
+    const sProf = senderMap.get(String(msgRow.sender_id));
+    return jsonResponse({
+      ok: true,
+      message: {
+        id: messageId,
+        groupKey,
+        senderId: String(msgRow.sender_id),
+        type: 'call',
+        content: nextContent,
+        mediaUrl: null,
+        mediaUrls: [],
+        durationSeconds: nextDuration,
+        callMeta: nextCallMeta,
+        editedAt: null,
+        isDeleted: false,
+        replyTo: existingMeta.replyTo ?? null,
+        createdAt: Number(msgRow.created_at),
+        sender: sProf
+          ? applyArtistBadgeToUserSummary(formatUserSummary(sProf), badgeMap)
+          : {
+              id: user.id,
+              fullName: user.fullName,
+              nickname: user.nickname,
+              department: user.department,
+              level: user.level,
+              profilePhoto: user.profilePhoto,
+              isOwner: user.isOwner,
+            },
+      },
+    });
   }
 
   const singleGroupMsgMatch = path.match(/^\/api\/department-group\/messages\/([^/]+)$/);
@@ -997,6 +1192,7 @@ export async function handleGroupsRoutes(
         editedAt: isDeleted ? null : mMeta.editedAt ?? null,
         isDeleted,
         replyTo: isDeleted ? null : mMeta.replyTo ?? null,
+        callMeta: isDeleted ? null : mMeta.callMeta ?? null,
         createdAt: Number(r.created_at),
         sender: applyArtistBadgeToUserSummary(formatUserSummary(sender), badgeMap),
       },
@@ -1064,6 +1260,7 @@ export async function handleGroupsRoutes(
         editedAt,
         isDeleted: false,
         replyTo: existingMeta.replyTo ?? null,
+        callMeta: existingMeta.callMeta ?? null,
         createdAt: Number(msgRow.created_at),
         sender: {
           id: user.id,

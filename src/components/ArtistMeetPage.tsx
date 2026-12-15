@@ -38,6 +38,10 @@ import {
   SINGER_VOCAL_TYPES,
 } from '../constants/kenpoly';
 import type { SingerProfile, SingerSong, User, UserSummary } from '../types';
+import {
+  getPreferredAudioRecordingMime,
+  requestMicrophonePermission,
+} from '../utils/mediaPermissions';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatVideoDuration, inspectVideoFile, uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
@@ -61,15 +65,6 @@ function formatTimer(seconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
-}
-
-function getPreferredAudioMime(): string {
-  if (typeof MediaRecorder === 'undefined') return '';
-  const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'];
-  for (const mime of candidates) {
-    if (MediaRecorder.isTypeSupported(mime)) return mime;
-  }
-  return '';
 }
 
 export function ArtistMeetPage({
@@ -121,6 +116,10 @@ export function ArtistMeetPage({
   const [samplePreviewUrl, setSamplePreviewUrl] = useState<string | null>(null);
   const [joinSubmitting, setJoinSubmitting] = useState(false);
   const [joinError, setJoinError] = useState('');
+  const [voiceMicRetry, setVoiceMicRetry] = useState<{
+    label: string;
+    guidance: string;
+  } | null>(null);
   const sampleFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Voice Note Recorder for Join Modal
@@ -431,20 +430,25 @@ export function ArtistMeetPage({
 
   async function startVoiceRecording() {
     setJoinError('');
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setJoinError('Voice recording is not supported in this browser. Please upload an audio file instead.');
-      return;
-    }
+    setVoiceMicRetry(null);
     if (typeof MediaRecorder === 'undefined') {
       setJoinError('Voice recording is unavailable. Please upload an audio file instead.');
       return;
     }
 
     stopAudioPlayback();
+    const perm = await requestMicrophonePermission();
+    if (!perm.ok) {
+      setJoinError(perm.message);
+      setVoiceMicRetry({ label: perm.retryLabel, guidance: perm.guidance });
+      return;
+    }
+
+    const stream = perm.stream;
+    recorderStreamRef.current = stream;
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      recorderStreamRef.current = stream;
-      const mimeType = getPreferredAudioMime();
+      const mimeType = getPreferredAudioRecordingMime();
       const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       recorderRef.current = recorder;
       recorderChunksRef.current = [];
@@ -496,7 +500,13 @@ export function ArtistMeetPage({
         });
       }, 1000);
     } catch {
-      setJoinError('Microphone permission denied. Please upload an audio file or allow mic access.');
+      stream.getTracks().forEach((tr) => tr.stop());
+      recorderStreamRef.current = null;
+      setJoinError('Could not start voice recording. Tap Allow Microphone to try again.');
+      setVoiceMicRetry({
+        label: 'Allow Microphone',
+        guidance: 'Allow microphone permission in browser settings and tap Allow Microphone.',
+      });
     }
   }
 
@@ -1923,9 +1933,26 @@ export function ArtistMeetPage({
               </div>
 
               {joinError && (
-                <p role="alert" className="text-xs font-bold text-red-600">
-                  {joinError}
-                </p>
+                <div className="space-y-1.5">
+                  <p role="alert" className="text-xs font-bold text-red-600">
+                    {joinError}
+                  </p>
+                  {voiceMicRetry && (
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => void startVoiceRecording()}
+                        className="min-h-[36px] px-3 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Mic size={13} />
+                        <span>{voiceMicRetry.label}</span>
+                      </button>
+                      <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
+                        {voiceMicRetry.guidance}
+                      </p>
+                    </div>
+                  )}
+                </div>
               )}
 
               <button

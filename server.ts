@@ -231,14 +231,7 @@ const profilePhotoUpload = multer({
       cb(null, `${crypto.randomUUID()}${ext}`);
     },
   }),
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (IMAGE_MIME_TO_EXT[getBaseMime(file.mimetype)]) {
-      cb(null, true);
-    } else {
-      cb(new Error('Profile photo must be a JPG, PNG, WebP, or GIF image.'));
-    }
-  },
+  limits: { fileSize: 15 * 1024 * 1024 },
 });
 
 const postMediaUpload = multer({
@@ -2207,12 +2200,17 @@ async function startServer() {
     maybeMulter(profilePhotoUpload.single('profilePhoto')),
     async (req: AuthedRequest, res) => {
       const user = req.user!;
-      if (!req.file) {
-        res.status(400).json({ error: 'Please select a valid photo to upload.' });
+      const bodyUrl =
+        typeof req.body?.profilePhotoUrl === 'string' ? req.body.profilePhotoUrl.trim() : '';
+      let newPhotoUrl = '';
+      if (bodyUrl && (bodyUrl.startsWith('https://') || bodyUrl.startsWith('http://'))) {
+        newPhotoUrl = bodyUrl;
+      } else if (req.file) {
+        newPhotoUrl = await uploadFileToSupabaseStorage('avatars', req.file);
+      } else {
+        res.status(400).json({ error: 'No photo was provided.' });
         return;
       }
-
-      const newPhotoUrl = await uploadFileToSupabaseStorage('avatars', req.file);
       const oldPhotoUrl = user.profilePhoto;
 
       db.prepare('UPDATE users SET profile_photo = ? WHERE id = ?').run(newPhotoUrl, user.id);
@@ -2418,9 +2416,17 @@ async function startServer() {
       // Owner automatic bio protection
       const finalBio = dbUserRow.is_owner === 1 ? OWNER_BIO : bioRaw;
 
-      const nextPhotoUrl = req.file
-        ? await uploadFileToSupabaseStorage('avatars', req.file)
-        : dbUserRow.profile_photo;
+      const bodyPhotoUrl =
+        typeof body.profilePhotoUrl === 'string' &&
+        (body.profilePhotoUrl.trim().startsWith('https://') ||
+          body.profilePhotoUrl.trim().startsWith('http://'))
+          ? body.profilePhotoUrl.trim()
+          : '';
+      const nextPhotoUrl = bodyPhotoUrl
+        ? bodyPhotoUrl
+        : req.file
+          ? await uploadFileToSupabaseStorage('avatars', req.file)
+          : dbUserRow.profile_photo;
 
       try {
         db.prepare(

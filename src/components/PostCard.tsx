@@ -19,6 +19,10 @@ import {
 } from 'lucide-react';
 import type { Post, PostComment } from '../types';
 import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
+import {
+  getPreferredAudioRecordingMime,
+  requestMicrophonePermission,
+} from '../utils/mediaPermissions';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatDuration, formatRelativeTime } from '../utils/time';
 import { formatVideoDuration, inspectVideoFile } from '../utils/videoUpload';
@@ -68,6 +72,10 @@ export function PostCard({
   const [liking, setLiking] = useState(false);
   const [commenting, setCommenting] = useState(false);
   const [commentError, setCommentError] = useState('');
+  const [commentMicRetry, setCommentMicRetry] = useState<{
+    label: string;
+    guidance: string;
+  } | null>(null);
 
   // Voice note recording inside comments
   const [recordingVoice, setRecordingVoice] = useState(false);
@@ -257,27 +265,24 @@ export function PostCard({
 
   async function startVoiceRecording() {
     setCommentError('');
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === 'undefined'
-    ) {
+    setCommentMicRetry(null);
+    if (typeof MediaRecorder === 'undefined') {
       setCommentError('Voice recording is not supported in this browser.');
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
+    const perm = await requestMicrophonePermission();
+    if (!perm.ok) {
+      setCommentError(perm.message);
+      setCommentMicRetry({ label: perm.retryLabel, guidance: perm.guidance });
+      return;
+    }
 
-      const candidates = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4;codecs=mp4a.40.2',
-        'audio/mp4',
-        'audio/ogg;codecs=opus',
-      ];
-      const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported(m));
+    const stream = perm.stream;
+    streamRef.current = stream;
+
+    try {
+      const chosenMime = getPreferredAudioRecordingMime();
       const recorder = chosenMime
         ? new MediaRecorder(stream, { mimeType: chosenMime })
         : new MediaRecorder(stream);
@@ -328,7 +333,13 @@ export function PostCard({
         setRecordingSeconds(Math.round((Date.now() - recordStartRef.current) / 1000));
       }, 500);
     } catch {
-      setCommentError('Microphone permission denied or unavailable.');
+      stream.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+      setCommentError('Could not start microphone recording. Tap Allow Microphone to try again.');
+      setCommentMicRetry({
+        label: 'Allow Microphone',
+        guidance: 'Allow microphone in browser settings and tap Allow Microphone.',
+      });
     }
   }
 
@@ -1021,9 +1032,26 @@ export function PostCard({
           )}
 
           {commentError && (
-            <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">
-              {commentError}
-            </p>
+            <div className="space-y-1.5">
+              <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">
+                {commentError}
+              </p>
+              {commentMicRetry && (
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => void startVoiceRecording()}
+                    className="min-h-[34px] px-3 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Mic size={13} />
+                    <span>{commentMicRetry.label}</span>
+                  </button>
+                  <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
+                    {commentMicRetry.guidance}
+                  </p>
+                </div>
+              )}
+            </div>
           )}
 
           {/* Replying To Banner */}

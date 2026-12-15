@@ -451,24 +451,25 @@ export async function handleSocialRoutes(
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
     const { json, formData } = await parseRequestBody(init);
-    const file = getFormFiles(formData, 'profilePhoto')[0];
+    const file = getFormFiles(formData, 'profilePhoto', 'photo')[0];
     const providedUrl =
       typeof json.profilePhotoUrl === 'string' &&
-      json.profilePhotoUrl.startsWith(`${SUPABASE_URL}/storage/v1/object/public/avatars/`)
+      (json.profilePhotoUrl.trim().startsWith('https://') ||
+        json.profilePhotoUrl.trim().startsWith('http://'))
         ? json.profilePhotoUrl.trim()
         : '';
 
     let newPhotoUrl = '';
     if (providedUrl) {
       newPhotoUrl = providedUrl;
-    } else if (file && (isImageFile(file) || isImageMime(file.type))) {
+    } else if (file) {
       try {
-        newPhotoUrl = await uploadFileToSupabaseStorage('avatars', file);
+        newPhotoUrl = await uploadFileToSupabaseStorage('avatars', file, 'jpg');
       } catch (err) {
-        return errorResponse(err instanceof Error ? err.message : 'Photo upload failed.', 400);
+        return errorResponse(err instanceof Error ? err.message : 'Supabase storage upload failed.', 400);
       }
     } else {
-      return errorResponse('Please select a valid photo to upload.', 400);
+      return errorResponse('No photo was provided.', 400);
     }
 
     const oldPhotoUrl = auth.user.profilePhoto;
@@ -480,8 +481,10 @@ export async function handleSocialRoutes(
       .maybeSingle();
 
     if (error || !updated) {
-      void removeSupabaseStorageUrls([newPhotoUrl]);
-      return errorResponse(error?.message || 'Could not update photo.', 500);
+      if (newPhotoUrl && !providedUrl) {
+        void removeSupabaseStorageUrls([newPhotoUrl]);
+      }
+      return errorResponse(error?.message || 'Could not save profile photo to database.', 500);
     }
 
     if (oldPhotoUrl && oldPhotoUrl !== newPhotoUrl) {
@@ -596,7 +599,8 @@ export async function handleSocialRoutes(
 
     const providedPhotoUrl =
       typeof json.profilePhotoUrl === 'string' &&
-      json.profilePhotoUrl.startsWith(`${SUPABASE_URL}/storage/v1/object/public/avatars/`)
+      (json.profilePhotoUrl.trim().startsWith('https://') ||
+        json.profilePhotoUrl.trim().startsWith('http://'))
         ? json.profilePhotoUrl.trim()
         : '';
 
@@ -605,13 +609,10 @@ export async function handleSocialRoutes(
     if (providedPhotoUrl) {
       nextPhotoUrl = providedPhotoUrl;
     } else if (photoFile) {
-      if (!isImageFile(photoFile) && !isImageMime(photoFile.type)) {
-        return errorResponse('Profile photo must be a JPG, PNG, WebP, or GIF image.', 400);
-      }
       try {
-        nextPhotoUrl = await uploadFileToSupabaseStorage('avatars', photoFile);
+        nextPhotoUrl = await uploadFileToSupabaseStorage('avatars', photoFile, 'jpg');
       } catch (err) {
-        return errorResponse(err instanceof Error ? err.message : 'Photo upload failed.', 400);
+        return errorResponse(err instanceof Error ? err.message : 'Supabase storage upload failed.', 400);
       }
     }
 

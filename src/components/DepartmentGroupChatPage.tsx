@@ -23,6 +23,7 @@ import { formatClockTime } from '../utils/time';
 import { uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
 import {
+  CallMessageBubble,
   ChatComposer,
   MessageActionModal,
   MessageDeleteConfirmModal,
@@ -278,6 +279,36 @@ export function DepartmentGroupChatPage({
         setOngoingGroupCall(null);
       }
     });
+  }, [groupKey]);
+
+  // Listen for live group call log message updates (calling -> connected -> ended / missed)
+  useEffect(() => {
+    const handleCallLogUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        mode?: string;
+        groupKey?: string | null;
+        message?: DepartmentGroupMessage;
+      }>).detail;
+      if (!detail || detail.mode !== 'group' || detail.groupKey !== groupKey || !detail.message) {
+        return;
+      }
+      const incoming: DepartmentGroupMessage = {
+        ...detail.message,
+        deliveryStatus: 'delivered',
+      };
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === incoming.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = incoming;
+          return next;
+        }
+        scrollActionRef.current = 'bottom';
+        return [...prev, incoming];
+      });
+    };
+    window.addEventListener('kenpoly:call-log-updated', handleCallLogUpdate);
+    return () => window.removeEventListener('kenpoly:call-log-updated', handleCallLogUpdate);
   }, [groupKey]);
 
   // Real-time Supabase subscription for instant departmental group messages, edits, and deletes
@@ -951,7 +982,17 @@ export function DepartmentGroupChatPage({
                         />
                       )}
 
-                      {m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>}
+                      {m.type === 'call' ? (
+                        <CallMessageBubble
+                          content={m.content}
+                          durationSeconds={m.durationSeconds}
+                          callMeta={m.callMeta}
+                          isMine={mine}
+                          onCallBack={(callType) => void handleStartGroupCall(callType)}
+                        />
+                      ) : (
+                        m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>
+                      )}
                     </>
                   )}
 

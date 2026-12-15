@@ -6,6 +6,10 @@ import {
   Edit3,
   Mic,
   Pause,
+  Phone,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOutgoing,
   Play,
   Plus,
   Send,
@@ -14,7 +18,13 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import type { CallMessageMeta } from '../types';
 import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
+import {
+  getPreferredAudioRecordingMime,
+  requestMicrophonePermission,
+  type MediaPermissionRetryLabel,
+} from '../utils/mediaPermissions';
 import { formatDuration } from '../utils/time';
 import { formatVideoDuration, inspectVideoFile } from '../utils/videoUpload';
 import { FullscreenMediaModal, PostVideoPlayer } from './MediaViewer';
@@ -218,6 +228,10 @@ export function ChatComposer({
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [mediaError, setMediaError] = useState('');
   const [permissionDenied, setPermissionDenied] = useState(false);
+  const [micRetryInfo, setMicRetryInfo] = useState<{
+    retryLabel: MediaPermissionRetryLabel;
+    guidance: string;
+  } | null>(null);
   const [settingsGuideOpen, setSettingsGuideOpen] = useState(false);
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -287,6 +301,7 @@ export function ChatComposer({
     if (picked.length === 0) return;
     setMediaError('');
     setPermissionDenied(false);
+    setMicRetryInfo(null);
 
     if (pendingMedia?.type === 'video') {
       setMediaError('You cannot post photo and video together.');
@@ -434,31 +449,27 @@ export function ChatComposer({
   async function startRecording() {
     setMediaError('');
     setPermissionDenied(false);
+    setMicRetryInfo(null);
 
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === 'undefined'
-    ) {
+    if (typeof MediaRecorder === 'undefined') {
       setMediaError('Voice recording is not supported in this browser.');
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      setSettingsGuideOpen(false);
-      streamRef.current = stream;
+    const perm = await requestMicrophonePermission();
+    if (!perm.ok) {
+      setPermissionDenied(perm.isPermissionDenied);
+      setMediaError(perm.message);
+      setMicRetryInfo({ retryLabel: perm.retryLabel, guidance: perm.guidance });
+      return;
+    }
 
-      const candidates = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4;codecs=mp4a.40.2',
-        'audio/mp4',
-        'audio/ogg;codecs=opus',
-        'audio/ogg',
-        'audio/wav',
-      ];
-      const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported(m));
+    const stream = perm.stream;
+    setSettingsGuideOpen(false);
+    streamRef.current = stream;
+
+    try {
+      const chosenMime = getPreferredAudioRecordingMime();
       const recorder = chosenMime
         ? new MediaRecorder(stream, { mimeType: chosenMime })
         : new MediaRecorder(stream);
@@ -529,20 +540,14 @@ export function ChatComposer({
       timerRef.current = window.setInterval(() => {
         setRecordingSeconds(Math.round((Date.now() - recordStartRef.current) / 1000));
       }, 500);
-    } catch (err) {
-      const errName = err instanceof Error ? err.name : '';
-      if (
-        errName === 'NotAllowedError' ||
-        errName === 'PermissionDeniedError' ||
-        errName === 'SecurityError'
-      ) {
-        setPermissionDenied(true);
-        setMediaError(
-          'Microphone permission denied. Tap here to allow microphone in browser settings.',
-        );
-      } else {
-        setMediaError('Microphone unavailable. Connect a microphone and try again.');
-      }
+    } catch {
+      stream.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+      setMediaError('Could not start voice recording. Tap Allow Microphone to try again.');
+      setMicRetryInfo({
+        retryLabel: 'Allow Microphone',
+        guidance: 'Allow microphone permission in browser settings and tap Allow Microphone.',
+      });
     }
   }
 
@@ -584,32 +589,50 @@ export function ChatComposer({
   return (
     <div className="border-t border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221]">
       {mediaError && (
-        <div className="px-3 pt-2.5 flex items-start justify-between gap-2">
-          {permissionDenied ? (
-            <button
-              type="button"
-              onClick={() => setSettingsGuideOpen(true)}
+        <div className="px-3 pt-2.5 space-y-1.5">
+          <div className="flex items-start justify-between gap-2">
+            <p
               role="alert"
-              className="text-left text-xs font-semibold text-[#6D28D9] dark:text-[#C4B5FD] underline decoration-[#6D28D9]/60 cursor-pointer"
+              className={`text-xs font-semibold ${
+                permissionDenied
+                  ? 'text-[#5B21B6] dark:text-[#C4B5FD]'
+                  : 'text-red-600 dark:text-red-400'
+              }`}
             >
               {mediaError}
-            </button>
-          ) : (
-            <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
-              {mediaError}
             </p>
+            <button
+              type="button"
+              onClick={() => {
+                setMediaError('');
+                setPermissionDenied(false);
+                setMicRetryInfo(null);
+              }}
+              aria-label="Dismiss error"
+              className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] shrink-0 cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+          {micRetryInfo && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void startRecording()}
+                className="min-h-[34px] px-3 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Mic size={13} />
+                <span>{micRetryInfo.retryLabel}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsGuideOpen(true)}
+                className="min-h-[34px] px-2.5 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] cursor-pointer"
+              >
+                How to enable
+              </button>
+            </div>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              setMediaError('');
-              setPermissionDenied(false);
-            }}
-            aria-label="Dismiss error"
-            className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] shrink-0 cursor-pointer"
-          >
-            Close
-          </button>
         </div>
       )}
 
@@ -1144,3 +1167,138 @@ export function MessageDeleteConfirmModal({
     </div>
   );
 }
+
+interface CallMessageBubbleProps {
+  content: string;
+  durationSeconds?: number | null;
+  callMeta?: CallMessageMeta | null;
+  isMine: boolean;
+  onCallBack?: (callType: 'audio' | 'video') => void;
+}
+
+export function CallMessageBubble({
+  content,
+  durationSeconds,
+  callMeta,
+  isMine,
+  onCallBack,
+}: CallMessageBubbleProps) {
+  const inferredVideo =
+    callMeta?.callType === 'video' || content.toLowerCase().includes('video');
+  const callType: 'audio' | 'video' = inferredVideo ? 'video' : 'audio';
+  const status = callMeta?.status
+    ? callMeta.status
+    : content.toLowerCase().includes('missed')
+      ? 'missed'
+      : content.toLowerCase().includes('declined')
+        ? 'declined'
+        : content.toLowerCase().includes('calling') || content.toLowerCase().includes('ongoing')
+          ? 'calling'
+          : 'ended';
+
+  const isMissedOrDeclined = status === 'missed' || status === 'declined';
+  const resolvedDuration =
+    typeof callMeta?.durationSeconds === 'number' && callMeta.durationSeconds > 0
+      ? callMeta.durationSeconds
+      : typeof durationSeconds === 'number' && durationSeconds > 0
+        ? durationSeconds
+        : null;
+
+  const titleText =
+    status === 'missed'
+      ? callType === 'video'
+        ? 'Missed video call'
+        : 'Missed audio call'
+      : status === 'declined'
+        ? callType === 'video'
+          ? 'Declined video call'
+          : 'Declined audio call'
+        : callType === 'video'
+          ? 'Video call'
+          : 'Audio call';
+
+  const subText =
+    status === 'calling'
+      ? 'Calling...'
+      : status === 'connected'
+        ? 'Ongoing call'
+        : status === 'missed'
+          ? isMine
+            ? 'No answer'
+            : 'Tap to call back'
+          : status === 'declined'
+            ? 'Declined'
+            : resolvedDuration
+              ? formatDuration(resolvedDuration)
+              : content || 'Ended';
+
+  return (
+    <div
+      className={`flex items-center gap-3 rounded-xl px-2.5 py-2 min-w-[205px] ${
+        isMine ? 'bg-white/15' : 'bg-[#F5F3FF] dark:bg-[#1E182D]'
+      }`}
+    >
+      <div
+        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
+          isMissedOrDeclined
+            ? isMine
+              ? 'bg-red-500/25 text-red-100'
+              : 'bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-300'
+            : isMine
+              ? 'bg-white/20 text-white'
+              : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#6D28D9] dark:text-[#C4B5FD]'
+        }`}
+      >
+        {isMissedOrDeclined ? (
+          <PhoneMissed size={17} />
+        ) : callType === 'video' ? (
+          <Video size={17} />
+        ) : isMine ? (
+          <PhoneOutgoing size={17} />
+        ) : (
+          <PhoneIncoming size={17} />
+        )}
+      </div>
+
+      <div className="min-w-0 flex-1">
+        <p
+          className={`text-xs font-bold truncate ${
+            isMissedOrDeclined && !isMine
+              ? 'text-red-600 dark:text-red-300'
+              : isMine
+                ? 'text-white'
+                : 'text-[#111111] dark:text-white'
+          }`}
+        >
+          {titleText}
+        </p>
+        <p
+          className={`text-[11px] truncate tabular-nums ${
+            isMine ? 'text-white/85' : 'text-[#5B4B75] dark:text-[#B8AECB]'
+          }`}
+        >
+          {subText}
+        </p>
+      </div>
+
+      {onCallBack && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onCallBack(callType);
+          }}
+          aria-label={`Call back (${callType})`}
+          className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer ${
+            isMine
+              ? 'bg-white/20 hover:bg-white/30 text-white'
+              : 'bg-[#6D28D9] hover:bg-[#5B21B6] text-white'
+          }`}
+        >
+          {callType === 'video' ? <Video size={14} /> : <Phone size={14} />}
+        </button>
+      )}
+    </div>
+  );
+}
+

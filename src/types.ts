@@ -102,8 +102,18 @@ export interface Post {
   };
 }
 
-export type ChatMessageType = 'text' | 'voice' | 'photo' | 'video';
+export type ChatMessageType = 'text' | 'voice' | 'photo' | 'video' | 'call';
 export type DepartmentGroupMessageType = ChatMessageType;
+
+export type CallMessageStatus = 'calling' | 'connected' | 'ended' | 'missed' | 'declined';
+
+export interface CallMessageMeta {
+  callId: string;
+  callType: 'audio' | 'video';
+  status: CallMessageStatus;
+  durationSeconds?: number | null;
+  mode?: 'dm' | 'group';
+}
 
 export interface MessageReplyPreview {
   id: string;
@@ -122,6 +132,7 @@ export interface ChatMessage {
   mediaUrl: string | null;
   mediaUrls?: string[];
   durationSeconds: number | null;
+  callMeta?: CallMessageMeta | null;
   marketItemId?: string | null;
   isRead?: boolean;
   editedAt?: number | null;
@@ -146,6 +157,7 @@ export interface DepartmentGroupMessage {
   mediaUrl: string | null;
   mediaUrls?: string[];
   durationSeconds: number | null;
+  callMeta?: CallMessageMeta | null;
   editedAt?: number | null;
   isDeleted?: boolean;
   replyTo?: MessageReplyPreview | null;
@@ -572,7 +584,8 @@ export type NotificationType =
   | 'market_offer'
   | 'boost_update'
   | 'artist_follow'
-  | 'artist_booking';
+  | 'artist_booking'
+  | 'missed_call';
 
 export interface ArtistProfile {
   id: string;

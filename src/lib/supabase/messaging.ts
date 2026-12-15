@@ -1,4 +1,11 @@
-import type { ChatMessageType, MessageReplyPreview, NotificationItem, NotificationType } from '../../types';
+import type {
+  CallMessageMeta,
+  CallMessageStatus,
+  ChatMessageType,
+  MessageReplyPreview,
+  NotificationItem,
+  NotificationType,
+} from '../../types';
 import {
   SUPABASE_URL,
   generateUuid,
@@ -41,11 +48,31 @@ interface StoredMessageMetaEntry {
   editedAt?: number;
   isDeleted?: boolean;
   replyTo?: MessageReplyPreview | null;
+  callMeta?: CallMessageMeta | null;
 }
 
 export interface MsgMetaStore {
   dm: Record<string, StoredMessageMetaEntry>;
   group: Record<string, StoredMessageMetaEntry>;
+}
+
+export function formatCallLogMessageContent(
+  callType: 'audio' | 'video',
+  status: CallMessageStatus,
+  durationSeconds?: number | null,
+  isGroup = false,
+): string {
+  const label = `${isGroup ? 'Group ' : ''}${callType === 'video' ? 'Video' : 'Audio'} Call`;
+  if (status === 'calling') return `${label} • Calling...`;
+  if (status === 'connected') return `Ongoing ${label}`;
+  if (status === 'missed') return `Missed ${label}`;
+  if (status === 'declined') return `Declined ${label}`;
+  if (typeof durationSeconds === 'number' && durationSeconds > 0) {
+    const mins = Math.floor(durationSeconds / 60);
+    const secs = durationSeconds % 60;
+    return `${label} • ${mins}:${secs.toString().padStart(2, '0')}`;
+  }
+  return `${label} • Ended`;
 }
 
 export async function getMsgMetaStore(): Promise<MsgMetaStore> {
@@ -293,6 +320,7 @@ export async function handleMessagingRoutes(
             : r.duration_seconds !== null && r.duration_seconds !== undefined
               ? Number(r.duration_seconds)
               : null,
+          callMeta: isDeleted ? null : meta.callMeta ?? null,
           isRead: Boolean(r.is_read),
           editedAt: isDeleted ? null : meta.editedAt ?? null,
           isDeleted,
@@ -464,7 +492,113 @@ export async function handleMessagingRoutes(
         editedAt: isDeleted ? null : meta.editedAt ?? null,
         isDeleted,
         replyTo: isDeleted ? null : meta.replyTo ?? null,
+        callMeta: isDeleted ? null : meta.callMeta ?? null,
         createdAt: Number(m.created_at),
+      },
+    });
+  }
+
+  // Update DM Call Log Status (calling -> connected / ended / missed / declined)
+  const dmCallUpdateMatch = path.match(/^\/api\/messages\/([^/]+)\/call\/([^/]+)$/);
+  if (dmCallUpdateMatch && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const currentUserId = auth.user.id;
+    const partnerId = decodeURIComponent(dmCallUpdateMatch[1]);
+    const messageId = decodeURIComponent(dmCallUpdateMatch[2]);
+    const { json } = await parseRequestBody(init);
+
+    const [{ data: msgRow }, msgMeta] = await Promise.all([
+      supabase.from('messages').select('*').eq('id', messageId).maybeSingle(),
+      getMsgMetaStore(),
+    ]);
+    if (!msgRow) return errorResponse('Call message not found.', 404);
+    const rowSenderId = String(msgRow.sender_id);
+    const rowReceiverId = String(msgRow.receiver_id);
+    if (
+      (rowSenderId !== currentUserId || rowReceiverId !== partnerId) &&
+      (rowReceiverId !== currentUserId || rowSenderId !== partnerId)
+    ) {
+      return errorResponse('Call message not found.', 404);
+    }
+
+    const existingMeta = msgMeta.dm[messageId] || {};
+    const prevCallMeta = existingMeta.callMeta;
+    const rawStatus = typeof json.status === 'string' ? json.status.trim() : 'ended';
+    const nextStatus: CallMessageStatus =
+      rawStatus === 'calling' ||
+      rawStatus === 'connected' ||
+      rawStatus === 'ended' ||
+      rawStatus === 'missed' ||
+      rawStatus === 'declined'
+        ? rawStatus
+        : 'ended';
+    const nextCallType: 'audio' | 'video' =
+      json.callType === 'video' || prevCallMeta?.callType === 'video' ? 'video' : 'audio';
+    const rawDur = Number(json.durationSeconds);
+    const nextDuration =
+      nextStatus === 'ended' && Number.isFinite(rawDur) && rawDur > 0
+        ? Math.min(86400, Math.round(rawDur))
+        : nextStatus === 'ended'
+          ? prevCallMeta?.durationSeconds ?? null
+          : null;
+
+    const nextCallMeta: CallMessageMeta = {
+      callId:
+        typeof json.callId === 'string' && json.callId.trim()
+          ? json.callId.trim()
+          : prevCallMeta?.callId || messageId,
+      callType: nextCallType,
+      status: nextStatus,
+      durationSeconds: nextDuration,
+      mode: 'dm',
+    };
+    const nextContent = formatCallLogMessageContent(nextCallType, nextStatus, nextDuration, false);
+
+    const updatePayload: Record<string, unknown> = {
+      content: nextContent,
+      duration_seconds: nextDuration,
+    };
+    if (nextStatus === 'connected' || nextStatus === 'ended' || nextStatus === 'declined') {
+      updatePayload.is_read = true;
+    }
+
+    await supabase.from('messages').update(updatePayload).eq('id', messageId);
+
+    msgMeta.dm[messageId] = { ...existingMeta, callMeta: nextCallMeta };
+    await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
+
+    if (nextStatus === 'missed' && prevCallMeta?.status !== 'missed') {
+      void createNotification({
+        userId: rowReceiverId,
+        actorId: rowSenderId,
+        type: 'missed_call',
+        entityId: rowSenderId,
+        messageText: `missed ${nextCallType === 'video' ? 'a video call' : 'an audio call'}`,
+      });
+    }
+
+    return jsonResponse({
+      ok: true,
+      message: {
+        id: messageId,
+        senderId: rowSenderId,
+        receiverId: rowReceiverId,
+        type: 'call',
+        content: nextContent,
+        mediaUrl: null,
+        mediaUrls: [],
+        durationSeconds: nextDuration,
+        callMeta: nextCallMeta,
+        marketItemId: typeof msgRow.market_item_id === 'string' ? msgRow.market_item_id : null,
+        isRead:
+          nextStatus === 'connected' || nextStatus === 'ended' || nextStatus === 'declined'
+            ? true
+            : Boolean(msgRow.is_read),
+        editedAt: null,
+        isDeleted: false,
+        replyTo: existingMeta.replyTo ?? null,
+        createdAt: Number(msgRow.created_at),
       },
     });
   }
@@ -531,6 +665,7 @@ export async function handleMessagingRoutes(
         editedAt,
         isDeleted: false,
         replyTo: existingMeta.replyTo ?? null,
+        callMeta: existingMeta.callMeta ?? null,
         createdAt: Number(msgRow.created_at),
       },
     });
@@ -778,6 +913,7 @@ export async function handleMessagingRoutes(
           editedAt: isDeleted ? null : meta.editedAt ?? null,
           isDeleted,
           replyTo: isDeleted ? null : meta.replyTo ?? null,
+          callMeta: isDeleted ? null : meta.callMeta ?? null,
           createdAt: Number(m.created_at),
         };
       }),
@@ -814,13 +950,22 @@ export async function handleMessagingRoutes(
         : null;
 
     if (partnerId === currentUserId) return errorResponse('You cannot message yourself.', 400);
-    if (type !== 'text' && type !== 'voice' && type !== 'photo' && type !== 'video') {
-      return errorResponse('Message type must be text, voice, photo, or video.', 400);
+    if (
+      type !== 'text' &&
+      type !== 'voice' &&
+      type !== 'photo' &&
+      type !== 'video' &&
+      type !== 'call'
+    ) {
+      return errorResponse('Message type must be text, voice, photo, video, or call.', 400);
     }
     if (content.length > 1000) return errorResponse('Message cannot exceed 1000 characters.', 400);
     if (type === 'text' && !content) return errorResponse('Message cannot be empty.', 400);
 
-    const mediaCheck = validatePostMediaSelection(type, uploadedFiles);
+    const mediaCheck =
+      type === 'call'
+        ? ({ ok: true as const, selectedFiles: [] as File[] })
+        : validatePostMediaSelection(type, uploadedFiles);
     if (mediaCheck.ok === false) return errorResponse(mediaCheck.error, 400);
     if (type === 'video') {
       const durCheck = validateVideoDurationInput(json.videoDurationSeconds);
@@ -880,14 +1025,44 @@ export async function handleMessagingRoutes(
 
     const msgId = generateUuid();
     const createdAt = Date.now();
-    const savedDuration = type === 'voice' ? durationSeconds ?? 0 : null;
+
+    let callMeta: CallMessageMeta | null = null;
+    let finalContent = content;
+    let savedDuration: number | null = type === 'voice' ? durationSeconds ?? 0 : null;
+
+    if (type === 'call') {
+      const callType: 'audio' | 'video' = json.callType === 'video' ? 'video' : 'audio';
+      const rawStatus = typeof json.callStatus === 'string' ? json.callStatus.trim() : 'calling';
+      const callStatus: CallMessageStatus =
+        rawStatus === 'connected' ||
+        rawStatus === 'ended' ||
+        rawStatus === 'missed' ||
+        rawStatus === 'declined'
+          ? rawStatus
+          : 'calling';
+      savedDuration =
+        callStatus === 'ended' && durationSeconds !== null && durationSeconds > 0
+          ? durationSeconds
+          : null;
+      callMeta = {
+        callId:
+          typeof json.callId === 'string' && json.callId.trim() ? json.callId.trim() : msgId,
+        callType,
+        status: callStatus,
+        durationSeconds: savedDuration,
+        mode: 'dm',
+      };
+      if (!finalContent) {
+        finalContent = formatCallLogMessageContent(callType, callStatus, savedDuration, false);
+      }
+    }
 
     const { error: insertErr } = await supabase.from('messages').insert({
       id: msgId,
       sender_id: currentUserId,
       receiver_id: partnerId,
       type,
-      content,
+      content: finalContent,
       media_url: finalPrimaryUrl,
       media_urls: finalMediaUrls,
       duration_seconds: savedDuration,
@@ -915,30 +1090,35 @@ export async function handleMessagingRoutes(
       console.error('Failed to clear prior unread on reply:', clearPriorErr);
     }
 
-    if (replyTo) {
+    if (replyTo || callMeta) {
       const msgMeta = await getMsgMetaStore();
-      msgMeta.dm[msgId] = { replyTo };
+      msgMeta.dm[msgId] = {
+        ...(replyTo ? { replyTo } : {}),
+        ...(callMeta ? { callMeta } : {}),
+      };
       await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
     }
 
-    const notifAction =
-      type === 'voice'
-        ? 'sent you a voice note'
-        : type === 'photo'
-          ? finalMediaUrls.length > 1
-            ? `sent you ${finalMediaUrls.length} photos`
-            : 'sent you a photo'
-          : type === 'video'
-            ? 'sent you a video'
-            : 'sent you a direct message';
+    if (type !== 'call') {
+      const notifAction =
+        type === 'voice'
+          ? 'sent you a voice note'
+          : type === 'photo'
+            ? finalMediaUrls.length > 1
+              ? `sent you ${finalMediaUrls.length} photos`
+              : 'sent you a photo'
+            : type === 'video'
+              ? 'sent you a video'
+              : 'sent you a direct message';
 
-    void createNotification({
-      userId: partnerId,
-      actorId: currentUserId,
-      type: 'message',
-      entityId: currentUserId,
-      messageText: notifAction,
-    });
+      void createNotification({
+        userId: partnerId,
+        actorId: currentUserId,
+        type: 'message',
+        entityId: currentUserId,
+        messageText: notifAction,
+      });
+    }
 
     return jsonResponse(
       {
@@ -947,10 +1127,11 @@ export async function handleMessagingRoutes(
           senderId: currentUserId,
           receiverId: partnerId,
           type,
-          content,
+          content: finalContent,
           mediaUrl: finalPrimaryUrl,
           mediaUrls: finalMediaUrls,
           durationSeconds: savedDuration,
+          callMeta,
           marketItemId,
           isRead: false,
           editedAt: null,

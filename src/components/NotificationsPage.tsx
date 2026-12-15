@@ -10,6 +10,7 @@ import {
   Megaphone,
   MessageCircle,
   Music,
+  PhoneMissed,
   RefreshCw,
   ShoppingBag,
   Tag,
@@ -73,6 +74,8 @@ function getNotificationIcon(type: NotificationType) {
       return <Music size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
     case 'artist_booking':
       return <Calendar size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'missed_call':
+      return <PhoneMissed size={15} className="text-red-600 dark:text-red-400" />;
   }
 }
 
@@ -136,6 +139,17 @@ export function NotificationsPage({
     if (item.type === 'message' && item.actor) {
       onOpenChat(item.actor);
       return;
+    }
+
+    if (item.type === 'missed_call') {
+      if (item.entityId && item.entityId.includes('::')) {
+        onOpenGroupChat();
+        return;
+      }
+      if (item.actor) {
+        onOpenChat(item.actor);
+        return;
+      }
     }
 
     if (item.type === 'dept_join' || item.type === 'group_message') {

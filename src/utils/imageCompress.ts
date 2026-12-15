@@ -78,20 +78,6 @@ async function convertHeicToJpegIfNeeded(
   return { file, heicConversionFailed: true };
 }
 
-/**
- * Generates a browser-displayable preview URL (converts HEIC -> JPEG first so Chrome/Android/Firefox show previews cleanly).
- * Returns null if preview conversion fails for HEIC on non-Safari browsers.
- */
-export async function createSafeImagePreviewUrl(file: File): Promise<string | null> {
-  if (isHeicFile(file)) {
-    const { file: converted, heicConversionFailed } = await convertHeicToJpegIfNeeded(file);
-    if (!heicConversionFailed) {
-      return URL.createObjectURL(converted);
-    }
-  }
-  return URL.createObjectURL(file);
-}
-
 async function decodeImageSource(file: File): Promise<{
   width: number;
   height: number;
@@ -385,24 +371,6 @@ export async function compressImageFile(
     }
     return workingFile;
   }
-}
-
-/**
- * Compresses JPG, PNG, WebP, GIF, or iPhone HEIC/HEIF profile photos strictly to:
- * - max 800px width (aspect ratio preserved)
- * - max 500KB file size
- * - JPEG format (.jpg)
- * Throws a clear user-facing error if the image cannot be decoded or converted.
- */
-export async function compressProfilePhotoToJpeg(file: File): Promise<File> {
-  return compressImageFile(file, {
-    maxWidth: PROFILE_PHOTO_MAX_WIDTH,
-    maxBytes: PROFILE_PHOTO_MAX_BYTES,
-    quality: 0.85,
-    skipBelowBytes: 180 * 1024,
-    forceJpeg: true,
-    strictDecode: true,
-  });
 }
 
 export async function compressImageFiles(

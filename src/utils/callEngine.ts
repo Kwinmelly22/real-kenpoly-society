@@ -1,6 +1,11 @@
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { generateUuid, supabase } from '../lib/supabase';
-import type { User, UserSummary } from '../types';
+import type { CallMessageStatus, User, UserSummary } from '../types';
+import {
+  requestCameraAndMicrophonePermission,
+  requestMicrophonePermission,
+  type MediaPermissionRetryLabel,
+} from './mediaPermissions';
 
 export type CallType = 'audio' | 'video';
 export type CallMode = 'dm' | 'group';
@@ -24,6 +29,13 @@ export interface OngoingGroupCallBanner {
   participantCount: number;
 }
 
+export interface CallPermissionRetryInfo {
+  label: MediaPermissionRetryLabel;
+  message: string;
+  guidance: string;
+  target: 'mic' | 'cam_mic';
+}
+
 export interface CallSessionState {
   status: CallStatus;
   callId: string | null;
@@ -37,10 +49,12 @@ export interface CallSessionState {
   localStream: MediaStream | null;
   localMuted: boolean;
   localCameraOff: boolean;
+  localSpeakerOn: boolean;
   participants: CallParticipant[];
   startedAt: number | null;
   notice: string;
   error: string;
+  mediaPermissionRetry: CallPermissionRetryInfo | null;
 }
 
 const ICE_SERVERS: RTCConfiguration = {
@@ -66,8 +80,26 @@ function toSummary(u: User): UserSummary {
   };
 }
 
+function dispatchCallLogEvent(detail: Record<string, unknown>) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('kenpoly:call-log-updated', { detail }));
+  }
+}
+
+function tryShowCallBrowserNotification(title: string, body: string) {
+  if (typeof window === 'undefined' || typeof Notification === 'undefined') return;
+  if (Notification.permission !== 'granted') return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') return;
+  try {
+    new Notification(title, { body });
+  } catch {
+    // Ignore browser notification restrictions
+  }
+}
+
 class CallController {
   private currentUser: User | null = null;
+  private authToken: string | null = null;
   private inboxChannel: RealtimeChannel | null = null;
   private roomChannel: RealtimeChannel | null = null;
   private groupCallWatchChannel: RealtimeChannel | null = null;
@@ -83,6 +115,15 @@ class CallController {
   private noticeClearTimer: number | null = null;
   private facingMode: 'user' | 'environment' = 'user';
 
+  // WhatsApp-style call log tracking
+  private callLogMessageId: string | null = null;
+  private callLogPartnerId: string | null = null;
+  private callLogGroupKey: string | null = null;
+  private callLogMode: CallMode | null = null;
+  private callLogStartedByMe = false;
+  private hasRemoteConnected = false;
+  private connectedAtMs: number | null = null;
+
   private state: CallSessionState = {
     status: 'idle',
     callId: null,
@@ -96,10 +137,12 @@ class CallController {
     localStream: null,
     localMuted: false,
     localCameraOff: false,
+    localSpeakerOn: true,
     participants: [],
     startedAt: null,
     notice: '',
     error: '',
+    mediaPermissionRetry: null,
   };
 
   private ongoingGroupCall: OngoingGroupCallBanner | null = null;
@@ -164,13 +207,14 @@ class CallController {
     }, 4000);
   }
 
-  initForUser(user: User): () => void {
+  initForUser(user: User, token?: string): () => void {
     const prevUserId = this.currentUser?.id;
     const prevGroupKey =
       this.currentUser && !this.currentUser.departmentUnlocked
         ? `${this.currentUser.department}::${this.currentUser.level}`
         : null;
     this.currentUser = user;
+    this.authToken = token || this.authToken;
     const nextGroupKey = !user.departmentUnlocked ? `${user.department}::${user.level}` : null;
 
     if (prevUserId !== user.id || !this.inboxChannel) {
@@ -187,6 +231,11 @@ class CallController {
         const data = payload as { callId?: string };
         if (this.state.status === 'incoming' && data?.callId && data.callId === this.state.callId) {
           this.stopRingtone();
+          dispatchCallLogEvent({
+            mode: this.state.mode,
+            partnerId: this.state.caller?.id || null,
+            groupKey: this.state.groupKey,
+          });
           this.resetToIdle('Caller ended the call');
         }
       });
@@ -243,6 +292,7 @@ class CallController {
       }
       this.cleanupCallResources();
       this.currentUser = null;
+      this.authToken = null;
     };
   }
 
@@ -259,24 +309,27 @@ class CallController {
       const beep = () => {
         if (!this.audioCtx) return;
         try {
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
           const osc = ctx.createOscillator();
           const gain = ctx.createGain();
           osc.type = 'sine';
-          osc.frequency.value = kind === 'incoming' ? 520 : 440;
+          osc.frequency.value = kind === 'incoming' ? 540 : 440;
           gain.gain.setValueAtTime(0.001, ctx.currentTime);
-          gain.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + 0.04);
+          gain.gain.exponentialRampToValueAtTime(0.075, ctx.currentTime + 0.04);
           gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
           osc.connect(gain);
           gain.connect(ctx.destination);
           osc.start();
           osc.stop(ctx.currentTime + 0.48);
         } catch {
-          // Audio playback blocked before interaction
+          // Audio playback blocked before user interaction
         }
       };
 
       beep();
-      this.ringToneTimer = window.setInterval(beep, kind === 'incoming' ? 1900 : 2500);
+      this.ringToneTimer = window.setInterval(beep, kind === 'incoming' ? 1750 : 2400);
     } catch {
       // Ignore WebAudio restrictions
     }
@@ -293,60 +346,159 @@ class CallController {
     }
   }
 
+  /**
+   * Uses the shared mediaPermissions helper strictly inside user tap handlers:
+   * - Audio Call -> { audio: true } only
+   * - Video Call -> { video: true, audio: true } together
+   */
   private async acquireLocalMedia(callType: CallType): Promise<{
     stream: MediaStream | null;
     cameraOff: boolean;
     warning: string;
+    retry: CallPermissionRetryInfo | null;
   }> {
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      return {
-        stream: null,
-        cameraOff: callType === 'video',
-        warning: 'Browser does not support microphone/camera calling here.',
-      };
-    }
-
     if (callType === 'video') {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: { facingMode: this.facingMode },
-        });
-        return { stream, cameraOff: false, warning: '' };
-      } catch {
-        // Fallback cleanly to audio-only if camera permission denied or missing camera
-        try {
-          const audioStream = await navigator.mediaDevices.getUserMedia({
-            audio: true,
-            video: false,
-          });
-          return {
-            stream: audioStream,
-            cameraOff: true,
-            warning: 'Camera unavailable — connected with audio.',
-          };
-        } catch {
-          return {
-            stream: null,
-            cameraOff: true,
-            warning: 'Microphone permission denied or unavailable.',
-          };
-        }
+      const res = await requestCameraAndMicrophonePermission();
+      if (!res.ok) {
+        return {
+          stream: null,
+          cameraOff: true,
+          warning: res.message,
+          retry: {
+            label: res.retryLabel,
+            message: res.message,
+            guidance: res.guidance,
+            target: 'cam_mic',
+          },
+        };
       }
+      return { stream: res.stream, cameraOff: false, warning: '', retry: null };
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: false,
-      });
-      return { stream, cameraOff: true, warning: '' };
-    } catch {
+    const res = await requestMicrophonePermission();
+    if (!res.ok) {
       return {
         stream: null,
         cameraOff: true,
-        warning: 'Microphone permission denied or unavailable.',
+        warning: res.message,
+        retry: {
+          label: res.retryLabel,
+          message: res.message,
+          guidance: res.guidance,
+          target: 'mic',
+        },
       };
+    }
+    return { stream: res.stream, cameraOff: true, warning: '', retry: null };
+  }
+
+  private async createCallLogMessage(params: {
+    mode: CallMode;
+    callId: string;
+    callType: CallType;
+    partnerId?: string;
+    groupKey?: string;
+  }): Promise<string | null> {
+    if (!this.authToken) return null;
+    try {
+      const endpoint =
+        params.mode === 'dm' && params.partnerId
+          ? `/api/messages/${encodeURIComponent(params.partnerId)}`
+          : '/api/department-group/messages';
+      const body =
+        params.mode === 'dm'
+          ? {
+              type: 'call',
+              callId: params.callId,
+              callType: params.callType,
+              callStatus: 'calling',
+            }
+          : {
+              groupKey: params.groupKey,
+              type: 'call',
+              callId: params.callId,
+              callType: params.callType,
+              callStatus: 'calling',
+            };
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      const msg = data?.message;
+      if (res.ok && msg?.id) {
+        if (this.state.callId === params.callId) {
+          this.callLogMessageId = String(msg.id);
+        }
+        dispatchCallLogEvent({
+          mode: params.mode,
+          partnerId: params.partnerId || null,
+          groupKey: params.groupKey || null,
+          message: msg,
+        });
+        return String(msg.id);
+      }
+    } catch {
+      // Call continues even if log API temporarily fails
+    }
+    return null;
+  }
+
+  private async updateCallLogMessage(
+    status: CallMessageStatus,
+    durationSeconds?: number | null,
+    snapshot?: {
+      mode: CallMode;
+      messageId: string | null;
+      partnerId: string | null;
+      groupKey: string | null;
+      callId: string | null;
+      callType: CallType;
+    },
+  ): Promise<void> {
+    const mode = snapshot?.mode ?? this.callLogMode;
+    const messageId = snapshot?.messageId ?? this.callLogMessageId;
+    const partnerId = snapshot?.partnerId ?? this.callLogPartnerId;
+    const groupKey = snapshot?.groupKey ?? this.callLogGroupKey;
+    const callId = snapshot?.callId ?? this.state.callId;
+    const callType = snapshot?.callType ?? this.state.callType;
+
+    if (!this.authToken || !messageId || !mode) return;
+    if (mode === 'dm' && !partnerId) return;
+
+    try {
+      const endpoint =
+        mode === 'dm' && partnerId
+          ? `/api/messages/${encodeURIComponent(partnerId)}/call/${encodeURIComponent(messageId)}`
+          : `/api/department-group/messages/${encodeURIComponent(messageId)}/call`;
+      const res = await fetch(endpoint, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${this.authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          status,
+          durationSeconds: durationSeconds ?? null,
+          callId,
+          callType,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.message) {
+        dispatchCallLogEvent({
+          mode,
+          partnerId,
+          groupKey,
+          message: data.message,
+        });
+      }
+    } catch {
+      // Non-blocking call log update
     }
   }
 
@@ -380,12 +532,21 @@ class CallController {
     const mode = payload.mode === 'group' ? 'group' : 'dm';
     const callType: CallType = payload.callType === 'video' ? 'video' : 'audio';
     const caller = payload.fromUser as UserSummary | undefined;
+    const incomingMsgId =
+      typeof payload.callLogMessageId === 'string' && payload.callLogMessageId.trim()
+        ? payload.callLogMessageId.trim()
+        : null;
     if (!callId || !caller || caller.id === this.currentUser.id) return;
 
-    // Ignore duplicate invite pulses for the same incoming/active call
-    if (this.state.callId === callId) return;
+    // Update log message id if received in a later ring pulse
+    if (this.state.callId === callId) {
+      if (incomingMsgId && !this.callLogMessageId) {
+        this.callLogMessageId = incomingMsgId;
+      }
+      return;
+    }
 
-    // If user is already in another active/outgoing call, politely signal busy for DM
+    // If user is already in another active/outgoing call, signal busy for DM
     if (this.state.status !== 'idle') {
       if (mode === 'dm') {
         void this.sendOneShotBroadcast(`call-room-${callId}`, 'call:busy', {
@@ -395,25 +556,44 @@ class CallController {
       return;
     }
 
+    const groupKey = typeof payload.groupKey === 'string' ? payload.groupKey : null;
+    const groupName = typeof payload.groupName === 'string' ? payload.groupName : null;
+
+    this.callLogMode = mode;
+    this.callLogMessageId = incomingMsgId;
+    this.callLogPartnerId = mode === 'dm' ? caller.id : null;
+    this.callLogGroupKey = mode === 'group' ? groupKey : null;
+    this.callLogStartedByMe = false;
+    this.hasRemoteConnected = false;
+    this.connectedAtMs = null;
+
     this.state = {
       status: 'incoming',
       callId,
       mode,
       callType,
-      groupKey: typeof payload.groupKey === 'string' ? payload.groupKey : null,
-      groupName: typeof payload.groupName === 'string' ? payload.groupName : null,
+      groupKey,
+      groupName,
       caller,
       targetUser: caller,
       targetUserIds: [],
       localStream: null,
       localMuted: false,
       localCameraOff: callType !== 'video',
+      localSpeakerOn: true,
       participants: [],
       startedAt: null,
       notice: '',
       error: '',
+      mediaPermissionRetry: null,
     };
     this.startRingtone('incoming');
+    tryShowCallBrowserNotification(
+      mode === 'group'
+        ? `${groupName || 'Group'} ${callType === 'video' ? 'Video' : 'Audio'} Call`
+        : `Incoming ${callType === 'video' ? 'Video' : 'Audio'} Call`,
+      `${caller.fullName} is calling you`,
+    );
     this.emitState();
   }
 
@@ -424,6 +604,14 @@ class CallController {
     const callId = generateUuid();
     const meSummary = toSummary(this.currentUser);
     const media = await this.acquireLocalMedia(callType);
+
+    this.callLogMode = 'dm';
+    this.callLogMessageId = null;
+    this.callLogPartnerId = partner.id;
+    this.callLogGroupKey = null;
+    this.callLogStartedByMe = true;
+    this.hasRemoteConnected = false;
+    this.connectedAtMs = null;
 
     this.state = {
       status: 'outgoing',
@@ -438,30 +626,44 @@ class CallController {
       localStream: media.stream,
       localMuted: false,
       localCameraOff: media.cameraOff,
+      localSpeakerOn: true,
       participants: [],
       startedAt: null,
       notice: media.warning,
       error: '',
+      mediaPermissionRetry: media.retry,
     };
     this.startRingtone('outgoing');
     this.emitState();
 
-    await this.joinCallRoom(callId);
-
-    const invitePayload = {
-      callId,
+    const createdLogIdPromise = this.createCallLogMessage({
       mode: 'dm',
+      callId,
       callType,
-      fromUser: meSummary,
-      targetUserId: partner.id,
+      partnerId: partner.id,
+    });
+
+    await this.joinCallRoom(callId);
+    const callLogMessageId = await createdLogIdPromise;
+
+    const sendInvite = () => {
+      void this.sendOneShotBroadcast(`call-inbox-${partner.id}`, 'call:invite', {
+        callId,
+        mode: 'dm',
+        callType,
+        fromUser: meSummary,
+        targetUserId: partner.id,
+        callLogMessageId: this.callLogMessageId || callLogMessageId,
+      });
     };
-    void this.sendOneShotBroadcast(`call-inbox-${partner.id}`, 'call:invite', invitePayload);
+
+    sendInvite();
     this.ringPulseTimer = window.setInterval(() => {
       if (this.state.status !== 'outgoing' || this.state.callId !== callId) {
         if (this.ringPulseTimer !== null) window.clearInterval(this.ringPulseTimer);
         return;
       }
-      void this.sendOneShotBroadcast(`call-inbox-${partner.id}`, 'call:invite', invitePayload);
+      sendInvite();
     }, 2000);
 
     this.ringTimeoutTimer = window.setTimeout(() => {
@@ -484,6 +686,14 @@ class CallController {
     const targets = params.memberIds.filter((id) => id && id !== this.currentUser?.id);
     const media = await this.acquireLocalMedia(params.callType);
 
+    this.callLogMode = 'group';
+    this.callLogMessageId = null;
+    this.callLogPartnerId = null;
+    this.callLogGroupKey = params.groupKey;
+    this.callLogStartedByMe = true;
+    this.hasRemoteConnected = false;
+    this.connectedAtMs = null;
+
     this.state = {
       status: targets.length > 0 ? 'outgoing' : 'connected',
       callId,
@@ -497,6 +707,7 @@ class CallController {
       localStream: media.stream,
       localMuted: false,
       localCameraOff: media.cameraOff,
+      localSpeakerOn: true,
       participants: [],
       startedAt: Date.now(),
       notice:
@@ -505,13 +716,22 @@ class CallController {
           ? `Waiting for classmates in ${params.groupName} to join...`
           : `Calling ${targets.length} ${targets.length === 1 ? 'member' : 'members'} in ${params.groupName}...`),
       error: '',
+      mediaPermissionRetry: media.retry,
     };
     if (targets.length > 0) {
       this.startRingtone('outgoing');
     }
     this.emitState();
 
+    const createdLogIdPromise = this.createCallLogMessage({
+      mode: 'group',
+      callId,
+      callType: params.callType,
+      groupKey: params.groupKey,
+    });
+
     await this.joinCallRoom(callId);
+    const callLogMessageId = await createdLogIdPromise;
 
     const invitePayload = {
       callId,
@@ -520,6 +740,7 @@ class CallController {
       groupKey: params.groupKey,
       groupName: params.groupName,
       fromUser: meSummary,
+      callLogMessageId: this.callLogMessageId || callLogMessageId,
     };
 
     // Ring EVERY member in that departmental group simultaneously
@@ -553,14 +774,21 @@ class CallController {
           };
           this.emitState();
         }
-      }, 20000);
+      }, 25000);
     }
   }
 
   async joinOngoingGroupCall(banner: OngoingGroupCallBanner): Promise<void> {
     if (!this.currentUser || this.state.status !== 'idle') return;
-    const meSummary = toSummary(this.currentUser);
     const media = await this.acquireLocalMedia(banner.callType);
+
+    this.callLogMode = 'group';
+    this.callLogMessageId = null;
+    this.callLogPartnerId = null;
+    this.callLogGroupKey = banner.groupKey;
+    this.callLogStartedByMe = false;
+    this.hasRemoteConnected = false;
+    this.connectedAtMs = null;
 
     this.state = {
       status: 'connecting',
@@ -575,10 +803,12 @@ class CallController {
       localStream: media.stream,
       localMuted: false,
       localCameraOff: media.cameraOff,
+      localSpeakerOn: true,
       participants: [],
       startedAt: Date.now(),
       notice: media.warning,
       error: '',
+      mediaPermissionRetry: media.retry,
     };
     this.emitState();
     await this.joinCallRoom(banner.callId);
@@ -598,6 +828,7 @@ class CallController {
       startedAt: Date.now(),
       notice: media.warning,
       error: '',
+      mediaPermissionRetry: media.retry,
     };
     this.emitState();
 
@@ -617,14 +848,75 @@ class CallController {
     }
   }
 
+  async retryMediaPermission(): Promise<void> {
+    if (this.state.status === 'idle') return;
+    const needVideo =
+      this.state.callType === 'video' || this.state.mediaPermissionRetry?.target === 'cam_mic';
+
+    const perm = needVideo
+      ? await requestCameraAndMicrophonePermission()
+      : await requestMicrophonePermission();
+
+    if (!perm.ok) {
+      this.state = {
+        ...this.state,
+        notice: perm.message,
+        mediaPermissionRetry: {
+          label: perm.retryLabel,
+          message: perm.message,
+          guidance: perm.guidance,
+          target: needVideo ? 'cam_mic' : 'mic',
+        },
+      };
+      this.emitState();
+      return;
+    }
+
+    if (this.state.localStream) {
+      for (const t of this.state.localStream.getTracks()) {
+        t.stop();
+      }
+    }
+
+    const nextStream = perm.stream;
+    for (const audioTrack of nextStream.getAudioTracks()) {
+      audioTrack.enabled = !this.state.localMuted;
+    }
+    const hasVideo = nextStream.getVideoTracks().length > 0;
+    const nextCameraOff = hasVideo ? false : true;
+
+    this.state = {
+      ...this.state,
+      localStream: nextStream,
+      localCameraOff: nextCameraOff,
+      callType: hasVideo ? 'video' : this.state.callType,
+      notice: '',
+      mediaPermissionRetry: null,
+    };
+    this.attachLocalStreamToPeers(nextStream);
+    this.emitState();
+    this.broadcastMediaFlags();
+  }
+
   declineIncomingCall(): void {
     if (this.state.status !== 'incoming' || !this.state.callId || !this.currentUser) return;
     this.stopRingtone();
-    const callId = this.state.callId;
-    const mode = this.state.mode;
+    const { callId, mode, caller, callType, groupKey } = this.state;
     const myId = this.currentUser.id;
+    const snap = {
+      mode,
+      messageId: this.callLogMessageId,
+      partnerId: caller?.id || null,
+      groupKey,
+      callId,
+      callType,
+    };
+
     if (mode === 'dm') {
       void this.sendOneShotBroadcast(`call-room-${callId}`, 'call:declined', { userId: myId });
+      if (snap.messageId && snap.partnerId) {
+        void this.updateCallLogMessage('declined', null, snap);
+      }
     }
     this.resetToIdle();
   }
@@ -633,6 +925,18 @@ class CallController {
     const prev = this.state;
     if (prev.status === 'idle') return;
     this.stopRingtone();
+
+    const snap = {
+      mode: this.callLogMode || prev.mode,
+      messageId: this.callLogMessageId,
+      partnerId: this.callLogPartnerId || prev.targetUser?.id || null,
+      groupKey: this.callLogGroupKey || prev.groupKey,
+      callId: prev.callId,
+      callType: prev.callType,
+    };
+    const wasConnected = this.hasRemoteConnected;
+    const startedByMe = this.callLogStartedByMe;
+    const connectedAt = this.connectedAtMs || prev.startedAt;
 
     if (prev.status === 'outgoing' && prev.callId) {
       for (const uid of prev.targetUserIds) {
@@ -658,6 +962,17 @@ class CallController {
       });
     }
 
+    if (snap.messageId) {
+      if (wasConnected) {
+        const elapsed = connectedAt
+          ? Math.max(1, Math.round((Date.now() - connectedAt) / 1000))
+          : 1;
+        void this.updateCallLogMessage('ended', elapsed, snap);
+      } else if (startedByMe) {
+        void this.updateCallLogMessage('missed', null, snap);
+      }
+    }
+
     this.resetToIdle(reasonNotice);
   }
 
@@ -673,11 +988,21 @@ class CallController {
     this.broadcastMediaFlags();
   }
 
+  toggleSpeaker(): void {
+    this.state = { ...this.state, localSpeakerOn: !this.state.localSpeakerOn };
+    this.emitState();
+  }
+
   async toggleCamera(): Promise<void> {
     if (!this.state.localStream) {
       const media = await this.acquireLocalMedia('video');
       if (!media.stream) {
-        this.setTemporaryNotice(media.warning || 'Camera unavailable');
+        this.state = {
+          ...this.state,
+          notice: media.warning,
+          mediaPermissionRetry: media.retry,
+        };
+        this.emitState();
         return;
       }
       this.state = {
@@ -685,6 +1010,8 @@ class CallController {
         localStream: media.stream,
         localCameraOff: media.cameraOff,
         callType: 'video',
+        notice: '',
+        mediaPermissionRetry: null,
       };
       this.attachLocalStreamToPeers(media.stream);
       this.emitState();
@@ -695,23 +1022,38 @@ class CallController {
     const videoTracks = this.state.localStream.getVideoTracks();
     const nextOff = !this.state.localCameraOff;
     if (videoTracks.length === 0 && !nextOff) {
-      // Upgrade audio-only stream to include video
-      try {
-        const camStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: this.facingMode },
-          audio: false,
-        });
-        const newTrack = camStream.getVideoTracks()[0];
-        if (newTrack) {
-          this.state.localStream.addTrack(newTrack);
-          this.attachLocalStreamToPeers(this.state.localStream);
-          this.state = { ...this.state, localCameraOff: false, callType: 'video' };
-          this.emitState();
-          this.broadcastMediaFlags();
-          return;
-        }
-      } catch {
-        this.setTemporaryNotice('Could not access camera.');
+      const camPerm = await requestCameraAndMicrophonePermission();
+      if (!camPerm.ok) {
+        this.state = {
+          ...this.state,
+          notice: camPerm.message,
+          mediaPermissionRetry: {
+            label: camPerm.retryLabel,
+            message: camPerm.message,
+            guidance: camPerm.guidance,
+            target: 'cam_mic',
+          },
+        };
+        this.emitState();
+        return;
+      }
+      const newVideoTrack = camPerm.stream.getVideoTracks()[0];
+      // Stop duplicate audio tracks from camPerm; keep existing active audio tracks
+      for (const a of camPerm.stream.getAudioTracks()) {
+        a.stop();
+      }
+      if (newVideoTrack) {
+        this.state.localStream.addTrack(newVideoTrack);
+        this.attachLocalStreamToPeers(this.state.localStream);
+        this.state = {
+          ...this.state,
+          localCameraOff: false,
+          callType: 'video',
+          notice: '',
+          mediaPermissionRetry: null,
+        };
+        this.emitState();
+        this.broadcastMediaFlags();
         return;
       }
     }
@@ -782,6 +1124,30 @@ class CallController {
     }
   }
 
+  private markCallConnectedIfFirst() {
+    if (this.hasRemoteConnected) return;
+    this.hasRemoteConnected = true;
+    this.connectedAtMs = Date.now();
+    this.stopRingtone();
+    if (this.ringPulseTimer !== null) {
+      window.clearInterval(this.ringPulseTimer);
+      this.ringPulseTimer = null;
+    }
+    if (this.ringTimeoutTimer !== null) {
+      window.clearTimeout(this.ringTimeoutTimer);
+      this.ringTimeoutTimer = null;
+    }
+    this.state = {
+      ...this.state,
+      status: 'connected',
+      startedAt: this.connectedAtMs,
+    };
+    this.emitState();
+    if (this.callLogStartedByMe && this.callLogMessageId) {
+      void this.updateCallLogMessage('connected');
+    }
+  }
+
   private async joinCallRoom(callId: string) {
     if (!this.currentUser) return;
     if (this.roomChannel) {
@@ -822,21 +1188,7 @@ class CallController {
               muted: Boolean(entry?.muted),
               cameraOff: Boolean(entry?.cameraOff),
             });
-            this.stopRingtone();
-            if (this.ringPulseTimer !== null) {
-              window.clearInterval(this.ringPulseTimer);
-              this.ringPulseTimer = null;
-            }
-            if (this.ringTimeoutTimer !== null) {
-              window.clearTimeout(this.ringTimeoutTimer);
-              this.ringTimeoutTimer = null;
-            }
-            this.state = {
-              ...this.state,
-              status: 'connected',
-              startedAt: this.state.startedAt || Date.now(),
-            };
-            this.emitState();
+            this.markCallConnectedIfFirst();
             void this.connectToPeer(peerId);
           }
         }
@@ -876,6 +1228,17 @@ class CallController {
         const p = payload as { userId?: string };
         if (this.state.mode === 'dm' && p?.userId && p.userId !== myId) {
           this.stopRingtone();
+          const snap = {
+            mode: 'dm' as const,
+            messageId: this.callLogMessageId,
+            partnerId: this.callLogPartnerId || this.state.targetUser?.id || null,
+            groupKey: null,
+            callId: this.state.callId,
+            callType: this.state.callType,
+          };
+          if (snap.messageId && snap.partnerId) {
+            void this.updateCallLogMessage('declined', null, snap);
+          }
           this.resetToIdle('Call declined');
         }
       })
@@ -883,6 +1246,17 @@ class CallController {
         const p = payload as { userId?: string };
         if (this.state.mode === 'dm' && p?.userId && p.userId !== myId) {
           this.stopRingtone();
+          const snap = {
+            mode: 'dm' as const,
+            messageId: this.callLogMessageId,
+            partnerId: this.callLogPartnerId || this.state.targetUser?.id || null,
+            groupKey: null,
+            callId: this.state.callId,
+            callType: this.state.callType,
+          };
+          if (snap.messageId && snap.partnerId && this.callLogStartedByMe) {
+            void this.updateCallLogMessage('missed', null, snap);
+          }
           this.resetToIdle('User is busy on another call');
         }
       })
@@ -892,6 +1266,30 @@ class CallController {
         this.removePeer(p.userId);
         if (this.state.mode === 'dm') {
           this.stopRingtone();
+          const snap = {
+            mode: 'dm' as const,
+            messageId: this.callLogMessageId,
+            partnerId: this.callLogPartnerId || this.state.targetUser?.id || null,
+            groupKey: null,
+            callId: this.state.callId,
+            callType: this.state.callType,
+          };
+          const elapsed =
+            this.hasRemoteConnected && (this.connectedAtMs || this.state.startedAt)
+              ? Math.max(
+                  1,
+                  Math.round(
+                    (Date.now() - (this.connectedAtMs || this.state.startedAt || Date.now())) / 1000,
+                  ),
+                )
+              : null;
+          if (snap.messageId && snap.partnerId && this.callLogStartedByMe) {
+            void this.updateCallLogMessage(
+              this.hasRemoteConnected ? 'ended' : 'missed',
+              elapsed,
+              snap,
+            );
+          }
           this.resetToIdle('Call ended');
         } else {
           this.emitState();
@@ -958,13 +1356,7 @@ class CallController {
           remoteStream.addTrack(event.track);
         }
       }
-      this.stopRingtone();
-      this.state = {
-        ...this.state,
-        status: 'connected',
-        startedAt: this.state.startedAt || Date.now(),
-      };
-      this.emitState();
+      this.markCallConnectedIfFirst();
     };
 
     pc.onconnectionstatechange = () => {
@@ -979,7 +1371,6 @@ class CallController {
 
   private async connectToPeer(peerId: string) {
     if (!this.currentUser || !this.roomChannel) return;
-    // Deterministic initiator tie-breaker so only one peer creates the initial offer
     if (this.currentUser.id > peerId) return;
 
     const pc = this.getOrCreatePeerConnection(peerId);
@@ -1099,6 +1490,13 @@ class CallController {
       void supabase.removeChannel(this.roomChannel);
       this.roomChannel = null;
     }
+    this.callLogMessageId = null;
+    this.callLogPartnerId = null;
+    this.callLogGroupKey = null;
+    this.callLogMode = null;
+    this.callLogStartedByMe = false;
+    this.hasRemoteConnected = false;
+    this.connectedAtMs = null;
   }
 
   private resetToIdle(notice = '') {
@@ -1116,10 +1514,12 @@ class CallController {
       localStream: null,
       localMuted: false,
       localCameraOff: false,
+      localSpeakerOn: true,
       participants: [],
       startedAt: null,
       notice,
       error: '',
+      mediaPermissionRetry: null,
     };
     this.emitState();
     if (notice) {

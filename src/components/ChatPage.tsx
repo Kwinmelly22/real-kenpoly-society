@@ -51,6 +51,7 @@ import {
 import { uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
 import {
+  CallMessageBubble,
   ChatComposer,
   MessageActionModal,
   MessageDeleteConfirmModal,
@@ -111,6 +112,9 @@ function formatThreadPreview(message: ChatMessage, currentUserId: string): strin
   }
   if (message.type === 'video') {
     return `${prefix}Video${message.content ? ` · ${message.content}` : ''}`;
+  }
+  if (message.type === 'call') {
+    return `${prefix}${message.content || 'Call'}`;
   }
   return `${prefix}${message.content}`;
 }
@@ -1022,6 +1026,32 @@ export function ChatPage({
       void supabase.removeChannel(channel);
     };
   }, [inDirectChat, chatRoomId, activePartnerId, currentUser.id, token]);
+
+  useEffect(() => {
+    const handleCallLogUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        mode?: string;
+        partnerId?: string | null;
+        message?: ChatMessage;
+      }>).detail;
+      if (!detail || detail.mode !== 'dm') return;
+      if (inDirectChat && detail.partnerId === activePartnerId && detail.message) {
+        const incoming = { ...detail.message, deliveryStatus: 'delivered' as const };
+        setMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === incoming.id);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = incoming;
+            return next;
+          }
+          scrollActionRef.current = 'bottom';
+          return [...prev, incoming];
+        });
+      }
+    };
+    window.addEventListener('kenpoly:call-log-updated', handleCallLogUpdate);
+    return () => window.removeEventListener('kenpoly:call-log-updated', handleCallLogUpdate);
+  }, [inDirectChat, activePartnerId]);
 
   useLayoutEffect(() => {
     const action = scrollActionRef.current;
@@ -2199,7 +2229,30 @@ export function ChatPage({
                         />
                       )}
 
-                      {m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>}
+                      {m.type === 'call' ? (
+                        <CallMessageBubble
+                          content={m.content}
+                          durationSeconds={m.durationSeconds}
+                          callMeta={m.callMeta}
+                          isMine={mine}
+                          onCallBack={(callType) => {
+                            const target: UserSummary = selectedPartner || {
+                              id: activePartnerId || '',
+                              fullName: displayName,
+                              nickname: displayNickname,
+                              department: '',
+                              level: '',
+                              profilePhoto: null,
+                              isOwner: false,
+                            };
+                            if (target.id) {
+                              void callEngine.startDmCall(target, callType);
+                            }
+                          }}
+                        />
+                      ) : (
+                        m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>
+                      )}
                     </>
                   )}
 

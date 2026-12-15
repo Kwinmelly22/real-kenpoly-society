@@ -8,15 +8,13 @@ import {
   isValidNickname,
   isValidPin,
 } from '../constants/kenpoly';
-import { uploadFileToSupabaseStorageWithProgress } from '../lib/supabase';
 import type { User } from '../types';
-import {
-  compressProfilePhotoToJpeg,
-  createSafeImagePreviewUrl,
-  isAcceptableImageFile,
-  isHeicFile,
-} from '../utils/imageCompress';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
+import {
+  compressAndUploadProfilePhoto,
+  createInstantPhotoPreview,
+  type ProfilePhotoStage,
+} from '../utils/profilePhotoUpload';
 import { BrandMark } from './BrandMark';
 import { SiteFooter, type LegalPageType } from './SiteFooter';
 
@@ -40,7 +38,6 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [uploadedPhotoUrl, setUploadedPhotoUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const compressedFileRef = useRef<File | null>(null);
   const selectionVersionRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -48,7 +45,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
   const [nicknameError, setNicknameError] = useState('');
   const [pinMatchError, setPinMatchError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [uploadStage, setUploadStage] = useState<'compressing' | 'uploading' | 'saving' | null>(null);
+  const [uploadStage, setUploadStage] = useState<ProfilePhotoStage | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const submittingRef = useRef(false);
 
@@ -99,52 +96,37 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
     }
   }
 
-  async function handlePhotoChange(e: ChangeEvent<HTMLInputElement>) {
+  function handlePhotoChange(e: ChangeEvent<HTMLInputElement>) {
     const pickVersion = ++selectionVersionRef.current;
-    try {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      if (!isAcceptableImageFile(file)) {
-        setError('Unsupported file format. Please select a JPG, PNG, WebP, or iPhone HEIC photo.');
-        return;
-      }
-      if (file.size > 30 * 1024 * 1024) {
-        setError('Profile photo must be under 30MB.');
-        return;
-      }
-      setError('');
-      compressedFileRef.current = null;
-      setUploadedPhotoUrl(null);
-      setUploadStage(null);
-      setUploadProgress(null);
-      setPhotoFile(file);
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
 
-      if (isHeicFile(file)) {
-        const safeUrl = await createSafeImagePreviewUrl(file);
-        if (!mountedRef.current || selectionVersionRef.current !== pickVersion) {
-          if (safeUrl) URL.revokeObjectURL(safeUrl);
-          return;
-        }
-        setPhotoPreview((prev) => {
-          if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-          return safeUrl;
-        });
-      } else {
-        const nextUrl = URL.createObjectURL(file);
-        setPhotoPreview((prev) => {
-          if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-          return nextUrl;
-        });
+    setError('');
+    setUploadedPhotoUrl(null);
+    setUploadStage(null);
+    setUploadProgress(null);
+    setPhotoFile(file);
+
+    const immediateUrl = createInstantPhotoPreview(file, (upgradedUrl) => {
+      if (!mountedRef.current || selectionVersionRef.current !== pickVersion) {
+        URL.revokeObjectURL(upgradedUrl);
+        return;
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      setError(msg || 'Could not read selected photo. Please try another photo.');
-    }
+      setPhotoPreview((prev) => {
+        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+        return upgradedUrl;
+      });
+    });
+
+    setPhotoPreview((prev) => {
+      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+      return immediateUrl;
+    });
   }
 
   function clearPhoto() {
     selectionVersionRef.current += 1;
-    compressedFileRef.current = null;
     setUploadedPhotoUrl(null);
     setPhotoFile(null);
     if (photoPreview && photoPreview.startsWith('blob:')) {
@@ -230,25 +212,15 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
 
       let nextUploadedUrl = uploadedPhotoUrl;
       if (photoFile && !nextUploadedUrl) {
-        setUploadStage('compressing');
-        setUploadProgress(null);
-
-        const compressedAvatar =
-          compressedFileRef.current ?? (await compressProfilePhotoToJpeg(photoFile));
-        compressedFileRef.current = compressedAvatar;
-
-        if (!mountedRef.current) return;
-
-        setUploadStage('uploading');
-        setUploadProgress(10);
-
-        nextUploadedUrl = await uploadFileToSupabaseStorageWithProgress(
-          'avatars',
-          compressedAvatar,
-          (pct) => {
+        nextUploadedUrl = await compressAndUploadProfilePhoto(photoFile, {
+          userId: 'signup',
+          onStageChange: (stage) => {
+            if (mountedRef.current) setUploadStage(stage);
+          },
+          onProgress: (pct) => {
             if (mountedRef.current) setUploadProgress(pct);
           },
-        );
+        });
         if (!mountedRef.current) return;
         setUploadedPhotoUrl(nextUploadedUrl);
       }
@@ -496,7 +468,7 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
               ref={fileInputRef}
               id="signup-photo"
               type="file"
-              accept="image/*,.heic,.heif"
+              accept="image/*"
               onChange={handlePhotoChange}
               className="sr-only"
             />
