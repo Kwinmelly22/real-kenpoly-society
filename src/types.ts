@@ -27,6 +27,8 @@ export interface UserSummary {
   level: string;
   profilePhoto: string | null;
   isOwner: boolean;
+  lastSeenAt?: number | null;
+  isOnline?: boolean;
   artistRole?: ArtistRoleType | null;
   artistSkill?: string | null;
   artistVerified?: boolean;

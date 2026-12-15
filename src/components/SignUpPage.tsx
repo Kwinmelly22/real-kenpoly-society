@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Camera, Eye, EyeOff, X } from 'lucide-react';
 import {
   KENPOLY_DEPARTMENTS,
@@ -10,7 +10,12 @@ import {
 } from '../constants/kenpoly';
 import { uploadFileToSupabaseStorageWithProgress } from '../lib/supabase';
 import type { User } from '../types';
-import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
+import {
+  compressProfilePhotoToJpeg,
+  createSafeImagePreviewUrl,
+  isAcceptableImageFile,
+  isHeicFile,
+} from '../utils/imageCompress';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { BrandMark } from './BrandMark';
 import { SiteFooter, type LegalPageType } from './SiteFooter';
@@ -33,14 +38,34 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
 
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [uploadedPhotoUrl, setUploadedPhotoUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const compressedFileRef = useRef<File | null>(null);
+  const selectionVersionRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const [error, setError] = useState('');
   const [nicknameError, setNicknameError] = useState('');
   const [pinMatchError, setPinMatchError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [uploadStage, setUploadStage] = useState<'compressing' | 'uploading' | 'saving' | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (photoPreview && photoPreview.startsWith('blob:')) {
+        URL.revokeObjectURL(photoPreview);
+      }
+    };
+  }, [photoPreview]);
 
   function handleNicknameChange(val: string) {
     setNickname(val);
@@ -74,23 +99,53 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
     }
   }
 
-  function handlePhotoChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!isAcceptableImageFile(file)) {
-      setError('Please select a JPG, PNG, WebP, GIF, or HEIC image for your profile photo.');
-      return;
+  async function handlePhotoChange(e: ChangeEvent<HTMLInputElement>) {
+    const pickVersion = ++selectionVersionRef.current;
+    try {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      if (!isAcceptableImageFile(file)) {
+        setError('Unsupported file format. Please select a JPG, PNG, WebP, or iPhone HEIC photo.');
+        return;
+      }
+      if (file.size > 30 * 1024 * 1024) {
+        setError('Profile photo must be under 30MB.');
+        return;
+      }
+      setError('');
+      compressedFileRef.current = null;
+      setUploadedPhotoUrl(null);
+      setUploadStage(null);
+      setUploadProgress(null);
+      setPhotoFile(file);
+
+      if (isHeicFile(file)) {
+        const safeUrl = await createSafeImagePreviewUrl(file);
+        if (!mountedRef.current || selectionVersionRef.current !== pickVersion) {
+          if (safeUrl) URL.revokeObjectURL(safeUrl);
+          return;
+        }
+        setPhotoPreview((prev) => {
+          if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+          return safeUrl;
+        });
+      } else {
+        const nextUrl = URL.createObjectURL(file);
+        setPhotoPreview((prev) => {
+          if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+          return nextUrl;
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      setError(msg || 'Could not read selected photo. Please try another photo.');
     }
-    if (file.size > 15 * 1024 * 1024) {
-      setError('Profile photo must be under 15MB.');
-      return;
-    }
-    setError('');
-    setPhotoFile(file);
-    setPhotoPreview(URL.createObjectURL(file));
   }
 
   function clearPhoto() {
+    selectionVersionRef.current += 1;
+    compressedFileRef.current = null;
+    setUploadedPhotoUrl(null);
     setPhotoFile(null);
     if (photoPreview && photoPreview.startsWith('blob:')) {
       URL.revokeObjectURL(photoPreview);
@@ -173,19 +228,33 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
         return;
       }
 
-      let uploadedPhotoUrl: string | null = null;
-      if (photoFile) {
-        setUploadProgress(5);
-        const compressedAvatar = await compressImageFile(photoFile, {
-          maxDimension: 1080,
-          maxBytes: 480 * 1024,
-        });
-        uploadedPhotoUrl = await uploadFileToSupabaseStorageWithProgress(
+      let nextUploadedUrl = uploadedPhotoUrl;
+      if (photoFile && !nextUploadedUrl) {
+        setUploadStage('compressing');
+        setUploadProgress(null);
+
+        const compressedAvatar =
+          compressedFileRef.current ?? (await compressProfilePhotoToJpeg(photoFile));
+        compressedFileRef.current = compressedAvatar;
+
+        if (!mountedRef.current) return;
+
+        setUploadStage('uploading');
+        setUploadProgress(10);
+
+        nextUploadedUrl = await uploadFileToSupabaseStorageWithProgress(
           'avatars',
           compressedAvatar,
-          (pct) => setUploadProgress(pct),
+          (pct) => {
+            if (mountedRef.current) setUploadProgress(pct);
+          },
         );
+        if (!mountedRef.current) return;
+        setUploadedPhotoUrl(nextUploadedUrl);
       }
+
+      setUploadStage('saving');
+      setUploadProgress(nextUploadedUrl ? 100 : null);
 
       const formData = new FormData();
       formData.append('fullName', trimmedName);
@@ -194,8 +263,8 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
       formData.append('level', level);
       formData.append('pin', pin);
       formData.append('confirmPin', confirmPin);
-      if (uploadedPhotoUrl) {
-        formData.append('profilePhotoUrl', uploadedPhotoUrl);
+      if (nextUploadedUrl) {
+        formData.append('profilePhotoUrl', nextUploadedUrl);
       }
 
       const res = await fetchWithTimeout(
@@ -208,7 +277,10 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.token || !data.user) {
-        const msg = typeof data.error === 'string' ? data.error : 'Could not complete sign up.';
+        const msg =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : `Could not complete sign up (HTTP ${res.status}). Please try again.`;
         if (res.status === 409 || msg.toLowerCase().includes('nickname')) {
           setNicknameError('Nickname don already exist');
         } else if (msg.toLowerCase().includes('match')) {
@@ -221,11 +293,18 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
 
       onSuccess(data.token as string, data.user as User);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Network error. Please try again.');
+      setError(
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Network error while creating your account. Please try again.',
+      );
     } finally {
       submittingRef.current = false;
-      setSubmitting(false);
-      setUploadProgress(null);
+      if (mountedRef.current) {
+        setSubmitting(false);
+        setUploadStage(null);
+        setUploadProgress(null);
+      }
     }
   }
 
@@ -421,26 +500,68 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
               onChange={handlePhotoChange}
               className="sr-only"
             />
-            {photoPreview ? (
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <img
-                    src={photoPreview}
-                    alt="Profile preview"
-                    className="w-12 h-12 rounded-full object-cover border border-[#DDD6FE] shrink-0"
-                  />
-                  <span className="text-xs font-medium text-[#2E1065] dark:text-white truncate">
-                    {photoFile?.name}
-                  </span>
+            {photoFile ? (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] p-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {photoPreview ? (
+                      <img
+                        src={photoPreview}
+                        alt="Profile preview"
+                        onError={() => {
+                          if (photoPreview.startsWith('blob:')) URL.revokeObjectURL(photoPreview);
+                          setPhotoPreview(null);
+                        }}
+                        className="w-12 h-12 rounded-full object-cover border border-[#DDD6FE] shrink-0"
+                      />
+                    ) : (
+                      <div className="w-12 h-12 rounded-full bg-[#EDE9FE] dark:bg-[#231B36] text-[#5B21B6] dark:text-[#C4B5FD] flex items-center justify-center shrink-0">
+                        <Camera size={20} />
+                      </div>
+                    )}
+                    <span className="text-xs font-medium text-[#2E1065] dark:text-white truncate">
+                      {photoFile.name}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={clearPhoto}
+                    aria-label="Remove profile photo"
+                    className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#EDE9FE] dark:hover:bg-[#231B36] disabled:opacity-50"
+                  >
+                    <X size={18} />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={clearPhoto}
-                  aria-label="Remove profile photo"
-                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#EDE9FE] dark:hover:bg-[#231B36]"
-                >
-                  <X size={18} />
-                </button>
+
+                {submitting && uploadStage && (
+                  <div className="space-y-1" aria-live="polite">
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
+                      <span>
+                        {uploadStage === 'compressing'
+                          ? 'Optimizing & converting photo...'
+                          : uploadStage === 'saving'
+                            ? 'Creating account...'
+                            : (uploadProgress ?? 0) >= 90
+                              ? 'Finalizing upload...'
+                              : 'Uploading photo...'}
+                      </span>
+                      <span className="tabular-nums">
+                        {uploadProgress !== null ? `${uploadProgress}%` : ''}
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-[#EDE9FE] dark:bg-[#2A2042] overflow-hidden">
+                      {uploadProgress !== null ? (
+                        <div
+                          className="h-full bg-[#6D28D9] transition-all duration-150"
+                          style={{ width: `${uploadProgress}%` }}
+                        />
+                      ) : (
+                        <div className="h-full w-1/2 bg-[#6D28D9] animate-pulse rounded-full" />
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <label
@@ -460,9 +581,13 @@ export function SignUpPage({ onSuccess, onGoToSignIn, onOpenLegalPage }: SignUpP
             className="w-full min-h-[52px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white font-semibold text-base transition-all active:scale-[0.99] cursor-pointer mt-2"
           >
             {submitting
-              ? uploadProgress !== null
-                ? `Uploading Photo... ${uploadProgress}%`
-                : 'Creating Account...'
+              ? uploadStage === 'compressing'
+                ? 'Optimizing Photo...'
+                : uploadStage === 'uploading' && uploadProgress !== null
+                  ? uploadProgress >= 90
+                    ? 'Finalizing Photo...'
+                    : `Uploading Photo... ${uploadProgress}%`
+                  : 'Creating Account...'
               : 'Sign Up'}
           </button>
         </form>

@@ -16,10 +16,12 @@ import {
   Flame,
   MapPin,
   MessageCircle,
+  Phone,
   RefreshCw,
   Search,
   ShoppingBag,
   Trash2,
+  Video,
   X,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
@@ -31,6 +33,12 @@ import type {
   User,
   UserSummary,
 } from '../types';
+import { callEngine } from '../utils/callEngine';
+import {
+  formatPresenceStatusLabel,
+  isUserCurrentlyOnline,
+  useOnlineUserIds,
+} from '../utils/presence';
 import { formatClockTime, formatDuration, formatRelativeTime } from '../utils/time';
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
@@ -110,6 +118,7 @@ function formatThreadPreview(message: ChatMessage, currentUserId: string): strin
 interface SwipeableThreadRowProps {
   thread: ChatThread;
   currentUserId: string;
+  isPartnerOnline: boolean;
   isSwipedOpen: boolean;
   onSetSwipedOpen: (open: boolean) => void;
   onOpenThread: () => void;
@@ -120,6 +129,7 @@ interface SwipeableThreadRowProps {
 function SwipeableThreadRow({
   thread,
   currentUserId,
+  isPartnerOnline,
   isSwipedOpen,
   onSetSwipedOpen,
   onOpenThread,
@@ -236,6 +246,7 @@ function SwipeableThreadRow({
           src={thread.user.profilePhoto}
           alt={thread.user.fullName}
           size="md"
+          isOnline={isPartnerOnline}
           onClick={() => {
             if (!movedRef.current) onOpenProfile();
           }}
@@ -264,9 +275,28 @@ function SwipeableThreadRow({
             @{thread.user.nickname}
           </p>
           <div className="mt-0.5 flex items-center justify-between gap-2">
-            <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
-              {formatThreadPreview(thread.lastMessage, currentUserId)}
-            </p>
+            <div className="min-w-0 flex items-center gap-1">
+              {thread.lastMessage.senderId === currentUserId && !thread.lastMessage.isDeleted && (
+                thread.lastMessage.isRead ? (
+                  <CheckCheck
+                    size={13}
+                    strokeWidth={2.2}
+                    className="text-zinc-400 shrink-0"
+                    aria-label="Seen"
+                  />
+                ) : (
+                  <Check
+                    size={13}
+                    strokeWidth={2.2}
+                    className="text-zinc-400 shrink-0"
+                    aria-label="Delivered"
+                  />
+                )
+              )}
+              <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+                {formatThreadPreview(thread.lastMessage, currentUserId)}
+              </p>
+            </div>
             {thread.unreadCount > 0 && (
               <span className="min-w-[20px] h-[20px] px-1.5 rounded-full bg-[#6D28D9] text-white text-[10px] font-bold flex items-center justify-center shrink-0 tabular-nums">
                 {thread.unreadCount > 99 ? '99+' : thread.unreadCount}
@@ -346,7 +376,11 @@ export function ChatPage({
   const [deleteMsgBusy, setDeleteMsgBusy] = useState(false);
   const [markingAllRead, setMarkingAllRead] = useState(false);
   const [markAllReadNotice, setMarkAllReadNotice] = useState('');
+  const [partnerPresenceMap, setPartnerPresenceMap] = useState<
+    Record<string, { lastSeenAt: number; isOnline: boolean }>
+  >({});
 
+  const onlineUserIds = useOnlineUserIds();
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollActionRef = useRef<'bottom' | 'preserve' | 'none'>('none');
@@ -354,6 +388,7 @@ export function ChatPage({
   const prevScrollTopRef = useRef<number>(0);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const dmChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
 
   // Stable refs so callbacks/props never trigger re-fetch loops
   const onUnreadRef = useRef(onUnreadMessagesChanged);
@@ -597,12 +632,21 @@ export function ChatPage({
               prev.id === incomingHeader.id &&
               prev.fullName === incomingHeader.fullName &&
               prev.nickname === incomingHeader.nickname &&
-              prev.profilePhoto === incomingHeader.profilePhoto
+              prev.profilePhoto === incomingHeader.profilePhoto &&
+              prev.lastSeenAt === incomingHeader.lastSeenAt &&
+              prev.isOnline === incomingHeader.isOnline
             ) {
               return prev;
             }
             return incomingHeader;
           });
+          setPartnerPresenceMap((prev) => ({
+            ...prev,
+            [incomingHeader.id]: {
+              lastSeenAt: Number(incomingHeader.lastSeenAt || 0),
+              isOnline: Boolean(incomingHeader.isOnline),
+            },
+          }));
         }
         if (data.activeMarketItem) {
           setPinnedMarketItem(data.activeMarketItem as MarketplaceItem);
@@ -632,6 +676,15 @@ export function ChatPage({
         clearPartnerUnread(partnerId);
         void saveCachedDmMessages(currentUser.id, roomId, serverMsgs, more, cursor);
         onUnreadRef.current?.();
+        if (dmChannelRef.current) {
+          void dmChannelRef.current
+            .send({
+              type: 'broadcast',
+              event: 'dm:read',
+              payload: { readerId: currentUser.id, readAt: Date.now() },
+            })
+            .catch(() => {});
+        }
       } catch {
         if (mountedRef.current) {
           if (hasCached) {
@@ -732,13 +785,88 @@ export function ChatPage({
     return () => window.removeEventListener('online', handleOnline);
   }, [inDirectChat, activePartnerId, chatRoomId, loadThreads, loadConversation]);
 
-  // Single scoped Supabase Realtime subscription for the active DM room (appends ONLY new messages; no polling refetch)
+  // Periodically refresh partner lastSeenAt in active DM header & thread list
+  useEffect(() => {
+    const targetIds = inDirectChat && activePartnerId
+      ? [activePartnerId]
+      : threads.slice(0, 30).map((t) => t.user.id);
+    if (targetIds.length === 0) return;
+
+    let cancelled = false;
+    const refreshPresence = async () => {
+      try {
+        const res = await fetchWithTimeout(
+          `/api/presence/users?ids=${encodeURIComponent(targetIds.join(','))}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          DM_TIMEOUT_MS,
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json().catch(() => ({}));
+        if (data.users && typeof data.users === 'object' && !cancelled) {
+          setPartnerPresenceMap((prev) => ({ ...prev, ...data.users }));
+        }
+      } catch {
+        // Ignore transient presence poll error
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshPresence();
+      }
+    }, 25000);
+    if (inDirectChat && activePartnerId) {
+      void refreshPresence();
+    }
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [inDirectChat, activePartnerId, threads.length, token]);
+
+  // Single scoped Supabase Realtime subscription for the active DM room (appends ONLY new messages + real-time read receipts)
   useEffect(() => {
     if (!inDirectChat || !chatRoomId || !activePartnerId) return;
     let active = true;
 
     const channel = supabase
-      .channel(`dm-${chatRoomId}`)
+      .channel(`dm-${chatRoomId}`, {
+        config: { broadcast: { self: false } },
+      })
+      .on('broadcast', { event: 'dm:read' }, ({ payload }) => {
+        if (!active) return;
+        const p = payload as { readerId?: string };
+        if (p?.readerId === activePartnerId) {
+          setMessages((prev) => {
+            let changed = false;
+            const next = prev.map((m) => {
+              if (m.senderId === currentUser.id && !m.isRead) {
+                changed = true;
+                return { ...m, isRead: true };
+              }
+              return m;
+            });
+            if (changed) {
+              void saveCachedDmMessages(
+                currentUser.id,
+                chatRoomId,
+                next,
+                hasMoreMessagesRef.current,
+                oldestCursorRef.current,
+              );
+            }
+            return changed ? next : prev;
+          });
+          setThreads((prev) => {
+            const next = prev.map((t) =>
+              t.user.id === activePartnerId && t.lastMessage.senderId === currentUser.id && !t.lastMessage.isRead
+                ? { ...t, lastMessage: { ...t.lastMessage, isRead: true } }
+                : t,
+            );
+            return next;
+          });
+        }
+      })
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'messages' },
@@ -770,6 +898,13 @@ export function ChatPage({
           if (deletedForMe) {
             setMessages((prev) => prev.filter((m) => m.id !== rowId));
             return;
+          }
+
+          // Fast path for read-receipt updates from postgres_changes
+          if (payload.eventType === 'UPDATE' && typeof row.is_read === 'boolean' && row.is_read) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === rowId ? { ...m, isRead: true } : m)),
+            );
           }
 
           void (async () => {
@@ -852,6 +987,13 @@ export function ChatPage({
                   .eq('receiver_id', currentUser.id);
                 clearPartnerUnread(activePartnerId);
                 onUnreadRef.current?.();
+                void channel
+                  .send({
+                    type: 'broadcast',
+                    event: 'dm:read',
+                    payload: { readerId: currentUser.id, readAt: Date.now() },
+                  })
+                  .catch(() => {});
               }
             } catch {
               // Ignore transient realtime single-message fetch failure
@@ -859,10 +1001,24 @@ export function ChatPage({
           })();
         },
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          dmChannelRef.current = channel;
+          void channel
+            .send({
+              type: 'broadcast',
+              event: 'dm:read',
+              payload: { readerId: currentUser.id, readAt: Date.now() },
+            })
+            .catch(() => {});
+        }
+      });
 
     return () => {
       active = false;
+      if (dmChannelRef.current === channel) {
+        dmChannelRef.current = null;
+      }
       void supabase.removeChannel(channel);
     };
   }, [inDirectChat, chatRoomId, activePartnerId, currentUser.id, token]);
@@ -1541,20 +1697,30 @@ export function ChatPage({
                 </div>
               )}
               <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
-                {threads.map((thread) => (
-                  <SwipeableThreadRow
-                    key={thread.user.id}
-                    thread={thread}
-                    currentUserId={currentUser.id}
-                    isSwipedOpen={swipedThreadId === thread.user.id}
-                    onSetSwipedOpen={(open) =>
-                      setSwipedThreadId(open ? thread.user.id : null)
-                    }
-                    onOpenThread={() => openPartnerConversation(thread.user)}
-                    onOpenProfile={() => onOpenProfile(thread.user.id)}
-                    onRequestDelete={() => setConfirmDeleteUser(thread.user)}
-                  />
-                ))}
+                {threads.map((thread) => {
+                  const presenceEntry = partnerPresenceMap[thread.user.id];
+                  const isThreadOnline = isUserCurrentlyOnline(
+                    thread.user.id,
+                    onlineUserIds,
+                    presenceEntry?.isOnline ?? thread.user.isOnline,
+                    presenceEntry?.lastSeenAt ?? thread.user.lastSeenAt,
+                  );
+                  return (
+                    <SwipeableThreadRow
+                      key={thread.user.id}
+                      thread={thread}
+                      currentUserId={currentUser.id}
+                      isPartnerOnline={isThreadOnline}
+                      isSwipedOpen={swipedThreadId === thread.user.id}
+                      onSetSwipedOpen={(open) =>
+                        setSwipedThreadId(open ? thread.user.id : null)
+                      }
+                      onOpenThread={() => openPartnerConversation(thread.user)}
+                      onOpenProfile={() => onOpenProfile(thread.user.id)}
+                      onRequestDelete={() => setConfirmDeleteUser(thread.user)}
+                    />
+                  );
+                })}
               </div>
               {hasMoreThreads && (
                 <div className="p-3 border-t border-[#F3EEFF] dark:border-[#2C2342] text-center">
@@ -1617,11 +1783,20 @@ export function ChatPage({
 
   const displayName = selectedPartner?.fullName || 'Student';
   const displayNickname = selectedPartner?.nickname || 'student';
+  const partnerPresence = activePartnerId ? partnerPresenceMap[activePartnerId] : undefined;
+  const partnerLastSeenAt = partnerPresence?.lastSeenAt ?? selectedPartner?.lastSeenAt ?? null;
+  const partnerIsOnline = isUserCurrentlyOnline(
+    activePartnerId,
+    onlineUserIds,
+    partnerPresence?.isOnline ?? selectedPartner?.isOnline,
+    partnerLastSeenAt,
+  );
+  const presenceLabel = formatPresenceStatusLabel(partnerIsOnline, partnerLastSeenAt);
 
   return (
     <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] flex flex-col h-[calc(100vh-132px)] lg:h-[calc(100vh-110px)] min-h-[440px] overflow-hidden">
       {/* Chat Header — Always rendered immediately without flickering */}
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342] shrink-0">
+      <div className="flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342] shrink-0">
         <button
           type="button"
           onClick={() => {
@@ -1646,6 +1821,7 @@ export function ChatPage({
           src={selectedPartner?.profilePhoto ?? null}
           alt={displayName}
           size="md"
+          isOnline={partnerIsOnline}
           onClick={() => {
             if (activePartnerId) onOpenProfile(activePartnerId);
           }}
@@ -1661,14 +1837,64 @@ export function ChatPage({
           >
             {displayName}
           </button>
+          <p
+            className={`text-xs truncate ${
+              partnerIsOnline
+                ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                : 'font-medium text-[#6B5F7A] dark:text-[#9D92B3]'
+            }`}
+          >
+            {presenceLabel}
+          </p>
+        </div>
+
+        {/* Audio & Video Call Buttons */}
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
+            disabled={!activePartnerId}
             onClick={() => {
-              if (activePartnerId) onOpenProfile(activePartnerId);
+              const target: UserSummary = selectedPartner || {
+                id: activePartnerId || '',
+                fullName: displayName,
+                nickname: displayNickname,
+                department: '',
+                level: '',
+                profilePhoto: null,
+                isOwner: false,
+              };
+              if (target.id) {
+                void callEngine.startDmCall(target, 'audio');
+              }
             }}
-            className="block text-left text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] hover:underline truncate cursor-pointer"
+            aria-label={`Audio call ${displayName}`}
+            title="Audio call"
+            className="min-w-[42px] min-h-[42px] flex items-center justify-center rounded-xl text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-40 cursor-pointer"
           >
-            @{displayNickname}
+            <Phone size={19} />
+          </button>
+          <button
+            type="button"
+            disabled={!activePartnerId}
+            onClick={() => {
+              const target: UserSummary = selectedPartner || {
+                id: activePartnerId || '',
+                fullName: displayName,
+                nickname: displayNickname,
+                department: '',
+                level: '',
+                profilePhoto: null,
+                isOwner: false,
+              };
+              if (target.id) {
+                void callEngine.startDmCall(target, 'video');
+              }
+            }}
+            aria-label={`Video call ${displayName}`}
+            title="Video call"
+            className="min-w-[42px] min-h-[42px] flex items-center justify-center rounded-xl text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-40 cursor-pointer"
+          >
+            <Video size={20} />
           </button>
         </div>
       </div>
@@ -1977,7 +2203,7 @@ export function ChatPage({
                     </>
                   )}
 
-                  {/* Time + Edited + Sending/Delivered State */}
+                  {/* Time + Edited + WhatsApp-Style Ticks (1 grey tick delivered, 2 grey ticks viewed) */}
                   <div
                     className={`mt-1 flex items-center justify-end gap-1.5 text-[10px] tabular-nums ${
                       mine ? 'text-[#EDE9FE]' : 'text-[#5B4B75] dark:text-zinc-300'
@@ -1986,17 +2212,23 @@ export function ChatPage({
                     {m.editedAt && !m.isDeleted && <span>Edited ·</span>}
                     <span>{formatClockTime(m.createdAt)}</span>
                     {mine && !m.isDeleted && (
-                      <span className="inline-flex items-center gap-0.5">
+                      <span className="inline-flex items-center">
                         {m.deliveryStatus === 'sending' ? (
-                          <>
-                            <Clock size={11} />
-                            <span>Sending...</span>
-                          </>
+                          <Clock size={12} className="text-zinc-300" aria-label="Sending" />
+                        ) : m.isRead ? (
+                          <CheckCheck
+                            size={14}
+                            strokeWidth={2.25}
+                            className="text-zinc-300"
+                            aria-label="Viewed"
+                          />
                         ) : (
-                          <>
-                            <CheckCheck size={12} />
-                            <span>Delivered</span>
-                          </>
+                          <Check
+                            size={13}
+                            strokeWidth={2.25}
+                            className="text-zinc-300"
+                            aria-label="Delivered"
+                          />
                         )}
                       </span>
                     )}

@@ -8,7 +8,12 @@ import {
 } from '../constants/kenpoly';
 import { uploadFileToSupabaseStorageWithProgress } from '../lib/supabase';
 import type { User } from '../types';
-import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
+import {
+  compressProfilePhotoToJpeg,
+  createSafeImagePreviewUrl,
+  isAcceptableImageFile,
+  isHeicFile,
+} from '../utils/imageCompress';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
 
@@ -37,15 +42,26 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
 
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [uploadStage, setUploadStage] = useState<'compressing' | 'uploading' | 'saving' | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadedPhotoUrl, setUploadedPhotoUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const compressedFileRef = useRef<File | null>(null);
+  const selectionVersionRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const [confirmExitOpen, setConfirmExitOpen] = useState(false);
   const [exitingDept, setExitingDept] = useState(false);
   const [error, setError] = useState('');
   const [nicknameError, setNicknameError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     fetchWithTimeout(
@@ -72,30 +88,49 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
     };
   }, [photoPreview]);
 
-  function handlePhotoChange(e: ChangeEvent<HTMLInputElement>) {
+  async function handlePhotoChange(e: ChangeEvent<HTMLInputElement>) {
+    const pickVersion = ++selectionVersionRef.current;
     try {
       const file = e.target.files?.[0];
       if (!file) return;
       if (!isAcceptableImageFile(file)) {
-        setError('Please select a JPG, PNG, WebP, GIF, or HEIC image.');
+        setError('Unsupported file format. Please select a JPG, PNG, WebP, or iPhone HEIC photo.');
         return;
       }
-      if (file.size > 15 * 1024 * 1024) {
-        setError('Profile photo must be under 15MB.');
+      if (file.size > 30 * 1024 * 1024) {
+        setError('Profile photo must be under 30MB.');
         return;
       }
       setError('');
+      compressedFileRef.current = null;
       setUploadedPhotoUrl(null);
+      setUploadStage(null);
       setUploadProgress(null);
-      if (photoPreview) URL.revokeObjectURL(photoPreview);
       setPhotoFile(file);
-      setPhotoPreview(URL.createObjectURL(file));
+
+      if (isHeicFile(file)) {
+        const safeUrl = await createSafeImagePreviewUrl(file);
+        if (!mountedRef.current || selectionVersionRef.current !== pickVersion) {
+          if (safeUrl) URL.revokeObjectURL(safeUrl);
+          return;
+        }
+        setPhotoPreview((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return safeUrl;
+        });
+      } else {
+        const nextUrl = URL.createObjectURL(file);
+        setPhotoPreview((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return nextUrl;
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('denied')) {
         setError('Please allow Photo access in Settings to change your profile photo.');
       } else {
-        setError('Could not read selected photo. Please try another photo.');
+        setError(msg || 'Could not read selected photo. Please try another photo.');
       }
     }
   }
@@ -175,17 +210,32 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
 
       let nextPhotoUrl = uploadedPhotoUrl;
       if (photoFile && !nextPhotoUrl) {
-        setUploadProgress(5);
-        const compressedPhoto = await compressImageFile(photoFile, {
-          maxDimension: 1080,
-          maxBytes: 480 * 1024,
-        });
+        setUploadStage('compressing');
+        setUploadProgress(null);
+
+        const compressedPhoto =
+          compressedFileRef.current ?? (await compressProfilePhotoToJpeg(photoFile));
+        compressedFileRef.current = compressedPhoto;
+
+        if (!mountedRef.current) return;
+
+        setUploadStage('uploading');
+        setUploadProgress(10);
+
         nextPhotoUrl = await uploadFileToSupabaseStorageWithProgress(
           'avatars',
           compressedPhoto,
-          (pct) => setUploadProgress(pct),
+          (pct) => {
+            if (mountedRef.current) setUploadProgress(pct);
+          },
         );
+        if (!mountedRef.current) return;
         setUploadedPhotoUrl(nextPhotoUrl);
+      }
+
+      if (photoFile) {
+        setUploadStage('saving');
+        setUploadProgress(100);
       }
 
       const formData = new FormData();
@@ -214,11 +264,14 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.user) {
-        const msg = typeof data.error === 'string' ? data.error : 'Could not update profile.';
+        const msg =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : `Could not update profile (HTTP ${res.status}). Please try again.`;
         if (res.status === 409 || msg.toLowerCase().includes('nickname')) {
           setNicknameError(msg);
         } else {
-          setError(photoFile ? `Upload failed, tap to retry (${msg})` : msg);
+          setError(msg);
         }
         return;
       }
@@ -226,11 +279,17 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
       onSaved(data.user as User);
       onBack();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network error. Please try again.';
-      setError(photoFile ? `Upload failed, tap to retry (${msg})` : msg);
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Network error while saving profile. Please check your connection and try again.';
+      setError(msg);
     } finally {
-      setSaving(false);
-      setUploadProgress(null);
+      if (mountedRef.current) {
+        setSaving(false);
+        setUploadStage(null);
+        setUploadProgress(null);
+      }
     }
   }
 
@@ -489,17 +548,31 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
               <span>{photoFile ? 'Change Selected Photo' : 'Change Photo'}</span>
             </label>
           </div>
-          {uploadProgress !== null && (
-            <div className="mt-3 space-y-1">
+          {saving && uploadStage && (
+            <div className="mt-3 space-y-1" aria-live="polite">
               <div className="flex items-center justify-between text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
-                <span>Uploading photo...</span>
-                <span className="tabular-nums">{uploadProgress}%</span>
+                <span>
+                  {uploadStage === 'compressing'
+                    ? 'Optimizing & converting photo...'
+                    : uploadStage === 'saving'
+                      ? 'Saving profile photo...'
+                      : (uploadProgress ?? 0) >= 90
+                        ? 'Finalizing upload...'
+                        : 'Uploading photo...'}
+                </span>
+                <span className="tabular-nums">
+                  {uploadProgress !== null ? `${uploadProgress}%` : ''}
+                </span>
               </div>
               <div className="w-full h-1.5 rounded-full bg-[#EDE9FE] dark:bg-[#2A2042] overflow-hidden">
-                <div
-                  className="h-full bg-[#6D28D9] transition-all duration-150"
-                  style={{ width: `${uploadProgress}%` }}
-                />
+                {uploadProgress !== null ? (
+                  <div
+                    className="h-full bg-[#6D28D9] transition-all duration-150"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                ) : (
+                  <div className="h-full w-1/2 bg-[#6D28D9] animate-pulse rounded-full" />
+                )}
               </div>
             </div>
           )}
@@ -511,9 +584,13 @@ export function EditProfilePage({ user, token, onBack, onSaved }: EditProfilePag
           className="w-full min-h-[50px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
         >
           {saving
-            ? uploadProgress !== null
-              ? `Uploading... ${uploadProgress}%`
-              : 'Saving Changes...'
+            ? uploadStage === 'compressing'
+              ? 'Optimizing Photo...'
+              : uploadStage === 'saving'
+                ? 'Saving Profile...'
+                : uploadProgress !== null
+                  ? `Uploading Photo... ${uploadProgress}%`
+                  : 'Saving Changes...'
             : error && photoFile
               ? 'Retry Save Changes'
               : 'Save Changes'}

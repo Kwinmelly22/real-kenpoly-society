@@ -595,6 +595,30 @@ export async function handleGroupsRoutes(
     });
   }
 
+  if (path === '/api/department-group/call-targets' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const membership = await ensureUserDepartmentMembershipStrict(auth.user);
+    if (!membership || auth.user.departmentUnlocked) {
+      return errorResponse('Only active members of this departmental group can start a call.', 403);
+    }
+
+    const groupKey = makeGroupKey(membership.department, membership.level);
+    const groupName = makeGroupName(membership.department, membership.level);
+    const allMembers = await getStrictMembersList(membership.department, membership.level);
+    const otherMembers = allMembers
+      .filter((m) => m.id !== auth.user.id)
+      .map(({ joinedAt: _j, ...m }) => m);
+
+    return jsonResponse({
+      groupKey,
+      groupName,
+      totalMembers: allMembers.length,
+      members: otherMembers,
+      memberIds: otherMembers.map((m) => m.id),
+    });
+  }
+
   if (path === '/api/department-group/members' && method === 'GET') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
@@ -927,6 +951,58 @@ export async function handleGroupsRoutes(
   }
 
   const singleGroupMsgMatch = path.match(/^\/api\/department-group\/messages\/([^/]+)$/);
+  const singleGroupMsgFetchMatch = path.match(/^\/api\/department-group\/messages\/single\/([^/]+)$/);
+  if (singleGroupMsgFetchMatch && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const membership = await ensureUserDepartmentMembershipStrict(auth.user);
+    if (!membership || auth.user.departmentUnlocked) {
+      return errorResponse('Only active members of this departmental group can view messages.', 403);
+    }
+    const groupKey = makeGroupKey(membership.department, membership.level);
+    const msgId = decodeURIComponent(singleGroupMsgFetchMatch[1]);
+    const [{ data: r }, msgMeta, badgeMap] = await Promise.all([
+      supabase
+        .from('group_messages')
+        .select('id, group_key, sender_id, type, content, media_url, media_urls, duration_seconds, created_at')
+        .eq('id', msgId)
+        .eq('group_key', groupKey)
+        .maybeSingle(),
+      getMsgMetaStore(),
+      getArtistBadgesMap(),
+    ]);
+    if (!r) return errorResponse('Group message not found.', 404);
+    const profilesMap = await fetchProfilesMap([String(r.sender_id)]);
+    const sender = profilesMap.get(String(r.sender_id));
+    if (!sender) return errorResponse('Sender not found.', 404);
+    const mMeta = msgMeta.group[msgId] || {};
+    const isDeleted = Boolean(mMeta.isDeleted);
+    const mediaUrls = isDeleted
+      ? []
+      : parseMediaUrls(typeof r.media_url === 'string' ? r.media_url : null, r.media_urls);
+    return jsonResponse({
+      message: {
+        id: msgId,
+        groupKey: String(r.group_key),
+        senderId: String(r.sender_id),
+        type: isDeleted ? 'text' : String(r.type || 'text'),
+        content: isDeleted ? 'This message was deleted' : String(r.content || ''),
+        mediaUrl: isDeleted ? null : mediaUrls[0] ?? (typeof r.media_url === 'string' ? r.media_url : null),
+        mediaUrls,
+        durationSeconds: isDeleted
+          ? null
+          : r.duration_seconds !== null && r.duration_seconds !== undefined
+            ? Number(r.duration_seconds)
+            : null,
+        editedAt: isDeleted ? null : mMeta.editedAt ?? null,
+        isDeleted,
+        replyTo: isDeleted ? null : mMeta.replyTo ?? null,
+        createdAt: Number(r.created_at),
+        sender: applyArtistBadgeToUserSummary(formatUserSummary(sender), badgeMap),
+      },
+    });
+  }
+
   if (singleGroupMsgMatch && method === 'PATCH') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);

@@ -37,12 +37,15 @@ import {
   saveCachedStatuses,
   updateCachedPostInFeed,
 } from '../utils/network';
+import { callEngine } from '../utils/callEngine';
+import { startGlobalOnlinePresence } from '../utils/presence';
 import { AddStatusModal } from './AddStatusModal';
 import { ArtistMeetPage } from './ArtistMeetPage';
 import { Avatar } from './Avatar';
 import { BlockedUsersPage } from './BlockedUsersPage';
 import { BoriMapPage } from './BoriMapPage';
 import { BrandMark } from './BrandMark';
+import { CallModal } from './CallModal';
 import { ChatPage } from './ChatPage';
 import { CreatePostModal } from './CreatePostModal';
 import { CrushAnonymousPage } from './CrushAnonymousPage';
@@ -287,6 +290,25 @@ export function HomePage({
       window.removeEventListener('beforeunload', handleLeave);
     };
   }, [token]);
+
+  // Global online presence tracking & incoming call listener (DM + Departmental Group Calls)
+  useEffect(() => {
+    const stopPresence = startGlobalOnlinePresence(user.id);
+    const stopCalls = callEngine.initForUser(user);
+    return () => {
+      stopPresence();
+      stopCalls();
+    };
+  }, [
+    user.id,
+    user.fullName,
+    user.nickname,
+    user.department,
+    user.level,
+    user.departmentUnlocked,
+    user.profilePhoto,
+    user.isOwner,
+  ]);
 
   const fetchStatuses = useCallback(async () => {
     try {
@@ -1840,6 +1862,9 @@ export function HomePage({
         onClose={() => setPhotoTarget(null)}
         onPhotoUpdated={handleProfileOrPhotoUpdated}
       />
+
+      {/* Global Audio / Video Call Overlay (1-on-1 DM & Departmental Group Calls) */}
+      <CallModal currentUser={user} />
     </div>
   );
 }

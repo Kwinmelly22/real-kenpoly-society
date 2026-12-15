@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, CheckCheck, Clock, RefreshCw, Users } from 'lucide-react';
+import { ArrowLeft, CheckCheck, Clock, Phone, RefreshCw, Users, Video } from 'lucide-react';
+import { supabase } from '../lib/supabase';
 import type {
   DepartmentGroupMessage,
   DepartmentGroupSummary,
   User,
 } from '../types';
+import {
+  callEngine,
+  type CallType,
+  type OngoingGroupCallBanner,
+} from '../utils/callEngine';
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
   fetchWithTimeout,
@@ -62,6 +68,8 @@ export function DepartmentGroupChatPage({
   const [editMsgBusy, setEditMsgBusy] = useState(false);
   const [confirmDeleteMsg, setConfirmDeleteMsg] = useState<DepartmentGroupMessage | null>(null);
   const [deleteMsgBusy, setDeleteMsgBusy] = useState(false);
+  const [startingGroupCall, setStartingGroupCall] = useState<CallType | null>(null);
+  const [ongoingGroupCall, setOngoingGroupCall] = useState<OngoingGroupCallBanner | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -249,7 +257,7 @@ export function DepartmentGroupChatPage({
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       void loadMessages(true);
-    }, 4000);
+    }, 12000);
     const handleOnline = () => {
       void loadMessages(messagesLengthRef.current > 0);
     };
@@ -259,7 +267,94 @@ export function DepartmentGroupChatPage({
       window.removeEventListener('online', handleOnline);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser.id, token]);
+  }, [currentUser.id, groupKey, token]);
+
+  // Listen for ongoing calls in this exact departmental group
+  useEffect(() => {
+    return callEngine.subscribeGroupBanner((banner) => {
+      if (banner && banner.groupKey === groupKey) {
+        setOngoingGroupCall(banner);
+      } else {
+        setOngoingGroupCall(null);
+      }
+    });
+  }, [groupKey]);
+
+  // Real-time Supabase subscription for instant departmental group messages, edits, and deletes
+  useEffect(() => {
+    if (!groupKey || currentUser.departmentUnlocked) return;
+    let active = true;
+    const channel = supabase
+      .channel(`dept-group-${groupKey}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'group_messages' },
+        (payload) => {
+          if (!active) return;
+          const row = (
+            payload.eventType === 'DELETE' ? payload.old : payload.new
+          ) as Record<string, unknown> | null;
+          if (!row) return;
+          const rowGroupKey = typeof row.group_key === 'string' ? row.group_key : '';
+          const rowId = typeof row.id === 'string' ? row.id : '';
+          if (!rowId) return;
+
+          if (payload.eventType === 'DELETE') {
+            setMessages((prev) => prev.filter((m) => m.id !== rowId));
+            return;
+          }
+          if (rowGroupKey && rowGroupKey !== groupKey) return;
+
+          void (async () => {
+            try {
+              const res = await fetchWithTimeout(
+                `/api/department-group/messages/single/${encodeURIComponent(rowId)}`,
+                { headers: { Authorization: `Bearer ${token}` } },
+                DEFAULT_FETCH_TIMEOUT_MS,
+              );
+              const data = await res.json().catch(() => ({}));
+              if (!active || !res.ok || !data.message) return;
+              const hydrated: DepartmentGroupMessage = {
+                ...(data.message as DepartmentGroupMessage),
+                deliveryStatus: 'delivered',
+              };
+              const el = containerRef.current;
+              const nearBottom = el ? el.scrollHeight - el.scrollTop - el.clientHeight < 140 : true;
+              setMessages((prev) => {
+                const idx = prev.findIndex((m) => m.id === hydrated.id);
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = hydrated;
+                  return next;
+                }
+                const optimisticMatch =
+                  hydrated.senderId === currentUser.id &&
+                  prev.some(
+                    (m) =>
+                      m.deliveryStatus === 'sending' &&
+                      m.type === hydrated.type &&
+                      m.content === hydrated.content &&
+                      Math.abs(m.createdAt - hydrated.createdAt) < 15000,
+                  );
+                if (optimisticMatch) return prev;
+                if (nearBottom) {
+                  scrollActionRef.current = 'bottom';
+                }
+                return [...prev, hydrated];
+              });
+            } catch {
+              // Fall back cleanly to background sync
+            }
+          })();
+        },
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      void supabase.removeChannel(channel);
+    };
+  }, [currentUser.departmentUnlocked, currentUser.id, groupKey, token]);
 
   useLayoutEffect(() => {
     const action = scrollActionRef.current;
@@ -547,6 +642,41 @@ export function DepartmentGroupChatPage({
     }
   }
 
+  async function handleStartGroupCall(callType: CallType) {
+    if (startingGroupCall) return;
+    setStartingGroupCall(callType);
+    setError('');
+    try {
+      const res = await fetchWithTimeout(
+        '/api/department-group/call-targets',
+        { headers: { Authorization: `Bearer ${token}` } },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(
+          typeof data.error === 'string'
+            ? data.error
+            : 'Could not start group call.',
+        );
+        return;
+      }
+      const memberIds = Array.isArray(data.memberIds) ? (data.memberIds as string[]) : [];
+      const targetGroupKey = typeof data.groupKey === 'string' ? data.groupKey : groupKey;
+      const targetGroupName = typeof data.groupName === 'string' ? data.groupName : groupTitle;
+      await callEngine.startGroupCall({
+        groupKey: targetGroupKey,
+        groupName: targetGroupName,
+        memberIds,
+        callType,
+      });
+    } catch {
+      setError('Could not start group call. Please check your connection.');
+    } finally {
+      setStartingGroupCall(null);
+    }
+  }
+
   const groupTitle = group?.name || `${currentUser.department} - ${currentUser.level}`;
   const memberCountLabel = group
     ? `${group.memberCount} ${group.memberCount === 1 ? 'member' : 'members'}`
@@ -554,8 +684,8 @@ export function DepartmentGroupChatPage({
 
   return (
     <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] flex flex-col h-[calc(100vh-132px)] lg:h-[calc(100vh-110px)] min-h-[440px] overflow-hidden">
-      {/* Group Header — strictly opens Group Info */}
-      <div className="flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221]">
+      {/* Group Header — strictly opens Group Info + Audio/Video Group Call */}
+      <div className="flex items-center gap-1.5 sm:gap-2.5 px-3 sm:px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221] shrink-0">
         <button
           type="button"
           onClick={onBack}
@@ -592,7 +722,55 @@ export function DepartmentGroupChatPage({
             </p>
           </div>
         </button>
+
+        {/* Departmental Group Audio & Video Call Buttons */}
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={startingGroupCall !== null || Boolean(error && messages.length === 0)}
+            onClick={() => void handleStartGroupCall('audio')}
+            aria-label={`Group audio call ${groupTitle}`}
+            title="Group audio call"
+            className="min-w-[42px] min-h-[42px] flex items-center justify-center rounded-xl text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-40 cursor-pointer"
+          >
+            <Phone size={19} />
+          </button>
+          <button
+            type="button"
+            disabled={startingGroupCall !== null || Boolean(error && messages.length === 0)}
+            onClick={() => void handleStartGroupCall('video')}
+            aria-label={`Group video call ${groupTitle}`}
+            title="Group video call"
+            className="min-w-[42px] min-h-[42px] flex items-center justify-center rounded-xl text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-40 cursor-pointer"
+          >
+            <Video size={20} />
+          </button>
+        </div>
       </div>
+
+      {/* Ongoing Departmental Group Call Banner */}
+      {ongoingGroupCall && (
+        <button
+          type="button"
+          onClick={() => void callEngine.joinOngoingGroupCall(ongoingGroupCall)}
+          className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-between gap-3 text-left transition-colors shrink-0 cursor-pointer"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {ongoingGroupCall.callType === 'video' ? (
+              <Video size={16} className="shrink-0" />
+            ) : (
+              <Phone size={16} className="shrink-0" />
+            )}
+            <span className="text-xs font-bold truncate">
+              Ongoing group {ongoingGroupCall.callType} call · Started by{' '}
+              {ongoingGroupCall.startedBy.fullName}
+            </span>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-white text-emerald-700 text-[11px] font-bold shrink-0">
+            Join
+          </span>
+        </button>
+      )}
 
       {/* Messages Canvas (Newest at Bottom) */}
       <div

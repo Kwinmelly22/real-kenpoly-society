@@ -121,6 +121,12 @@ export function formatUserSummary(p: RawProfileRow): UserSummary {
     typeof p.full_name === 'string' && p.full_name.trim().length >= 2
       ? p.full_name.trim()
       : nickname;
+  const lastSeenAt =
+    p.last_seen_at !== undefined && p.last_seen_at !== null ? Number(p.last_seen_at) : null;
+  const isOnline =
+    typeof lastSeenAt === 'number' &&
+    lastSeenAt > 0 &&
+    Date.now() - lastSeenAt <= ONLINE_WINDOW_MS;
   return {
     id: String(p.id),
     fullName,
@@ -129,6 +135,8 @@ export function formatUserSummary(p: RawProfileRow): UserSummary {
     level: isValidLevel(p.level) ? p.level : KENPOLY_LEVELS[0],
     profilePhoto: p.profile_picture_url ? String(p.profile_picture_url) : null,
     isOwner: Boolean(p.is_owner),
+    lastSeenAt,
+    isOnline,
   };
 }
 
@@ -510,7 +518,7 @@ export async function fetchProfilesMap(ids: string[]): Promise<Map<string, RawPr
     const chunk = missingIds.slice(i, i + chunkSize);
     const { data } = await supabase
       .from('profiles')
-      .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+      .select('id, full_name, nickname, department, level, profile_picture_url, is_owner, last_seen_at')
       .in('id', chunk);
     if (Array.isArray(data)) {
       for (const row of data as RawProfileRow[]) {

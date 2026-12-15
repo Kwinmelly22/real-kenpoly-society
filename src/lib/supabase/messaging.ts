@@ -199,6 +199,40 @@ export async function handleMessagingRoutes(
     });
   }
 
+  if (path === '/api/presence/users' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const idsParam = (url.searchParams.get('ids') || '').trim();
+    const ids = Array.from(
+      new Set(
+        idsParam
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 60);
+    if (ids.length === 0) {
+      return jsonResponse({ users: {} });
+    }
+    const { data } = await supabase
+      .from('profiles')
+      .select('id, last_seen_at')
+      .in('id', ids);
+    const now = Date.now();
+    const users: Record<string, { lastSeenAt: number; isOnline: boolean }> = {};
+    for (const row of (Array.isArray(data) ? data : []) as Array<{
+      id: string;
+      last_seen_at?: number | null;
+    }>) {
+      const lastSeenAt = Number(row.last_seen_at || 0);
+      users[String(row.id)] = {
+        lastSeenAt,
+        isOnline: lastSeenAt > 0 && now - lastSeenAt <= 2 * 60 * 1000,
+      };
+    }
+    return jsonResponse({ users });
+  }
+
   if (path === '/api/messages' && method === 'GET') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
@@ -333,7 +367,7 @@ export async function handleMessagingRoutes(
     const [{ data: partnerRow }, blocked, badgeMap] = await Promise.all([
       supabase
         .from('profiles')
-        .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+        .select('id, full_name, nickname, department, level, profile_picture_url, is_owner, last_seen_at')
         .eq('id', partnerId)
         .maybeSingle(),
       isBlockedEitherWay(currentUserId, partnerId),
@@ -606,7 +640,7 @@ export async function handleMessagingRoutes(
       await Promise.all([
         supabase
           .from('profiles')
-          .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+          .select('id, full_name, nickname, department, level, profile_picture_url, is_owner, last_seen_at')
           .eq('id', partnerId)
           .maybeSingle(),
         isBlockedEitherWay(currentUserId, partnerId),

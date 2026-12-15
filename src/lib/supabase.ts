@@ -380,6 +380,10 @@ export async function uploadFileToSupabaseStorageWithProgress(
   onProgress?: (percent: number) => void,
   explicitExt?: string,
 ): Promise<string> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Please check your Wi-Fi or mobile data and try again.');
+  }
+
   const baseMime = getBaseMime(fileOrBlob.type);
   const ext =
     explicitExt ||
@@ -407,54 +411,131 @@ export async function uploadFileToSupabaseStorageWithProgress(
   const contentType = baseMime || EXT_TO_DEFAULT_MIME[ext] || 'image/jpeg';
 
   if (typeof XMLHttpRequest !== 'undefined' && typeof onProgress === 'function') {
-    try {
-      onProgress(5);
-      const uploadedUrl = await new Promise<string>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', `${SUPABASE_URL}/storage/v1/object/${bucket}/${objectName}`);
-        xhr.setRequestHeader('apikey', SUPABASE_PUBLISHABLE_KEY);
-        xhr.setRequestHeader('Authorization', `Bearer ${SUPABASE_PUBLISHABLE_KEY}`);
-        xhr.setRequestHeader('Content-Type', contentType);
-        xhr.setRequestHeader('x-upsert', 'true');
-        xhr.timeout = 45000;
+    onProgress(10);
+    return await new Promise<string>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      let finalizeTimer: ReturnType<typeof setInterval> | null = null;
+      let finalizedPct = 90;
+      let settled = false;
 
-        xhr.upload.onprogress = (ev) => {
-          if (ev.lengthComputable && ev.total > 0) {
-            const pct = Math.min(95, Math.max(5, Math.round((ev.loaded / ev.total) * 95)));
-            onProgress(pct);
+      const clearTimers = () => {
+        if (finalizeTimer !== null) {
+          clearInterval(finalizeTimer);
+          finalizeTimer = null;
+        }
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        reject(err);
+      };
+
+      const succeed = (url: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        onProgress(100);
+        resolve(url);
+      };
+
+      xhr.open('POST', `${SUPABASE_URL}/storage/v1/object/${bucket}/${objectName}`);
+      xhr.setRequestHeader('apikey', SUPABASE_PUBLISHABLE_KEY);
+      xhr.setRequestHeader('Authorization', `Bearer ${SUPABASE_PUBLISHABLE_KEY}`);
+      xhr.setRequestHeader('Content-Type', contentType);
+      xhr.setRequestHeader('x-upsert', 'true');
+      xhr.timeout = 35000;
+
+      xhr.upload.onprogress = (ev) => {
+        if (settled) return;
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.min(86, Math.max(10, 10 + Math.round((ev.loaded / ev.total) * 76)));
+          onProgress(pct);
+        }
+      };
+
+      xhr.upload.onloadend = () => {
+        if (settled) return;
+        finalizedPct = 90;
+        onProgress(finalizedPct);
+        clearTimers();
+        finalizeTimer = setInterval(() => {
+          if (settled) {
+            clearTimers();
+            return;
           }
-        };
+          if (finalizedPct < 98) {
+            finalizedPct += 2;
+            onProgress(finalizedPct);
+          }
+        }, 450);
+      };
 
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            onProgress(100);
-            const { data } = supabase.storage.from(bucket).getPublicUrl(objectName);
-            if (data?.publicUrl) {
-              resolve(data.publicUrl);
-            } else {
-              resolve(`${SUPABASE_URL}/storage/v1/object/public/${bucket}/${objectName}`);
-            }
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          const { data } = supabase.storage.from(bucket).getPublicUrl(objectName);
+          if (data?.publicUrl) {
+            succeed(data.publicUrl);
           } else {
-            let msg = `Upload failed (${xhr.status})`;
-            try {
-              const parsed = JSON.parse(xhr.responseText);
-              if (typeof parsed?.message === 'string') msg = parsed.message;
-              else if (typeof parsed?.error === 'string') msg = parsed.error;
-            } catch {
-              // Ignore non-JSON error body
-            }
-            reject(new Error(msg));
+            succeed(`${SUPABASE_URL}/storage/v1/object/public/${bucket}/${objectName}`);
           }
-        };
+          return;
+        }
 
-        xhr.onerror = () => reject(new Error('Network error during photo upload.'));
-        xhr.ontimeout = () => reject(new Error('Upload timed out after 45 seconds.'));
-        xhr.send(fileOrBlob);
-      });
-      return uploadedUrl;
-    } catch {
-      // Fallback to standard Supabase SDK upload below
-    }
+        let serverMsg = '';
+        try {
+          const parsed = JSON.parse(xhr.responseText) as {
+            message?: string;
+            error?: string;
+            statusCode?: string | number;
+          };
+          if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+            serverMsg = parsed.message.trim();
+          } else if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+            serverMsg = parsed.error.trim();
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+
+        if (xhr.status === 413) {
+          fail(new Error('Photo is too large for storage upload (HTTP 413). Please try a smaller photo.'));
+        } else if (xhr.status === 401 || xhr.status === 403) {
+          fail(new Error(serverMsg || `Storage upload permission denied (HTTP ${xhr.status}).`));
+        } else if (xhr.status === 404) {
+          fail(new Error(serverMsg || `Storage bucket "${bucket}" was not found (HTTP 404).`));
+        } else if (xhr.status >= 500) {
+          fail(
+            new Error(
+              serverMsg
+                ? `Storage server error (${xhr.status}): ${serverMsg}`
+                : `Storage server is temporarily unavailable (HTTP ${xhr.status}). Please try again.`,
+            ),
+          );
+        } else {
+          fail(new Error(serverMsg || `Photo upload rejected by server (HTTP ${xhr.status}).`));
+        }
+      };
+
+      xhr.onerror = () => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          fail(new Error('No internet connection. Please reconnect and tap Retry.'));
+        } else {
+          fail(new Error('Network connection interrupted while uploading photo. Please check your signal and try again.'));
+        }
+      };
+
+      xhr.onabort = () => {
+        fail(new Error('Photo upload was cancelled.'));
+      };
+
+      xhr.ontimeout = () => {
+        fail(new Error('Photo upload timed out after 35 seconds. Your connection may be slow — please tap Retry.'));
+      };
+
+      xhr.send(fileOrBlob);
+    });
   }
 
   onProgress?.(20);
@@ -464,17 +545,17 @@ export async function uploadFileToSupabaseStorageWithProgress(
       upsert: true,
     }),
     35000,
-    `Upload timed out (${bucket}).`,
+    `Photo upload timed out after 35 seconds (${bucket}). Please try again.`,
   );
 
   if (error) {
-    throw new Error(`Upload failed (${bucket}): ${error.message}`);
+    throw new Error(`Storage upload error (${bucket}): ${error.message}`);
   }
 
   onProgress?.(100);
   const { data } = supabase.storage.from(bucket).getPublicUrl(objectName);
   if (!data?.publicUrl) {
-    throw new Error('Could not resolve uploaded file URL.');
+    throw new Error('Could not resolve uploaded photo URL from storage.');
   }
   return data.publicUrl;
 }
