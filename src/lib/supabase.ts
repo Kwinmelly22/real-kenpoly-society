@@ -621,6 +621,7 @@ const CORE_TABLES = [
   'artist_profiles',
   'artist_follows',
   'artist_bookings',
+  'collab_requests',
 ] as const;
 
 export interface SupabaseHealthStatus {
@@ -814,14 +815,32 @@ CREATE TABLE IF NOT EXISTS public.artist_bookings (
   updated_at bigint NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS public.collab_requests (
+  id text PRIMARY KEY,
+  from_user text NOT NULL,
+  to_user text NOT NULL,
+  status text NOT NULL DEFAULT 'pending',
+  song_idea text NOT NULL DEFAULT '',
+  message text NOT NULL DEFAULT '',
+  created_at bigint NOT NULL,
+  updated_at bigint NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS collab_requests_to_user_idx
+  ON public.collab_requests (to_user, created_at DESC);
+CREATE INDEX IF NOT EXISTS collab_requests_from_user_idx
+  ON public.collab_requests (from_user, created_at DESC);
+
 ALTER TABLE public.artist_profiles DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.artist_follows DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.artist_bookings DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.collab_requests DISABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT ALL ON TABLE public.artist_profiles TO anon, authenticated;
 GRANT ALL ON TABLE public.artist_follows TO anon, authenticated;
-GRANT ALL ON TABLE public.artist_bookings TO anon, authenticated;`;
+GRANT ALL ON TABLE public.artist_bookings TO anon, authenticated;
+GRANT ALL ON TABLE public.collab_requests TO anon, authenticated;`;
 
 export const SUPABASE_FULL_SETUP_SQL = `ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS full_name text;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS profile_picture_url text;

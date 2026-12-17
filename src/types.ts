@@ -500,12 +500,28 @@ export interface SingerProfile {
   isDisabled: boolean;
   followersCount: number;
   isFollowing: boolean;
+  myCollabStatus?: 'pending' | 'accepted' | 'declined' | null;
   songsCount: number;
   songs: SingerSong[];
   videos: SingerVideo[];
   createdAt: number;
   updatedAt: number;
   user: UserSummary;
+}
+
+export interface CollabRequest {
+  id: string;
+  fromUser: string;
+  toUser: string;
+  status: 'pending' | 'accepted' | 'declined';
+  songIdea: string;
+  message: string;
+  createdAt: number;
+  updatedAt: number;
+  fromUserSummary: UserSummary;
+  toUserSummary: UserSummary;
+  fromStageName?: string | null;
+  toStageName?: string | null;
 }
 
 export interface OwnerDashboardStats {
@@ -528,6 +544,75 @@ export interface OwnerDashboardStats {
   singerApplications?: SingerProfile[];
   activeAnnouncement?: HomeAnnouncement | null;
   suggestions?: AppSuggestion[];
+}
+
+export type OwnerStatCardKey =
+  | 'visits'
+  | 'online'
+  | 'totalUsers'
+  | 'newUsers'
+  | 'postsToday'
+  | 'marketToday'
+  | 'activeDepartments';
+
+export interface OwnerVisitDetailItem {
+  id: string;
+  userId: string;
+  fullName: string;
+  nickname: string;
+  profilePhoto: string | null;
+  department: string;
+  level: string;
+  visitedAt: number;
+}
+
+export interface OwnerOnlineUserItem {
+  id: string;
+  fullName: string;
+  nickname: string;
+  profilePhoto: string | null;
+  department: string;
+  level: string;
+  lastSeenAt: number;
+}
+
+export interface OwnerDirectoryUserItem {
+  id: string;
+  fullName: string;
+  nickname: string;
+  profilePhoto: string | null;
+  department: string;
+  level: string;
+  createdAt: number;
+}
+
+export interface OwnerPostDetailItem {
+  id: string;
+  userId: string;
+  type: 'text' | 'photo' | 'video';
+  previewText: string;
+  mediaUrl: string | null;
+  createdAt: number;
+  author: UserSummary;
+}
+
+export interface OwnerMarketDetailItem {
+  id: string;
+  sellerId: string;
+  title: string;
+  priceNgn: number;
+  mediaType: 'photo' | 'video';
+  imageUrl: string | null;
+  location: string;
+  createdAt: number;
+  sellerName: string;
+  sellerPhoto: string | null;
+}
+
+export interface OwnerDepartmentRankItem {
+  department: string;
+  level: string;
+  visits: number;
 }
 
 export type AnonymousReactionEmoji = '❤️' | '😂' | '😮' | '😢' | '🔥' | '👀';
@@ -585,6 +670,7 @@ export type NotificationType =
   | 'boost_update'
   | 'artist_follow'
   | 'artist_booking'
+  | 'collab_request'
   | 'missed_call';
 
 export interface ArtistProfile {

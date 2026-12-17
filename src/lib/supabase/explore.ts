@@ -17,10 +17,17 @@ import type {
   ArtistVerificationRequest,
   BoriCustomPlace,
   CampusEvent,
+  CollabRequest,
   CrushComment,
   CrushPost,
   EventComment,
   MarketplaceBoostRequest,
+  OwnerDepartmentRankItem,
+  OwnerDirectoryUserItem,
+  OwnerMarketDetailItem,
+  OwnerOnlineUserItem,
+  OwnerPostDetailItem,
+  OwnerVisitDetailItem,
   RealGistComment,
   RealGistPost,
   SchoolUpdatesAdmin,
@@ -177,6 +184,17 @@ interface StoredSingerProfile {
   updatedAt: number;
 }
 
+interface StoredCollabRequest {
+  id: string;
+  fromUser: string;
+  toUser: string;
+  status: 'pending' | 'accepted' | 'declined';
+  songIdea: string;
+  message: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 interface ArtistMeetStore {
   userStates: Record<string, StoredArtistUserState>;
   posts: StoredArtistPost[];
@@ -184,6 +202,7 @@ interface ArtistMeetStore {
   verificationRequests: StoredArtistVerificationRequest[];
   singers: Record<string, StoredSingerProfile>;
   singerFollowers: Record<string, string[]>;
+  collabRequests: StoredCollabRequest[];
 }
 
 async function getArtistMeetStore(): Promise<ArtistMeetStore> {
@@ -196,6 +215,7 @@ async function getArtistMeetStore(): Promise<ArtistMeetStore> {
     singers: raw.singers && typeof raw.singers === 'object' ? raw.singers : {},
     singerFollowers:
       raw.singerFollowers && typeof raw.singerFollowers === 'object' ? raw.singerFollowers : {},
+    collabRequests: Array.isArray(raw.collabRequests) ? raw.collabRequests : [],
   };
 }
 
@@ -209,6 +229,7 @@ function formatStoredSingerProfile(
   userSummary: ReturnType<typeof formatUserSummary>,
   followerIds: string[],
   currentUserId: string,
+  myCollabStatus?: 'pending' | 'accepted' | 'declined' | null,
 ): SingerProfile {
   const songs: SingerSong[] = Array.isArray(stored.songs) ? [...stored.songs] : [];
   if (stored.sampleSongUrl && !songs.some((s) => s.audioUrl === stored.sampleSongUrl)) {
@@ -234,14 +255,15 @@ function formatStoredSingerProfile(
     vocalType: stored.vocalType,
     location: stored.location || 'Port Harcourt',
     bio: stored.bio || '',
-    sampleSongUrl: stored.sampleSongUrl,
-    sampleSongTitle: stored.sampleSongTitle || 'Sample Voice Note',
+    sampleSongUrl: stored.sampleSongUrl || '',
+    sampleSongTitle: stored.sampleSongTitle || (stored.sampleSongUrl ? 'Sample Voice Note' : ''),
     availableForCollab: Boolean(stored.availableForCollab),
     approvalStatus: stored.approvalStatus || 'pending',
     rejectionReason: stored.rejectionReason ?? null,
     isDisabled: Boolean(stored.isDisabled),
     followersCount: cleanFollowers.length,
     isFollowing: cleanFollowers.includes(currentUserId),
+    myCollabStatus: myCollabStatus ?? null,
     songsCount: songs.length,
     songs,
     videos,
@@ -249,6 +271,130 @@ function formatStoredSingerProfile(
     updatedAt: stored.updatedAt,
     user: userSummary,
   };
+}
+
+function normalizeCollabRow(r: Record<string, unknown>): StoredCollabRequest {
+  const rawStatus = typeof r.status === 'string' ? r.status : 'pending';
+  const status: 'pending' | 'accepted' | 'declined' =
+    rawStatus === 'accepted' || rawStatus === 'declined' ? rawStatus : 'pending';
+  return {
+    id: String(r.id),
+    fromUser: String(r.from_user),
+    toUser: String(r.to_user),
+    status,
+    songIdea: typeof r.song_idea === 'string' ? r.song_idea : '',
+    message: typeof r.message === 'string' ? r.message : '',
+    createdAt: Number(r.created_at) || Date.now(),
+    updatedAt: Number(r.updated_at) || Number(r.created_at) || Date.now(),
+  };
+}
+
+async function listCollabRequestsForUser(
+  userId: string,
+  store?: ArtistMeetStore,
+): Promise<StoredCollabRequest[]> {
+  try {
+    const { data, error } = await supabase
+      .from('collab_requests')
+      .select('*')
+      .or(`from_user.eq.${userId},to_user.eq.${userId}`)
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (!error && Array.isArray(data)) {
+      return (data as Array<Record<string, unknown>>).map(normalizeCollabRow);
+    }
+    if (error && !isSupabaseTableMissingError(error)) {
+      console.error('Failed reading collab_requests:', error);
+    }
+  } catch {
+    // Fallback below
+  }
+  const activeStore = store ?? (await getArtistMeetStore());
+  return (activeStore.collabRequests || [])
+    .filter((r) => r.fromUser === userId || r.toUser === userId)
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+async function saveNewCollabRequest(
+  req: StoredCollabRequest,
+  store: ArtistMeetStore,
+): Promise<void> {
+  try {
+    const { error } = await supabase.from('collab_requests').insert({
+      id: req.id,
+      from_user: req.fromUser,
+      to_user: req.toUser,
+      status: req.status,
+      song_idea: req.songIdea,
+      message: req.message,
+      created_at: req.createdAt,
+      updated_at: req.updatedAt,
+    });
+    if (!error) return;
+    if (!isSupabaseTableMissingError(error)) {
+      throw new Error(error.message || 'Could not save collab request.');
+    }
+  } catch (err) {
+    if (err instanceof Error && !isSupabaseTableMissingError({ message: err.message })) {
+      throw err;
+    }
+  }
+  store.collabRequests = [req, ...(store.collabRequests || [])];
+  await saveArtistMeetStore(store);
+}
+
+async function getCollabRequestById(
+  id: string,
+  store?: ArtistMeetStore,
+): Promise<{ row: StoredCollabRequest | null; fromTable: boolean }> {
+  try {
+    const { data, error } = await supabase
+      .from('collab_requests')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    if (!error) {
+      return {
+        row: data ? normalizeCollabRow(data as Record<string, unknown>) : null,
+        fromTable: true,
+      };
+    }
+    if (!isSupabaseTableMissingError(error)) {
+      return { row: null, fromTable: true };
+    }
+  } catch {
+    // Fallback below
+  }
+  const activeStore = store ?? (await getArtistMeetStore());
+  return {
+    row: (activeStore.collabRequests || []).find((r) => r.id === id) || null,
+    fromTable: false,
+  };
+}
+
+async function updateCollabRequestStatus(
+  id: string,
+  status: 'accepted' | 'declined',
+  updatedAt: number,
+  fromTable: boolean,
+  store: ArtistMeetStore,
+): Promise<void> {
+  if (fromTable) {
+    const { error } = await supabase
+      .from('collab_requests')
+      .update({ status, updated_at: updatedAt })
+      .eq('id', id);
+    if (error && !isSupabaseTableMissingError(error)) {
+      throw new Error(error.message || 'Could not update collab request.');
+    }
+    if (!error) return;
+  }
+  const target = (store.collabRequests || []).find((r) => r.id === id);
+  if (target) {
+    target.status = status;
+    target.updatedAt = updatedAt;
+    await saveArtistMeetStore(store);
+  }
 }
 
 function getArtistMonthlyPostCount(posts: StoredArtistPost[], userId: string, now = Date.now()): number {
@@ -2319,6 +2465,233 @@ export async function handleExploreRoutes(
       activeAnnouncement,
       suggestions,
     });
+  }
+
+  if (path === '/api/owner/stats/details' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) return errorResponse('Owner access required.', 403);
+
+    const card = (url.searchParams.get('card') || '').trim();
+    const now = Date.now();
+    const todayKey = getWatDateKey(now);
+    const startOfToday = getWatStartOfTodayMs(now);
+    const onlineCutoff = now - 45_000;
+
+    if (card === 'visits') {
+      const { data: visitRows, error: visitErr } = await supabase
+        .from('app_visits')
+        .select('id, user_id, department, level, created_at')
+        .eq('visit_date', todayKey)
+        .order('created_at', { ascending: false })
+        .limit(500);
+
+      let rawVisits: Array<{
+        id?: string;
+        user_id: string;
+        department: string;
+        level: string;
+        created_at: number;
+      }> = [];
+
+      if (!visitErr && Array.isArray(visitRows)) {
+        rawVisits = visitRows as Array<{
+          id?: string;
+          user_id: string;
+          department: string;
+          level: string;
+          created_at: number;
+        }>;
+      } else {
+        const metaVisits = await getMetaStoreJson<
+          Array<{ user_id: string; department: string; level: string; created_at: number }>
+        >(`__meta_visits:${todayKey}`, []);
+        rawVisits = [...metaVisits].reverse().slice(0, 500);
+      }
+
+      const userIds = Array.from(new Set(rawVisits.map((v) => String(v.user_id || '')).filter(Boolean)));
+      const profMap = await fetchProfilesMap(userIds);
+      const items: OwnerVisitDetailItem[] = rawVisits.map((v, idx) => {
+        const uid = String(v.user_id || '');
+        const prof = profMap.get(uid);
+        const summary = prof ? formatUserSummary(prof) : null;
+        return {
+          id: String(v.id || `visit_${uid}_${v.created_at}_${idx}`),
+          userId: uid,
+          fullName: summary?.fullName || 'Campus User',
+          nickname: summary?.nickname || 'student',
+          profilePhoto: summary?.profilePhoto ?? null,
+          department: String(v.department || summary?.department || 'Unknown'),
+          level: String(v.level || summary?.level || ''),
+          visitedAt: parseCreatedAtMs(v.created_at),
+        };
+      });
+      return jsonResponse({ card, items });
+    }
+
+    if (card === 'online') {
+      const { data: onlineRows } = await supabase
+        .from('profiles')
+        .select('id, full_name, nickname, department, level, profile_picture_url, last_seen_at')
+        .gt('last_seen_at', onlineCutoff)
+        .order('last_seen_at', { ascending: false })
+        .limit(300);
+
+      const items: OwnerOnlineUserItem[] = (
+        Array.isArray(onlineRows) ? (onlineRows as RawProfileRow[]) : []
+      ).map((p) => {
+        const summary = formatUserSummary(p);
+        return {
+          id: summary.id,
+          fullName: summary.fullName,
+          nickname: summary.nickname,
+          profilePhoto: summary.profilePhoto,
+          department: summary.department,
+          level: summary.level,
+          lastSeenAt: Number(p.last_seen_at || now),
+        };
+      });
+      return jsonResponse({ card, items });
+    }
+
+    if (card === 'totalUsers' || card === 'newUsers') {
+      const { data: profileRows } = await supabase
+        .from('profiles')
+        .select('id, full_name, nickname, department, level, profile_picture_url, created_at')
+        .limit(1000);
+
+      const allItems: OwnerDirectoryUserItem[] = (
+        Array.isArray(profileRows) ? (profileRows as RawProfileRow[]) : []
+      )
+        .map((p) => {
+          const summary = formatUserSummary(p);
+          return {
+            id: summary.id,
+            fullName: summary.fullName,
+            nickname: summary.nickname,
+            profilePhoto: summary.profilePhoto,
+            department: summary.department,
+            level: summary.level,
+            createdAt: parseCreatedAtMs(p.created_at),
+          };
+        })
+        .sort((a, b) => b.createdAt - a.createdAt);
+
+      const items =
+        card === 'newUsers'
+          ? allItems.filter((u) => u.createdAt >= startOfToday)
+          : allItems;
+      return jsonResponse({ card, items });
+    }
+
+    if (card === 'postsToday') {
+      const { data: postRows } = await supabase
+        .from('posts')
+        .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+        .gte('created_at', startOfToday)
+        .order('created_at', { ascending: false })
+        .limit(200);
+
+      const rawPosts = Array.isArray(postRows) ? (postRows as Array<Record<string, unknown>>) : [];
+      const authorIds = Array.from(new Set(rawPosts.map((r) => String(r.user_id || '')).filter(Boolean)));
+      const authorMap = await fetchProfilesMap(authorIds);
+
+      const items: OwnerPostDetailItem[] = [];
+      for (const r of rawPosts) {
+        const uid = String(r.user_id || '');
+        const prof = authorMap.get(uid);
+        if (!prof) continue;
+        const postType: 'text' | 'photo' | 'video' =
+          r.type === 'video' ? 'video' : r.type === 'photo' ? 'photo' : 'text';
+        const previewRaw =
+          (typeof r.text === 'string' && r.text.trim()) ||
+          (typeof r.caption === 'string' && r.caption.trim()) ||
+          (postType === 'video' ? 'Shared a video' : postType === 'photo' ? 'Shared a photo' : 'Campus post');
+        const mediaUrls = parseMediaUrls(
+          typeof r.image_url === 'string' ? r.image_url : typeof r.video_url === 'string' ? r.video_url : null,
+          r.media_urls,
+        );
+        items.push({
+          id: String(r.id),
+          userId: uid,
+          type: postType,
+          previewText: previewRaw.slice(0, 180),
+          mediaUrl: mediaUrls[0] ?? null,
+          createdAt: parseCreatedAtMs(r.created_at),
+          author: formatUserSummary(prof),
+        });
+      }
+      return jsonResponse({ card, items });
+    }
+
+    if (card === 'marketToday') {
+      const { data: itemRows } = await supabase
+        .from('marketplace_items')
+        .select('id, seller_id, title, price_ngn, media_type, media_urls, location, created_at')
+        .gte('created_at', startOfToday)
+        .order('created_at', { ascending: false })
+        .limit(200);
+
+      const rawItems = Array.isArray(itemRows) ? (itemRows as Array<Record<string, unknown>>) : [];
+      const sellerIds = Array.from(new Set(rawItems.map((r) => String(r.seller_id || '')).filter(Boolean)));
+      const sellerMap = await fetchProfilesMap(sellerIds);
+
+      const items: OwnerMarketDetailItem[] = [];
+      for (const r of rawItems) {
+        const sid = String(r.seller_id || '');
+        const prof = sellerMap.get(sid);
+        const sellerSummary = prof ? formatUserSummary(prof) : null;
+        const mediaUrls = parseMediaUrls(null, r.media_urls);
+        items.push({
+          id: String(r.id),
+          sellerId: sid,
+          title: String(r.title || 'Marketplace Listing'),
+          priceNgn: Number(r.price_ngn || 0),
+          mediaType: r.media_type === 'video' ? 'video' : 'photo',
+          imageUrl: mediaUrls[0] ?? null,
+          location: String(r.location || ''),
+          createdAt: parseCreatedAtMs(r.created_at),
+          sellerName: sellerSummary?.fullName || 'Campus Seller',
+          sellerPhoto: sellerSummary?.profilePhoto ?? null,
+        });
+      }
+      return jsonResponse({ card, items });
+    }
+
+    if (card === 'activeDepartments') {
+      const { data: visitRows, error: visitErr } = await supabase
+        .from('app_visits')
+        .select('department, level')
+        .eq('visit_date', todayKey);
+
+      let todayVisitsList: Array<{ department: string; level: string }> = [];
+      if (!visitErr && Array.isArray(visitRows)) {
+        todayVisitsList = visitRows as Array<{ department: string; level: string }>;
+      } else {
+        todayVisitsList = await getMetaStoreJson<Array<{ department: string; level: string }>>(
+          `__meta_visits:${todayKey}`,
+          [],
+        );
+      }
+
+      const deptCounts = new Map<string, OwnerDepartmentRankItem>();
+      for (const v of todayVisitsList) {
+        const deptName = String(v.department || 'Unknown');
+        const levelName = String(v.level || '');
+        const k = `${deptName}::${levelName}`;
+        const existing = deptCounts.get(k) || {
+          department: deptName,
+          level: levelName,
+          visits: 0,
+        };
+        existing.visits += 1;
+        deptCounts.set(k, existing);
+      }
+      const items = Array.from(deptCounts.values()).sort((a, b) => b.visits - a.visits);
+      return jsonResponse({ card, items });
+    }
+
+    return errorResponse('Unsupported dashboard detail card.', 400);
   }
 
   const boostReviewMatch = path.match(/^\/api\/owner\/boost-requests\/([^/]+)\/review$/);
@@ -4429,12 +4802,23 @@ export async function handleExploreRoutes(
       getArtistMeetStore(),
       getBlockedUserIdsFor(user.id),
     ]);
+    const myCollabRows = await listCollabRequestsForUser(user.id, store);
+
+    const latestSentCollabByUserId = new Map<string, 'pending' | 'accepted' | 'declined'>();
+    let pendingIncomingCollabCount = 0;
+    for (const r of myCollabRows) {
+      if (r.toUser === user.id && r.status === 'pending') {
+        pendingIncomingCollabCount += 1;
+      }
+      if (r.fromUser === user.id && !latestSentCollabByUserId.has(r.toUser)) {
+        latestSentCollabByUserId.set(r.toUser, r.status);
+      }
+    }
 
     const approvedRaw = Object.values(store.singers || {}).filter((s) => {
       if (s.approvalStatus !== 'approved') return false;
       if (s.isDisabled) return false;
       if (blockedSet.has(s.userId)) return false;
-      if (!s.sampleSongUrl) return false;
       if (!Array.isArray(s.genres) || !s.genres.some((g) => isValidSingerGenre(g))) return false;
       if (singerIdFilter && s.userId !== singerIdFilter) return false;
       if (genreFilter && genreFilter !== 'All Singers') {
@@ -4459,6 +4843,7 @@ export async function handleExploreRoutes(
           formatUserSummary(prof),
           store.singerFollowers[s.userId] || [],
           user.id,
+          latestSentCollabByUserId.get(s.userId) ?? null,
         );
       })
       .filter((s): s is SingerProfile => s !== null);
@@ -4498,6 +4883,7 @@ export async function handleExploreRoutes(
           formatUserSummary(myProf),
           store.singerFollowers[user.id] || [],
           user.id,
+          null,
         );
       }
     }
@@ -4507,6 +4893,7 @@ export async function handleExploreRoutes(
       mySingerProfile,
       hasMore,
       total,
+      pendingIncomingCollabCount,
     });
   }
 
@@ -4683,6 +5070,9 @@ export async function handleExploreRoutes(
     if (!existing) return errorResponse('Singer profile not found.', 404);
 
     const { json } = await parseRequestBody(init);
+    if (typeof json.stageName === 'string' && json.stageName.trim().length >= 2) {
+      existing.stageName = json.stageName.trim().slice(0, 80);
+    }
     if (typeof json.availableForCollab === 'boolean') {
       existing.availableForCollab = json.availableForCollab;
     }
@@ -4723,6 +5113,130 @@ export async function handleExploreRoutes(
         auth.user.id,
       ),
     });
+  }
+
+  if (path === '/api/artist-meet/singers/me/sample' && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const store = await getArtistMeetStore();
+    const existing = store.singers[auth.user.id];
+    if (!existing) return errorResponse('Singer profile not found.', 404);
+
+    const urlsToRemove: Array<string | null> = [existing.sampleSongUrl || null];
+    const currentSongs = Array.isArray(existing.songs) ? existing.songs : [];
+    for (const s of currentSongs) {
+      if (s.isSample && s.audioUrl) {
+        urlsToRemove.push(s.audioUrl);
+      }
+    }
+
+    existing.sampleSongUrl = '';
+    existing.sampleSongTitle = '';
+    existing.songs = currentSongs.filter((s) => !s.isSample);
+    existing.updatedAt = Date.now();
+    await saveArtistMeetStore(store);
+    void removeSupabaseStorageUrls(urlsToRemove);
+
+    return jsonResponse({
+      ok: true,
+      singer: formatStoredSingerProfile(
+        existing,
+        {
+          id: auth.user.id,
+          fullName: auth.user.fullName,
+          nickname: auth.user.nickname,
+          department: auth.user.department,
+          level: auth.user.level,
+          profilePhoto: auth.user.profilePhoto,
+          isOwner: auth.user.isOwner,
+        },
+        store.singerFollowers[auth.user.id] || [],
+        auth.user.id,
+      ),
+    });
+  }
+
+  if (path === '/api/artist-meet/singers/me/sample' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const store = await getArtistMeetStore();
+    const existing = store.singers[auth.user.id];
+    if (!existing) return errorResponse('Singer profile not found.', 404);
+
+    const { json, formData } = await parseRequestBody(init);
+    const audioFiles = getFormFiles(formData, 'sampleAudio', 'audio', 'media');
+    if (audioFiles.length === 0) {
+      return errorResponse('Please upload or record a voice sample.', 400);
+    }
+    const sampleFile = audioFiles[0];
+    if (!isAudioFile(sampleFile)) {
+      return errorResponse('Voice sample must be an audio recording or song (MP3, M4A, WAV, OGG, or WebM).', 400);
+    }
+    if (sampleFile.size > 20 * 1024 * 1024) {
+      return errorResponse('Voice sample must be under 20MB.', 400);
+    }
+
+    let uploadedAudioUrl = '';
+    try {
+      uploadedAudioUrl = await uploadFileToSupabaseStorage('chat-media', sampleFile);
+    } catch (err) {
+      return errorResponse(
+        err instanceof Error ? err.message : 'Voice sample upload failed.',
+        400,
+      );
+    }
+
+    const oldUrls = [
+      existing.sampleSongUrl || null,
+      ...(Array.isArray(existing.songs)
+        ? existing.songs.filter((s) => s.isSample).map((s) => s.audioUrl)
+        : []),
+    ];
+
+    const now = Date.now();
+    const rawTitle =
+      typeof json.sampleSongTitle === 'string' && json.sampleSongTitle.trim()
+        ? json.sampleSongTitle.trim().slice(0, 80)
+        : 'My Voice Note Sample';
+    const newSampleSong: StoredSingerSong = {
+      id: generateUuid(),
+      title: rawTitle,
+      audioUrl: uploadedAudioUrl,
+      durationSeconds: 30,
+      isSample: true,
+      createdAt: now,
+    };
+
+    const extraSongs = Array.isArray(existing.songs)
+      ? existing.songs.filter((s) => !s.isSample)
+      : [];
+    existing.sampleSongUrl = uploadedAudioUrl;
+    existing.sampleSongTitle = rawTitle;
+    existing.songs = [newSampleSong, ...extraSongs];
+    existing.updatedAt = now;
+    await saveArtistMeetStore(store);
+    void removeSupabaseStorageUrls(oldUrls);
+
+    return jsonResponse(
+      {
+        ok: true,
+        singer: formatStoredSingerProfile(
+          existing,
+          {
+            id: auth.user.id,
+            fullName: auth.user.fullName,
+            nickname: auth.user.nickname,
+            department: auth.user.department,
+            level: auth.user.level,
+            profilePhoto: auth.user.profilePhoto,
+            isOwner: auth.user.isOwner,
+          },
+          store.singerFollowers[auth.user.id] || [],
+          auth.user.id,
+        ),
+      },
+      201,
+    );
   }
 
   if (path === '/api/artist-meet/singers/me/songs' && method === 'POST') {
@@ -4799,18 +5313,32 @@ export async function handleExploreRoutes(
     const songIdx = songs.findIndex((s) => s.id === itemId);
     if (songIdx >= 0) {
       const target = songs[songIdx];
-      if (target.isSample) {
-        return errorResponse(
-          'Your main voice sample is required. Use Join / Update Singer Info to replace it.',
-          400,
-        );
-      }
       songs.splice(songIdx, 1);
       existing.songs = songs;
+      if (target.isSample || target.audioUrl === existing.sampleSongUrl) {
+        existing.sampleSongUrl = '';
+        existing.sampleSongTitle = '';
+      }
       existing.updatedAt = Date.now();
       await saveArtistMeetStore(store);
       void removeSupabaseStorageUrls([target.audioUrl]);
-      return jsonResponse({ ok: true });
+      return jsonResponse({
+        ok: true,
+        singer: formatStoredSingerProfile(
+          existing,
+          {
+            id: auth.user.id,
+            fullName: auth.user.fullName,
+            nickname: auth.user.nickname,
+            department: auth.user.department,
+            level: auth.user.level,
+            profilePhoto: auth.user.profilePhoto,
+            isOwner: auth.user.isOwner,
+          },
+          store.singerFollowers[auth.user.id] || [],
+          auth.user.id,
+        ),
+      });
     }
 
     const vidIdx = videos.findIndex((v) => v.id === itemId);
@@ -4856,17 +5384,142 @@ export async function handleExploreRoutes(
     } else {
       currentFollowers.push(auth.user.id);
       isFollowing = true;
-      void createNotification({
+    }
+    store.singerFollowers[singerId] = currentFollowers;
+    await saveArtistMeetStore(store);
+
+    if (isFollowing) {
+      await createNotification({
         userId: singerId,
         actorId: auth.user.id,
         type: 'artist_follow',
         entityId: singerId,
-        messageText: `started following you on Artist Meet`,
+        messageText: 'followed you',
       });
     }
-    store.singerFollowers[singerId] = currentFollowers;
-    await saveArtistMeetStore(store);
+
     return jsonResponse({ isFollowing, followersCount: currentFollowers.length });
+  }
+
+  if (path === '/api/artist-meet/collab-requests' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const [store, rows] = await Promise.all([
+      getArtistMeetStore(),
+      listCollabRequestsForUser(auth.user.id),
+    ]);
+
+    const userIds = new Set<string>();
+    for (const r of rows) {
+      userIds.add(r.fromUser);
+      userIds.add(r.toUser);
+    }
+    const [profilesMap, badgeMap] = await Promise.all([
+      fetchProfilesMap(Array.from(userIds)),
+      getArtistBadgesMap(),
+    ]);
+
+    const hydrate = (r: StoredCollabRequest): CollabRequest | null => {
+      const fromProf = profilesMap.get(r.fromUser);
+      const toProf = profilesMap.get(r.toUser);
+      if (!fromProf || !toProf) return null;
+      return {
+        ...r,
+        fromUserSummary: applyArtistBadgeToUserSummary(formatUserSummary(fromProf), badgeMap),
+        toUserSummary: applyArtistBadgeToUserSummary(formatUserSummary(toProf), badgeMap),
+        fromStageName: store.singers[r.fromUser]?.stageName ?? null,
+        toStageName: store.singers[r.toUser]?.stageName ?? null,
+      };
+    };
+
+    const hydrated = rows.map(hydrate).filter((r): r is CollabRequest => r !== null);
+    const incoming = hydrated.filter((r) => r.toUser === auth.user.id);
+    const outgoing = hydrated.filter((r) => r.fromUser === auth.user.id);
+    const pendingIncomingCount = incoming.filter((r) => r.status === 'pending').length;
+
+    return jsonResponse({
+      incoming,
+      outgoing,
+      pendingIncomingCount,
+    });
+  }
+
+  const collabRespondMatch = path.match(/^\/api\/artist-meet\/collab-requests\/([^/]+)\/respond$/);
+  if (collabRespondMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const reqId = decodeURIComponent(collabRespondMatch[1]);
+    const { json } = await parseRequestBody(init);
+    const action = json.action === 'accept' ? 'accept' : json.action === 'decline' ? 'decline' : null;
+    if (!action) return errorResponse('Action must be accept or decline.', 400);
+
+    const store = await getArtistMeetStore();
+    const { row, fromTable } = await getCollabRequestById(reqId, store);
+    if (!row) return errorResponse('Collab request not found.', 404);
+    if (row.toUser !== auth.user.id) {
+      return errorResponse('Only the receiver can accept or decline this collab request.', 403);
+    }
+    if (row.status !== 'pending') {
+      return errorResponse('This collab request has already been handled.', 400);
+    }
+
+    const nextStatus: 'accepted' | 'declined' = action === 'accept' ? 'accepted' : 'declined';
+    const now = Date.now();
+    await updateCollabRequestStatus(row.id, nextStatus, now, fromTable, store);
+
+    if (nextStatus === 'accepted') {
+      const participants = [row.fromUser, row.toUser].sort() as [string, string];
+      const chatRoomId = `${participants[0]}__${participants[1]}`;
+      const rooms = await getMetaStoreJson<
+        Record<string, { chatId: string; participants: [string, string]; createdAt: number }>
+      >('__meta_dm_rooms', {});
+      if (!rooms[chatRoomId]) {
+        rooms[chatRoomId] = {
+          chatId: chatRoomId,
+          participants,
+          createdAt: now,
+        };
+        await setMetaStoreJson('__meta_dm_rooms', 'DM Chat Rooms', rooms);
+      }
+
+      await supabase.from('messages').insert({
+        id: generateUuid(),
+        sender_id: auth.user.id,
+        receiver_id: row.fromUser,
+        type: 'text',
+        content: `Accepted your collab request! You are now collaborators.${row.songIdea ? ` (${row.songIdea})` : ''}`,
+        media_url: null,
+        media_urls: [],
+        duration_seconds: null,
+        market_item_id: null,
+        is_read: false,
+        deleted_for_sender: false,
+        deleted_for_receiver: false,
+        created_at: now,
+      });
+
+      await createNotification({
+        userId: row.fromUser,
+        actorId: auth.user.id,
+        type: 'collab_request',
+        entityId: 'collab-requests',
+        messageText: 'accepted your collab request! You are now collaborators.',
+      });
+    } else {
+      await createNotification({
+        userId: row.fromUser,
+        actorId: auth.user.id,
+        type: 'collab_request',
+        entityId: 'collab-requests',
+        messageText: 'Your collab request was declined.',
+      });
+    }
+
+    return jsonResponse({
+      ok: true,
+      id: row.id,
+      status: nextStatus,
+    });
   }
 
   const singerCollabMatch = path.match(/^\/api\/artist-meet\/singers\/([^/]+)\/collab$/);
@@ -4890,6 +5543,14 @@ export async function handleExploreRoutes(
       return errorResponse('Collab unavailable because a block is active.', 403);
     }
 
+    const existingRows = await listCollabRequestsForUser(auth.user.id, store);
+    const existingPending = existingRows.find(
+      (r) => r.fromUser === auth.user.id && r.toUser === singerId && r.status === 'pending',
+    );
+    if (existingPending) {
+      return errorResponse('Collab request already sent and waiting for response.', 409);
+    }
+
     const { json } = await parseRequestBody(init);
     const songIdea = typeof json.songIdea === 'string' ? json.songIdea.trim().slice(0, 140) : '';
     const message = typeof json.message === 'string' ? json.message.trim().slice(0, 500) : '';
@@ -4897,13 +5558,27 @@ export async function handleExploreRoutes(
       return errorResponse('Please write a short collab idea or message.', 400);
     }
 
+    const now = Date.now();
+    const reqId = generateUuid();
+    await saveNewCollabRequest(
+      {
+        id: reqId,
+        fromUser: auth.user.id,
+        toUser: singerId,
+        status: 'pending',
+        songIdea,
+        message,
+        createdAt: now,
+        updatedAt: now,
+      },
+      store,
+    );
+
     const dmLines = [
-      `🎤 New Singer Collab Request`,
-      `From: ${auth.user.fullName} (@${auth.user.nickname})`,
+      `${auth.user.fullName} sent you a Collab Request`,
       ...(songIdea ? [`Track / Idea: ${songIdea}`] : []),
       ...(message ? [`Details: ${message}`] : []),
     ];
-    const now = Date.now();
     const { error: msgErr } = await supabase.from('messages').insert({
       id: generateUuid(),
       sender_id: auth.user.id,
@@ -4923,15 +5598,18 @@ export async function handleExploreRoutes(
       return errorResponse(msgErr.message || 'Could not send collab request.', 500);
     }
 
-    void createNotification({
+    await createNotification({
       userId: singerId,
       actorId: auth.user.id,
-      type: 'artist_booking',
-      entityId: singerId,
-      messageText: `${auth.user.fullName} sent you a singing collab request${songIdea ? `: ${songIdea}` : ''}`,
+      type: 'collab_request',
+      entityId: 'collab-requests',
+      messageText: 'wants to collab with you',
     });
 
-    return jsonResponse({ ok: true, message: 'Collab request sent directly via DM!' }, 201);
+    return jsonResponse(
+      { ok: true, requestId: reqId, status: 'pending', message: 'Collab request sent!' },
+      201,
+    );
   }
 
   const ownerSingerReviewMatch = path.match(/^\/api\/owner\/artist-meet\/singers\/([^/]+)\/review$/);

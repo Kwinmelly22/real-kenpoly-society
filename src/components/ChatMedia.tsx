@@ -1197,6 +1197,7 @@ export function CallMessageBubble({
           : 'ended';
 
   const isMissedOrDeclined = status === 'missed' || status === 'declined';
+  const isAnswered = status === 'ended' || status === 'connected';
   const resolvedDuration =
     typeof callMeta?.durationSeconds === 'number' && callMeta.durationSeconds > 0
       ? callMeta.durationSeconds
@@ -1204,18 +1205,13 @@ export function CallMessageBubble({
         ? durationSeconds
         : null;
 
-  const titleText =
-    status === 'missed'
-      ? callType === 'video'
-        ? 'Missed video call'
-        : 'Missed audio call'
-      : status === 'declined'
-        ? callType === 'video'
-          ? 'Declined video call'
-          : 'Declined audio call'
-        : callType === 'video'
-          ? 'Video call'
-          : 'Audio call';
+  const callTypeLabel = callType === 'video' ? 'Video Call' : 'Audio Call';
+
+  const titleText = isMissedOrDeclined
+    ? `Missed ${callTypeLabel}`
+    : status === 'ended' && resolvedDuration
+      ? `${callTypeLabel} • ${formatDuration(resolvedDuration)}`
+      : callTypeLabel;
 
   const subText =
     status === 'calling'
@@ -1229,12 +1225,14 @@ export function CallMessageBubble({
           : status === 'declined'
             ? 'Declined'
             : resolvedDuration
-              ? formatDuration(resolvedDuration)
+              ? isMine
+                ? 'Outgoing call'
+                : 'Incoming call'
               : content || 'Ended';
 
   return (
     <div
-      className={`flex items-center gap-3 rounded-xl px-2.5 py-2 min-w-[205px] ${
+      className={`flex items-center gap-3 rounded-xl px-2.5 py-2 min-w-[215px] ${
         isMine ? 'bg-white/15' : 'bg-[#F5F3FF] dark:bg-[#1E182D]'
       }`}
     >
@@ -1242,11 +1240,15 @@ export function CallMessageBubble({
         className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
           isMissedOrDeclined
             ? isMine
-              ? 'bg-red-500/25 text-red-100'
-              : 'bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-300'
-            : isMine
-              ? 'bg-white/20 text-white'
-              : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#6D28D9] dark:text-[#C4B5FD]'
+              ? 'bg-red-500 text-white'
+              : 'bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-400'
+            : isAnswered
+              ? isMine
+                ? 'bg-emerald-500 text-white'
+                : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400'
+              : isMine
+                ? 'bg-white/20 text-white'
+                : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#6D28D9] dark:text-[#C4B5FD]'
         }`}
       >
         {isMissedOrDeclined ? (
@@ -1264,7 +1266,7 @@ export function CallMessageBubble({
         <p
           className={`text-xs font-bold truncate ${
             isMissedOrDeclined && !isMine
-              ? 'text-red-600 dark:text-red-300'
+              ? 'text-red-600 dark:text-red-400'
               : isMine
                 ? 'text-white'
                 : 'text-[#111111] dark:text-white'

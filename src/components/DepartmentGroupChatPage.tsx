@@ -289,7 +289,13 @@ export function DepartmentGroupChatPage({
         groupKey?: string | null;
         message?: DepartmentGroupMessage;
       }>).detail;
-      if (!detail || detail.mode !== 'group' || detail.groupKey !== groupKey || !detail.message) {
+      if (!detail || detail.mode !== 'group' || detail.groupKey !== groupKey) {
+        return;
+      }
+      if (!detail.message) {
+        window.setTimeout(() => {
+          void loadMessages(true);
+        }, 450);
         return;
       }
       const incoming: DepartmentGroupMessage = {
@@ -309,7 +315,7 @@ export function DepartmentGroupChatPage({
     };
     window.addEventListener('kenpoly:call-log-updated', handleCallLogUpdate);
     return () => window.removeEventListener('kenpoly:call-log-updated', handleCallLogUpdate);
-  }, [groupKey]);
+  }, [groupKey, loadMessages]);
 
   // Real-time Supabase subscription for instant departmental group messages, edits, and deletes
   useEffect(() => {

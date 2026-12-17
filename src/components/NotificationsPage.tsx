@@ -74,6 +74,8 @@ function getNotificationIcon(type: NotificationType) {
       return <Music size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
     case 'artist_booking':
       return <Calendar size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
+    case 'collab_request':
+      return <Music size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
     case 'missed_call':
       return <PhoneMissed size={15} className="text-red-600 dark:text-red-400" />;
   }
@@ -198,10 +200,14 @@ export function NotificationsPage({
     }
 
     if (
-      (item.type === 'artist_follow' || item.type === 'artist_booking') &&
+      (item.type === 'artist_follow' ||
+        item.type === 'artist_booking' ||
+        item.type === 'collab_request') &&
       onOpenArtistMeet
     ) {
-      onOpenArtistMeet(item.entityId ?? null);
+      onOpenArtistMeet(
+        item.type === 'collab_request' ? 'collab-requests' : (item.entityId ?? null),
+      );
       return;
     }
 

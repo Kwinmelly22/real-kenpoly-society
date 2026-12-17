@@ -634,38 +634,24 @@ export function HomePage({
     setSubViewStack([{ type: 'chat', partner: null }]);
   }
 
-  async function openDirectChat(partner: UserSummary, marketItem?: MarketplaceItem | null) {
+  function openDirectChat(partner: UserSummary, marketItem?: MarketplaceItem | null) {
     if (!partner?.id) return;
     const pair = [user.id, partner.id].sort();
-    let chatId = `${pair[0]}__${pair[1]}`;
-    let resolvedPartner = partner;
-    try {
-      const res = await fetchWithTimeout(
-        `/api/messages/room/${encodeURIComponent(partner.id)}`,
-        {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-        },
-        DEFAULT_FETCH_TIMEOUT_MS,
-      );
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        if (typeof data.chatRoomId === 'string' && data.chatRoomId) {
-          chatId = data.chatRoomId;
-        }
-        if (data.partner) {
-          resolvedPartner = data.partner as UserSummary;
-        }
-      }
-    } catch {
-      // Fall back to deterministic room ID so chat still opens cleanly
-    }
+    const chatId = `${pair[0]}__${pair[1]}`;
     pushSubView({
       type: 'chat',
-      partner: resolvedPartner,
+      partner,
       chatId,
       marketItem: marketItem ?? null,
     });
+    void fetchWithTimeout(
+      `/api/messages/room/${encodeURIComponent(partner.id)}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      },
+      DEFAULT_FETCH_TIMEOUT_MS,
+    ).catch(() => {});
   }
 
   function openNotificationsPage() {

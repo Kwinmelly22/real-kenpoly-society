@@ -6,6 +6,7 @@ import type {
   NotificationItem,
   NotificationType,
 } from '../../types';
+import { formatDuration } from '../../utils/time';
 import {
   SUPABASE_URL,
   generateUuid,
@@ -60,17 +61,14 @@ export function formatCallLogMessageContent(
   callType: 'audio' | 'video',
   status: CallMessageStatus,
   durationSeconds?: number | null,
-  isGroup = false,
+  _isGroup = false,
 ): string {
-  const label = `${isGroup ? 'Group ' : ''}${callType === 'video' ? 'Video' : 'Audio'} Call`;
+  const label = callType === 'video' ? 'Video Call' : 'Audio Call';
   if (status === 'calling') return `${label} • Calling...`;
   if (status === 'connected') return `Ongoing ${label}`;
-  if (status === 'missed') return `Missed ${label}`;
-  if (status === 'declined') return `Declined ${label}`;
+  if (status === 'missed' || status === 'declined') return `Missed ${label}`;
   if (typeof durationSeconds === 'number' && durationSeconds > 0) {
-    const mins = Math.floor(durationSeconds / 60);
-    const secs = durationSeconds % 60;
-    return `${label} • ${mins}:${secs.toString().padStart(2, '0')}`;
+    return `${label} • ${formatDuration(durationSeconds)}`;
   }
   return `${label} • Ended`;
 }

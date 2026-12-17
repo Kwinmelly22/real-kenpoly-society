@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -17,14 +17,26 @@ import {
   Palette,
   Power,
   RefreshCw,
+  Search,
   ShoppingBag,
   Trash2,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
-import { BOOST_PLANS } from '../constants/kenpoly';
-import type { HomeAnnouncement, OwnerDashboardStats, UserSummary } from '../types';
+import { BOOST_PLANS, KENPOLY_DEPARTMENTS } from '../constants/kenpoly';
+import type {
+  HomeAnnouncement,
+  OwnerDashboardStats,
+  OwnerDepartmentRankItem,
+  OwnerDirectoryUserItem,
+  OwnerMarketDetailItem,
+  OwnerOnlineUserItem,
+  OwnerPostDetailItem,
+  OwnerStatCardKey,
+  OwnerVisitDetailItem,
+  UserSummary,
+} from '../types';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
@@ -37,6 +49,66 @@ interface OwnerDashboardPageProps {
   onOpenChat: (partner: UserSummary) => void;
   onOpenMarketItem: (itemId: string) => void;
   onShareToast: (msg: string) => void;
+}
+
+type OwnerDetailPayloadMap = {
+  visits: OwnerVisitDetailItem[];
+  online: OwnerOnlineUserItem[];
+  totalUsers: OwnerDirectoryUserItem[];
+  newUsers: OwnerDirectoryUserItem[];
+  postsToday: OwnerPostDetailItem[];
+  marketToday: OwnerMarketDetailItem[];
+  activeDepartments: OwnerDepartmentRankItem[];
+};
+
+const CARD_MODAL_META: Record<OwnerStatCardKey, { title: string; subtitle: string }> = {
+  visits: {
+    title: 'Total Visits Today',
+    subtitle: 'Students and visitors active today',
+  },
+  online: {
+    title: 'Online Now',
+    subtitle: 'Users currently active in the app',
+  },
+  totalUsers: {
+    title: 'Total Users',
+    subtitle: 'All registered campus accounts',
+  },
+  newUsers: {
+    title: 'New Users Today',
+    subtitle: 'Accounts registered today',
+  },
+  postsToday: {
+    title: 'Total Posts Today',
+    subtitle: 'Home feed posts shared today',
+  },
+  marketToday: {
+    title: 'Market Items Today',
+    subtitle: 'Marketplace listings posted today',
+  },
+  activeDepartments: {
+    title: 'Most Active Departments',
+    subtitle: 'Departments ranked by visits today',
+  },
+};
+
+function formatClockTime(timestampMs: number): string {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return '';
+  try {
+    return new Date(timestampMs).toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function formatOnlineStatusLabel(lastSeenAt: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - lastSeenAt) / 1000));
+  if (diffSec < 30) return 'Active now';
+  const mins = Math.max(1, Math.round(diffSec / 60));
+  return `${mins} ${mins === 1 ? 'min' : 'mins'} ago`;
 }
 
 export function OwnerDashboardPage({
@@ -54,6 +126,13 @@ export function OwnerDashboardPage({
   const [receiptViewerImages, setReceiptViewerImages] = useState<string[] | null>(null);
   const [announcementInput, setAnnouncementInput] = useState('');
   const [announcementBusy, setAnnouncementBusy] = useState(false);
+
+  const [selectedCard, setSelectedCard] = useState<OwnerStatCardKey | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
+  const [detailSearch, setDetailSearch] = useState('');
+  const [detailDepartment, setDetailDepartment] = useState('All');
+  const [detailData, setDetailData] = useState<Partial<OwnerDetailPayloadMap>>({});
 
   const loadStats = useCallback(
     async (silent = false) => {
@@ -100,6 +179,79 @@ export function OwnerDashboardPage({
     }, 12000);
     return () => window.clearInterval(interval);
   }, [loadStats]);
+
+  const loadCardDetail = useCallback(
+    async (card: OwnerStatCardKey) => {
+      setDetailLoading(true);
+      setDetailError('');
+      try {
+        const res = await fetchWithTimeout(
+          `/api/owner/stats/details?card=${encodeURIComponent(card)}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setDetailError(
+            typeof data.error === 'string' ? data.error : 'Could not load details.',
+          );
+          return;
+        }
+        const items = Array.isArray(data.items) ? data.items : [];
+        setDetailData((prev) => ({ ...prev, [card]: items }));
+      } catch {
+        setDetailError('Network timeout. Tap to retry.');
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    [token],
+  );
+
+  function handleOpenStatCard(card: OwnerStatCardKey) {
+    setSelectedCard(card);
+    setDetailSearch('');
+    setDetailDepartment('All');
+    setDetailError('');
+    void loadCardDetail(card);
+  }
+
+  useEffect(() => {
+    if (!selectedCard) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedCard(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedCard]);
+
+  const filteredVisits = useMemo(() => {
+    const list = detailData.visits || [];
+    const q = detailSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((v) =>
+      `${v.fullName} ${v.nickname} ${v.department} ${v.level}`.toLowerCase().includes(q),
+    );
+  }, [detailData.visits, detailSearch]);
+
+  const departmentFilterOptions = useMemo(() => {
+    const fromUsers = (detailData.totalUsers || []).map((u) => u.department).filter(Boolean);
+    return Array.from(new Set([...KENPOLY_DEPARTMENTS, ...fromUsers])).sort((a, b) =>
+      a.localeCompare(b),
+    );
+  }, [detailData.totalUsers]);
+
+  const filteredTotalUsers = useMemo(() => {
+    const list = detailData.totalUsers || [];
+    const q = detailSearch.trim().toLowerCase();
+    return list.filter((u) => {
+      if (detailDepartment !== 'All' && u.department !== detailDepartment) return false;
+      if (!q) return true;
+      return `${u.fullName} ${u.nickname} ${u.department} ${u.level}`.toLowerCase().includes(q);
+    });
+  }, [detailData.totalUsers, detailDepartment, detailSearch]);
 
   async function handleReviewBoost(requestId: string, action: 'approve' | 'reject') {
     if (reviewBusyId) return;
@@ -422,10 +574,14 @@ export function OwnerDashboardPage({
         </div>
       ) : (
         <div className="p-4 space-y-5">
-          {/* Real-Time Metrics Grid */}
+          {/* Real-Time Metrics Grid (All Cards Tappable) */}
           <div className="grid grid-cols-2 gap-3">
             {/* Visits Today */}
-            <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1">
+            <button
+              type="button"
+              onClick={() => handleOpenStatCard('visits')}
+              className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] hover:border-[#6D28D9]/70 bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1 active:scale-[0.97] transition-all duration-150 cursor-pointer"
+            >
               <div className="flex items-center justify-between text-[#6D28D9] dark:text-[#C4B5FD]">
                 <span className="text-xs font-bold">Total Visits Today</span>
                 <Eye size={16} />
@@ -436,10 +592,17 @@ export function OwnerDashboardPage({
               <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] tabular-nums">
                 {stats.visitsToday} {stats.visitsToday === 1 ? 'visit' : 'visits'} today
               </p>
-            </div>
+              <p className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] pt-0.5">
+                Tap to view &gt;
+              </p>
+            </button>
 
             {/* Online Now (with green live dot) */}
-            <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1">
+            <button
+              type="button"
+              onClick={() => handleOpenStatCard('online')}
+              className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] hover:border-[#6D28D9]/70 bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1 active:scale-[0.97] transition-all duration-150 cursor-pointer"
+            >
               <div className="flex items-center justify-between text-[#6D28D9] dark:text-[#C4B5FD]">
                 <span className="text-xs font-bold inline-flex items-center gap-1.5">
                   <span
@@ -456,10 +619,17 @@ export function OwnerDashboardPage({
               <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] tabular-nums">
                 {stats.onlineNow} Online Now
               </p>
-            </div>
+              <p className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] pt-0.5">
+                Tap to view &gt;
+              </p>
+            </button>
 
             {/* Total Users */}
-            <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1">
+            <button
+              type="button"
+              onClick={() => handleOpenStatCard('totalUsers')}
+              className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] hover:border-[#6D28D9]/70 bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1 active:scale-[0.97] transition-all duration-150 cursor-pointer"
+            >
               <div className="flex items-center justify-between text-[#6D28D9] dark:text-[#C4B5FD]">
                 <span className="text-xs font-bold">Total Users</span>
                 <Users size={16} />
@@ -470,10 +640,17 @@ export function OwnerDashboardPage({
               <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
                 Registered accounts
               </p>
-            </div>
+              <p className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] pt-0.5">
+                Tap to view &gt;
+              </p>
+            </button>
 
             {/* New Users Today */}
-            <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1">
+            <button
+              type="button"
+              onClick={() => handleOpenStatCard('newUsers')}
+              className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] hover:border-[#6D28D9]/70 bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1 active:scale-[0.97] transition-all duration-150 cursor-pointer"
+            >
               <div className="flex items-center justify-between text-[#6D28D9] dark:text-[#C4B5FD]">
                 <span className="text-xs font-bold">New Users Today</span>
                 <UserPlus size={16} />
@@ -484,10 +661,17 @@ export function OwnerDashboardPage({
               <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
                 Joined today
               </p>
-            </div>
+              <p className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] pt-0.5">
+                Tap to view &gt;
+              </p>
+            </button>
 
             {/* Total Posts Today */}
-            <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1">
+            <button
+              type="button"
+              onClick={() => handleOpenStatCard('postsToday')}
+              className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] hover:border-[#6D28D9]/70 bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1 active:scale-[0.97] transition-all duration-150 cursor-pointer"
+            >
               <div className="flex items-center justify-between text-[#6D28D9] dark:text-[#C4B5FD]">
                 <span className="text-xs font-bold">Total Posts Today</span>
                 <FileText size={16} />
@@ -498,10 +682,17 @@ export function OwnerDashboardPage({
               <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
                 Home feed posts
               </p>
-            </div>
+              <p className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] pt-0.5">
+                Tap to view &gt;
+              </p>
+            </button>
 
             {/* Marketplace Items Today */}
-            <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1">
+            <button
+              type="button"
+              onClick={() => handleOpenStatCard('marketToday')}
+              className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] hover:border-[#6D28D9]/70 bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 space-y-1 active:scale-[0.97] transition-all duration-150 cursor-pointer"
+            >
               <div className="flex items-center justify-between text-[#6D28D9] dark:text-[#C4B5FD]">
                 <span className="text-xs font-bold">Market Items Today</span>
                 <ShoppingBag size={16} />
@@ -512,30 +703,42 @@ export function OwnerDashboardPage({
               <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
                 Listings posted today
               </p>
-            </div>
+              <p className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] pt-0.5">
+                Tap to view &gt;
+              </p>
+            </button>
           </div>
 
-          {/* Most Active Department */}
-          <div className="rounded-2xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#F5F3FF] dark:bg-[#231B36] p-4 flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
-              <Award size={20} />
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs font-bold uppercase tracking-wider text-[#5B21B6] dark:text-[#C4B5FD]">
-                Most Active Department Today
-              </p>
-              {stats.mostActiveDepartment ? (
-                <p className="text-sm font-bold text-[#111111] dark:text-white truncate">
-                  {stats.mostActiveDepartment.department} - {stats.mostActiveDepartment.level} (
-                  {stats.mostActiveDepartment.visits} visits)
+          {/* Most Active Department (Tappable) */}
+          <button
+            type="button"
+            onClick={() => handleOpenStatCard('activeDepartments')}
+            className="w-full text-left rounded-2xl border border-[#DDD6FE] dark:border-[#34294D] hover:border-[#6D28D9]/70 bg-[#F5F3FF] dark:bg-[#231B36] p-4 flex items-center justify-between gap-3 active:scale-[0.98] transition-all duration-150 cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
+                <Award size={20} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold uppercase tracking-wider text-[#5B21B6] dark:text-[#C4B5FD]">
+                  Most Active Department Today
                 </p>
-              ) : (
-                <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
-                  No department visits recorded yet today.
-                </p>
-              )}
+                {stats.mostActiveDepartment ? (
+                  <p className="text-sm font-bold text-[#111111] dark:text-white truncate">
+                    {stats.mostActiveDepartment.department} - {stats.mostActiveDepartment.level} (
+                    {stats.mostActiveDepartment.visits} visits)
+                  </p>
+                ) : (
+                  <p className="text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                    No department visits recorded yet today.
+                  </p>
+                )}
+              </div>
             </div>
-          </div>
+            <span className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] shrink-0 whitespace-nowrap">
+              Tap to view &gt;
+            </span>
+          </button>
 
           {/* Home Announcement Banner Manager */}
           <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-3">
@@ -1225,6 +1428,393 @@ export function OwnerDashboardPage({
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* STAT CARD DETAIL BOTTOM SHEET MODAL (selectedCard)               */}
+      {/* ================================================================= */}
+      {selectedCard && (
+        <div
+          onClick={() => setSelectedCard(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={CARD_MODAL_META[selectedCard].title}
+          className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[88vh] flex flex-col bg-white dark:bg-[#161221] rounded-t-3xl sm:rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden shadow-2xl"
+          >
+            {/* Mobile Sheet Drag Handle */}
+            <div className="flex justify-center pt-2.5 pb-1 sm:hidden">
+              <span className="w-10 h-1 rounded-full bg-[#DDD6FE] dark:bg-[#34294D]" />
+            </div>
+
+            {/* Modal Header */}
+            <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529]">
+              <div className="min-w-0">
+                <h2 className="font-display text-base font-extrabold text-[#111111] dark:text-white truncate">
+                  {CARD_MODAL_META[selectedCard].title}
+                </h2>
+                <p className="text-[11px] font-semibold text-[#6D28D9] dark:text-[#C4B5FD] truncate">
+                  {CARD_MODAL_META[selectedCard].subtitle}
+                </p>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void loadCardDetail(selectedCard)}
+                  aria-label="Refresh list"
+                  className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#EDE9FE] dark:hover:bg-[#231B36] cursor-pointer"
+                >
+                  <RefreshCw size={15} className={detailLoading ? 'animate-spin' : ''} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedCard(null)}
+                  aria-label="Close"
+                  className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-[#4B4458] dark:text-[#B8AECB] hover:bg-[#EDE9FE] dark:hover:bg-[#231B36] cursor-pointer"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+            </div>
+
+            {/* Search / Department Filters for Visits & Total Users */}
+            {(selectedCard === 'visits' || selectedCard === 'totalUsers') && (
+              <div className="px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221] space-y-2">
+                <div className="relative">
+                  <Search
+                    size={15}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-[#6D28D9]/70 dark:text-[#C4B5FD]/70 pointer-events-none"
+                  />
+                  <input
+                    type="search"
+                    value={detailSearch}
+                    onChange={(e) => setDetailSearch(e.target.value)}
+                    placeholder={
+                      selectedCard === 'visits'
+                        ? 'Search visitor name or department...'
+                        : 'Search users by name, nickname, or department...'
+                    }
+                    className="w-full min-h-[40px] pl-9 pr-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] text-sm text-[#111111] dark:text-white placeholder:text-[#6B6180]"
+                  />
+                </div>
+
+                {selectedCard === 'totalUsers' && (
+                  <select
+                    value={detailDepartment}
+                    onChange={(e) => setDetailDepartment(e.target.value)}
+                    aria-label="Filter by department"
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] text-xs font-bold text-[#111111] dark:text-white"
+                  >
+                    <option value="All">All Departments</option>
+                    {departmentFilterOptions.map((dept) => (
+                      <option key={dept} value={dept}>
+                        {dept}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
+
+            {/* Modal Scrollable List Body */}
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {detailLoading && !detailData[selectedCard] ? (
+                <div className="space-y-2.5" aria-label="Loading details">
+                  {[0, 1, 2, 3].map((idx) => (
+                    <div
+                      key={idx}
+                      className="h-16 rounded-2xl bg-zinc-200 dark:bg-[#241D35] animate-pulse"
+                    />
+                  ))}
+                </div>
+              ) : detailError && !detailData[selectedCard] ? (
+                <div className="py-10 text-center space-y-3">
+                  <p className="text-sm font-semibold text-[#4B4458] dark:text-[#B8AECB]">
+                    {detailError}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void loadCardDetail(selectedCard)}
+                    className="min-h-[40px] px-5 rounded-xl bg-[#6D28D9] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Tap to retry
+                  </button>
+                </div>
+              ) : selectedCard === 'visits' ? (
+                filteredVisits.length === 0 ? (
+                  <p className="py-10 text-center text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                    {detailSearch.trim()
+                      ? 'No visitors match that search.'
+                      : 'No visits recorded today yet.'}
+                  </p>
+                ) : (
+                  filteredVisits.map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedCard(null);
+                        onOpenProfile(v.userId);
+                      }}
+                      className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] hover:border-[#6D28D9]/50 p-3 flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Avatar src={v.profilePhoto} alt={v.fullName} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                            {v.fullName}
+                          </p>
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                            {v.department}
+                            {v.level ? ` - ${v.level}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] shrink-0 text-right tabular-nums">
+                        {formatClockTime(v.visitedAt) || formatRelativeTime(v.visitedAt)}
+                      </span>
+                    </button>
+                  ))
+                )
+              ) : selectedCard === 'online' ? (
+                (detailData.online || []).length === 0 ? (
+                  <p className="py-10 text-center text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                    No users online right now.
+                  </p>
+                ) : (
+                  (detailData.online || []).map((u) => (
+                    <button
+                      key={u.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedCard(null);
+                        onOpenProfile(u.id);
+                      }}
+                      className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] hover:border-[#6D28D9]/50 p-3 flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full bg-green-500 animate-pulse shrink-0"
+                          aria-hidden="true"
+                        />
+                        <Avatar src={u.profilePhoto} alt={u.fullName} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                            {u.fullName}
+                          </p>
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                            {u.department}
+                            {u.level ? ` - ${u.level}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="px-2 py-0.5 rounded-md bg-green-100 text-green-800 dark:bg-green-950/50 dark:text-green-300 text-[10px] font-bold shrink-0">
+                        {formatOnlineStatusLabel(u.lastSeenAt)}
+                      </span>
+                    </button>
+                  ))
+                )
+              ) : selectedCard === 'totalUsers' ? (
+                filteredTotalUsers.length === 0 ? (
+                  <p className="py-10 text-center text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                    No registered users match this filter.
+                  </p>
+                ) : (
+                  filteredTotalUsers.map((u) => (
+                    <button
+                      key={u.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedCard(null);
+                        onOpenProfile(u.id);
+                      }}
+                      className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] hover:border-[#6D28D9]/50 p-3 flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Avatar src={u.profilePhoto} alt={u.fullName} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                            {u.fullName} (@{u.nickname})
+                          </p>
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                            {u.department}
+                            {u.level ? ` - ${u.level}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-[11px] text-[#5B21B6] dark:text-[#C4B5FD] font-semibold shrink-0">
+                        {formatRelativeTime(u.createdAt)}
+                      </span>
+                    </button>
+                  ))
+                )
+              ) : selectedCard === 'newUsers' ? (
+                (detailData.newUsers || []).length === 0 ? (
+                  <p className="py-10 text-center text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                    No new users joined today yet.
+                  </p>
+                ) : (
+                  (detailData.newUsers || []).map((u) => (
+                    <button
+                      key={u.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedCard(null);
+                        onOpenProfile(u.id);
+                      }}
+                      className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] hover:border-[#6D28D9]/50 p-3 flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Avatar src={u.profilePhoto} alt={u.fullName} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                            {u.fullName}
+                          </p>
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                            {u.department}
+                            {u.level ? ` - ${u.level}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] shrink-0 tabular-nums">
+                        {formatClockTime(u.createdAt) || formatRelativeTime(u.createdAt)}
+                      </span>
+                    </button>
+                  ))
+                )
+              ) : selectedCard === 'postsToday' ? (
+                (detailData.postsToday || []).length === 0 ? (
+                  <p className="py-10 text-center text-sm font-bold text-[#4B4458] dark:text-[#B8AECB]">
+                    No posts today yet
+                  </p>
+                ) : (
+                  (detailData.postsToday || []).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedCard(null);
+                        onOpenProfile(p.userId);
+                      }}
+                      className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] hover:border-[#6D28D9]/50 p-3 space-y-2 cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Avatar src={p.author.profilePhoto} alt={p.author.fullName} size="sm" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                              {p.author.fullName}
+                            </p>
+                            <p className="text-[10px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                              {p.author.department}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-bold text-[#6D28D9] dark:text-[#C4B5FD] shrink-0 tabular-nums">
+                          {formatClockTime(p.createdAt) || formatRelativeTime(p.createdAt)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        {p.mediaUrl && p.type === 'photo' && (
+                          <ProgressiveImage
+                            src={p.mediaUrl}
+                            alt={p.previewText}
+                            containerClassName="w-12 h-12 rounded-lg shrink-0"
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                        <p className="text-xs text-[#111111] dark:text-zinc-200 line-clamp-2 break-words">
+                          {p.previewText}
+                        </p>
+                      </div>
+                    </button>
+                  ))
+                )
+              ) : selectedCard === 'marketToday' ? (
+                (detailData.marketToday || []).length === 0 ? (
+                  <p className="py-10 text-center text-sm font-bold text-[#4B4458] dark:text-[#B8AECB]">
+                    No market items today yet
+                  </p>
+                ) : (
+                  (detailData.marketToday || []).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedCard(null);
+                        onOpenMarketItem(item.id);
+                      }}
+                      className="w-full text-left rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] hover:border-[#6D28D9]/50 p-3 flex items-center gap-3 cursor-pointer"
+                    >
+                      {item.imageUrl && item.mediaType === 'photo' ? (
+                        <ProgressiveImage
+                          src={item.imageUrl}
+                          alt={item.title}
+                          containerClassName="w-14 h-14 rounded-xl shrink-0"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-14 h-14 rounded-xl bg-[#6D28D9] text-white flex items-center justify-center shrink-0">
+                          <ShoppingBag size={18} />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="text-xs font-extrabold text-[#111111] dark:text-white truncate">
+                          {item.title}
+                        </p>
+                        <p className="text-xs font-extrabold text-[#6D28D9] dark:text-[#C4B5FD] tabular-nums">
+                          ₦{item.priceNgn.toLocaleString('en-NG')}
+                        </p>
+                        <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                          Seller: {item.sellerName}
+                        </p>
+                      </div>
+                    </button>
+                  ))
+                )
+              ) : (detailData.activeDepartments || []).length === 0 ? (
+                <p className="py-10 text-center text-sm font-medium text-[#4B4458] dark:text-[#B8AECB]">
+                  No department visits recorded yet today.
+                </p>
+              ) : (
+                (detailData.activeDepartments || []).map((dept, index) => (
+                  <div
+                    key={`${dept.department}-${dept.level}`}
+                    className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-3.5 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`w-8 h-8 rounded-xl text-xs font-extrabold flex items-center justify-center shrink-0 tabular-nums ${
+                          index === 0
+                            ? 'bg-[#6D28D9] text-white'
+                            : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD]'
+                        }`}
+                      >
+                        #{index + 1}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-xs font-extrabold text-[#111111] dark:text-white truncate">
+                          {dept.department}
+                        </p>
+                        {dept.level && (
+                          <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
+                            {dept.level}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD] text-xs font-extrabold shrink-0 tabular-nums">
+                      {dept.visits} {dept.visits === 1 ? 'visit' : 'visits'}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </div>
       )}

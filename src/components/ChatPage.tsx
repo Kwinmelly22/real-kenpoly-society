@@ -114,7 +114,18 @@ function formatThreadPreview(message: ChatMessage, currentUserId: string): strin
     return `${prefix}Video${message.content ? ` · ${message.content}` : ''}`;
   }
   if (message.type === 'call') {
-    return `${prefix}${message.content || 'Call'}`;
+    const isMissed =
+      message.callMeta?.status === 'missed' ||
+      message.callMeta?.status === 'declined' ||
+      message.content.toLowerCase().startsWith('missed') ||
+      message.content.toLowerCase().startsWith('declined');
+    if (isMissed) {
+      const isVideo =
+        message.callMeta?.callType === 'video' ||
+        message.content.toLowerCase().includes('video');
+      return isVideo ? 'Missed Video Call' : 'Missed Audio Call';
+    }
+    return message.content || 'Call';
   }
   return `${prefix}${message.content}`;
 }
@@ -280,8 +291,27 @@ function SwipeableThreadRow({
           </p>
           <div className="mt-0.5 flex items-center justify-between gap-2">
             <div className="min-w-0 flex items-center gap-1">
-              {thread.lastMessage.senderId === currentUserId && !thread.lastMessage.isDeleted && (
-                thread.lastMessage.isRead ? (
+              {thread.lastMessage.type === 'call' ? (
+                thread.lastMessage.callMeta?.status === 'missed' ||
+                thread.lastMessage.callMeta?.status === 'declined' ||
+                thread.lastMessage.content.toLowerCase().startsWith('missed') ||
+                thread.lastMessage.content.toLowerCase().startsWith('declined') ? (
+                  <Phone
+                    size={12}
+                    className="text-red-600 dark:text-red-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Phone
+                    size={12}
+                    className="text-emerald-600 dark:text-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                )
+              ) : (
+                thread.lastMessage.senderId === currentUserId &&
+                !thread.lastMessage.isDeleted &&
+                (thread.lastMessage.isRead ? (
                   <CheckCheck
                     size={13}
                     strokeWidth={2.2}
@@ -295,9 +325,18 @@ function SwipeableThreadRow({
                     className="text-zinc-400 shrink-0"
                     aria-label="Delivered"
                   />
-                )
+                ))
               )}
-              <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+              <p
+                className={`text-xs truncate ${
+                  thread.lastMessage.type === 'call' &&
+                  (thread.lastMessage.callMeta?.status === 'missed' ||
+                    thread.lastMessage.callMeta?.status === 'declined' ||
+                    thread.lastMessage.content.toLowerCase().startsWith('missed'))
+                    ? 'text-red-600 dark:text-red-400 font-semibold'
+                    : 'text-[#4B4458] dark:text-[#B8AECB]'
+                }`}
+              >
                 {formatThreadPreview(thread.lastMessage, currentUserId)}
               </p>
             </div>
@@ -1035,23 +1074,54 @@ export function ChatPage({
         message?: ChatMessage;
       }>).detail;
       if (!detail || detail.mode !== 'dm') return;
-      if (inDirectChat && detail.partnerId === activePartnerId && detail.message) {
-        const incoming = { ...detail.message, deliveryStatus: 'delivered' as const };
-        setMessages((prev) => {
-          const idx = prev.findIndex((m) => m.id === incoming.id);
-          if (idx >= 0) {
-            const next = [...prev];
-            next[idx] = incoming;
-            return next;
-          }
-          scrollActionRef.current = 'bottom';
-          return [...prev, incoming];
-        });
+      if (inDirectChat && detail.partnerId === activePartnerId) {
+        if (detail.message) {
+          const incoming = { ...detail.message, deliveryStatus: 'delivered' as const };
+          setMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === incoming.id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = incoming;
+              return next;
+            }
+            scrollActionRef.current = 'bottom';
+            return [...prev, incoming];
+          });
+        } else if (chatRoomId && activePartnerId) {
+          window.setTimeout(() => {
+            void loadConversation(activePartnerId, chatRoomId, true);
+          }, 450);
+        }
+      }
+      if (!inDirectChat) {
+        if (detail.message && detail.partnerId) {
+          const msg = detail.message;
+          const pid = detail.partnerId;
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.user.id === pid
+                ? {
+                    ...t,
+                    lastMessage: msg,
+                    unreadCount:
+                      msg.senderId === currentUser.id
+                        ? 0
+                        : msg.callMeta?.status === 'missed'
+                          ? t.unreadCount + 1
+                          : t.unreadCount,
+                  }
+                : t,
+            ),
+          );
+        }
+        window.setTimeout(() => {
+          void loadThreads(0);
+        }, 450);
       }
     };
     window.addEventListener('kenpoly:call-log-updated', handleCallLogUpdate);
     return () => window.removeEventListener('kenpoly:call-log-updated', handleCallLogUpdate);
-  }, [inDirectChat, activePartnerId]);
+  }, [inDirectChat, activePartnerId, chatRoomId, currentUser.id, loadConversation, loadThreads]);
 
   useLayoutEffect(() => {
     const action = scrollActionRef.current;

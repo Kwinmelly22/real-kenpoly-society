@@ -6,6 +6,7 @@ import {
   requestMicrophonePermission,
   type MediaPermissionRetryLabel,
 } from './mediaPermissions';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from './network';
 
 export type CallType = 'audio' | 'video';
 export type CallMode = 'dm' | 'group';
@@ -117,6 +118,7 @@ class CallController {
 
   // WhatsApp-style call log tracking
   private callLogMessageId: string | null = null;
+  private pendingCallLogPromise: Promise<string | null> | null = null;
   private callLogPartnerId: string | null = null;
   private callLogGroupKey: string | null = null;
   private callLogMode: CallMode | null = null;
@@ -420,14 +422,18 @@ class CallController {
               callType: params.callType,
               callStatus: 'calling',
             };
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.authToken}`,
-          'Content-Type': 'application/json',
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.authToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      });
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
       const data = await res.json().catch(() => ({}));
       const msg = data?.message;
       if (res.ok && msg?.id) {
@@ -454,6 +460,7 @@ class CallController {
     snapshot?: {
       mode: CallMode;
       messageId: string | null;
+      pendingPromise?: Promise<string | null> | null;
       partnerId: string | null;
       groupKey: string | null;
       callId: string | null;
@@ -461,7 +468,12 @@ class CallController {
     },
   ): Promise<void> {
     const mode = snapshot?.mode ?? this.callLogMode;
-    const messageId = snapshot?.messageId ?? this.callLogMessageId;
+    let messageId = snapshot?.messageId ?? this.callLogMessageId;
+    if (!messageId && snapshot?.pendingPromise) {
+      messageId = await snapshot.pendingPromise.catch(() => null);
+    } else if (!messageId && this.pendingCallLogPromise) {
+      messageId = await this.pendingCallLogPromise.catch(() => null);
+    }
     const partnerId = snapshot?.partnerId ?? this.callLogPartnerId;
     const groupKey = snapshot?.groupKey ?? this.callLogGroupKey;
     const callId = snapshot?.callId ?? this.state.callId;
@@ -475,19 +487,23 @@ class CallController {
         mode === 'dm' && partnerId
           ? `/api/messages/${encodeURIComponent(partnerId)}/call/${encodeURIComponent(messageId)}`
           : `/api/department-group/messages/${encodeURIComponent(messageId)}/call`;
-      const res = await fetch(endpoint, {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${this.authToken}`,
-          'Content-Type': 'application/json',
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${this.authToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            status,
+            durationSeconds: durationSeconds ?? null,
+            callId,
+            callType,
+          }),
         },
-        body: JSON.stringify({
-          status,
-          durationSeconds: durationSeconds ?? null,
-          callId,
-          callType,
-        }),
-      });
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.message) {
         dispatchCallLogEvent({
@@ -642,6 +658,7 @@ class CallController {
       callType,
       partnerId: partner.id,
     });
+    this.pendingCallLogPromise = createdLogIdPromise;
 
     await this.joinCallRoom(callId);
     const callLogMessageId = await createdLogIdPromise;
@@ -709,7 +726,7 @@ class CallController {
       localCameraOff: media.cameraOff,
       localSpeakerOn: true,
       participants: [],
-      startedAt: Date.now(),
+      startedAt: null,
       notice:
         media.warning ||
         (targets.length === 0
@@ -729,6 +746,7 @@ class CallController {
       callType: params.callType,
       groupKey: params.groupKey,
     });
+    this.pendingCallLogPromise = createdLogIdPromise;
 
     await this.joinCallRoom(callId);
     const callLogMessageId = await createdLogIdPromise;
@@ -805,7 +823,7 @@ class CallController {
       localCameraOff: media.cameraOff,
       localSpeakerOn: true,
       participants: [],
-      startedAt: Date.now(),
+      startedAt: null,
       notice: media.warning,
       error: '',
       mediaPermissionRetry: media.retry,
@@ -825,7 +843,7 @@ class CallController {
       status: 'connecting',
       localStream: media.stream,
       localCameraOff: media.cameraOff,
-      startedAt: Date.now(),
+      startedAt: null,
       notice: media.warning,
       error: '',
       mediaPermissionRetry: media.retry,
@@ -929,6 +947,7 @@ class CallController {
     const snap = {
       mode: this.callLogMode || prev.mode,
       messageId: this.callLogMessageId,
+      pendingPromise: this.pendingCallLogPromise,
       partnerId: this.callLogPartnerId || prev.targetUser?.id || null,
       groupKey: this.callLogGroupKey || prev.groupKey,
       callId: prev.callId,
@@ -936,7 +955,7 @@ class CallController {
     };
     const wasConnected = this.hasRemoteConnected;
     const startedByMe = this.callLogStartedByMe;
-    const connectedAt = this.connectedAtMs || prev.startedAt;
+    const connectedAt = this.connectedAtMs;
 
     if (prev.status === 'outgoing' && prev.callId) {
       for (const uid of prev.targetUserIds) {
@@ -962,12 +981,12 @@ class CallController {
       });
     }
 
-    if (snap.messageId) {
-      if (wasConnected) {
-        const elapsed = connectedAt
-          ? Math.max(1, Math.round((Date.now() - connectedAt) / 1000))
-          : 1;
-        void this.updateCallLogMessage('ended', elapsed, snap);
+    if (snap.messageId || snap.pendingPromise) {
+      if (wasConnected && connectedAt) {
+        const elapsed = Math.max(1, Math.round((Date.now() - connectedAt) / 1000));
+        if (prev.mode === 'dm' || this.participantMeta.size === 0 || startedByMe) {
+          void this.updateCallLogMessage('ended', elapsed, snap);
+        }
       } else if (startedByMe) {
         void this.updateCallLogMessage('missed', null, snap);
       }
@@ -1143,8 +1162,17 @@ class CallController {
       startedAt: this.connectedAtMs,
     };
     this.emitState();
-    if (this.callLogStartedByMe && this.callLogMessageId) {
-      void this.updateCallLogMessage('connected');
+    if (this.callLogStartedByMe && (this.callLogMessageId || this.pendingCallLogPromise)) {
+      const snap = {
+        mode: this.callLogMode || this.state.mode,
+        messageId: this.callLogMessageId,
+        pendingPromise: this.pendingCallLogPromise,
+        partnerId: this.callLogPartnerId || this.state.targetUser?.id || null,
+        groupKey: this.callLogGroupKey || this.state.groupKey,
+        callId: this.state.callId,
+        callType: this.state.callType,
+      };
+      void this.updateCallLogMessage('connected', null, snap);
     }
   }
 
@@ -1269,26 +1297,28 @@ class CallController {
           const snap = {
             mode: 'dm' as const,
             messageId: this.callLogMessageId,
+            pendingPromise: this.pendingCallLogPromise,
             partnerId: this.callLogPartnerId || this.state.targetUser?.id || null,
             groupKey: null,
             callId: this.state.callId,
             callType: this.state.callType,
           };
           const elapsed =
-            this.hasRemoteConnected && (this.connectedAtMs || this.state.startedAt)
-              ? Math.max(
-                  1,
-                  Math.round(
-                    (Date.now() - (this.connectedAtMs || this.state.startedAt || Date.now())) / 1000,
-                  ),
-                )
+            this.hasRemoteConnected && this.connectedAtMs
+              ? Math.max(1, Math.round((Date.now() - this.connectedAtMs) / 1000))
               : null;
-          if (snap.messageId && snap.partnerId && this.callLogStartedByMe) {
+          if ((snap.messageId || snap.pendingPromise) && snap.partnerId && this.callLogStartedByMe) {
             void this.updateCallLogMessage(
               this.hasRemoteConnected ? 'ended' : 'missed',
               elapsed,
               snap,
             );
+          } else {
+            dispatchCallLogEvent({
+              mode: 'dm',
+              partnerId: snap.partnerId,
+              groupKey: null,
+            });
           }
           this.resetToIdle('Call ended');
         } else {
@@ -1491,6 +1521,7 @@ class CallController {
       this.roomChannel = null;
     }
     this.callLogMessageId = null;
+    this.pendingCallLogPromise = null;
     this.callLogPartnerId = null;
     this.callLogGroupKey = null;
     this.callLogMode = null;
