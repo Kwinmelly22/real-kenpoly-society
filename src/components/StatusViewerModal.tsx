@@ -819,8 +819,8 @@ export function StatusViewerModal({
             />
           )}
 
-          {/* Caption Overlay */}
-          {currentItem.caption && (
+          {/* Caption Overlay — only show on photo/video statuses with a separate caption, NEVER duplicate text status */}
+          {!currentItem.isTextStatus && currentItem.caption && (
             <div className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-[#0B0B0F]/95 via-[#0B0B0F]/60 to-transparent px-5 pt-10 pb-4 text-center pointer-events-none">
               <p className="text-sm sm:text-base font-medium text-white leading-relaxed drop-shadow-sm">
                 {currentItem.caption}
@@ -847,6 +847,12 @@ export function StatusViewerModal({
                   <ChevronUp size={15} />
                   <Eye size={14} className="text-[#A855F7]" />
                   <span className="tabular-nums">Viewed by {viewersTotal}</span>
+                  {likesCount > 0 && (
+                    <span className="inline-flex items-center gap-1 pl-1.5 ml-1 border-l border-[#3A3A44] text-[#C4B5FD] tabular-nums">
+                      <Heart size={13} className="fill-[#A855F7] text-[#A855F7]" />
+                      <span>{likesCount}</span>
+                    </span>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -1092,11 +1098,17 @@ export function StatusViewerModal({
             className="absolute inset-x-0 bottom-0 z-40 bg-[#1F1F23] rounded-t-3xl border-t border-[#2A2A30] max-h-[68%] flex flex-col shadow-2xl"
           >
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#2A2A30]">
-              <div className="flex items-center gap-2">
-                <Eye size={17} className="text-[#A855F7]" />
-                <h2 className="font-display text-base font-bold text-white tabular-nums">
-                  Viewed by {viewersTotal}
-                </h2>
+              <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-1.5">
+                  <Eye size={17} className="text-[#A855F7]" />
+                  <h2 className="font-display text-base font-bold text-white tabular-nums">
+                    Viewed by {viewersTotal}
+                  </h2>
+                </div>
+                <span className="inline-flex items-center gap-1 text-xs font-bold text-[#C4B5FD] bg-[#2A2A30] px-2 py-1 rounded-lg tabular-nums">
+                  <Heart size={13} className="fill-[#A855F7] text-[#A855F7]" />
+                  <span>{likesCount}</span>
+                </span>
               </div>
               <button
                 type="button"
@@ -1147,9 +1159,18 @@ export function StatusViewerModal({
                           <p className="text-xs text-[#A855F7] truncate">@{entry.nickname}</p>
                         </div>
                       </div>
-                      <span className="text-xs text-zinc-400 shrink-0">
-                        {formatRelativeTime(entry.viewedAt)}
-                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {entry.liked && (
+                          <Heart
+                            size={15}
+                            aria-label="Liked your status"
+                            className="fill-[#A855F7] text-[#A855F7]"
+                          />
+                        )}
+                        <span className="text-xs text-zinc-400 shrink-0">
+                          {formatRelativeTime(entry.viewedAt)}
+                        </span>
+                      </div>
                     </button>
                   ))}
 

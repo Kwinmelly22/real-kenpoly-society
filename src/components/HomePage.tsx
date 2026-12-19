@@ -10,6 +10,7 @@ import {
   Plus,
   PlusSquare,
   RefreshCw,
+  Search,
   Settings as SettingsIcon,
   Tag,
   User as UserIcon,
@@ -51,7 +52,6 @@ import { DepartmentGroupInfoPage } from './DepartmentGroupInfoPage';
 import { EditProfilePage } from './EditProfilePage';
 import { EventsPage } from './EventsPage';
 import { ExplorePage } from './ExplorePage';
-import { HomePostBox } from './HomePostBox';
 import { MarketplacePage } from './MarketplacePage';
 import { setFeedVideosSuspended } from './MediaViewer';
 import { NotificationsPage } from './NotificationsPage';
@@ -62,6 +62,7 @@ import { PostDetailPage } from './PostDetailPage';
 import { ProfilePage } from './ProfilePage';
 import { RealGistPage } from './RealGistPage';
 import { SchoolUpdatesPage } from './SchoolUpdatesPage';
+import { SearchPage } from './SearchPage';
 import { SettingsPage } from './SettingsPage';
 import { LegalInfoPage } from './LegalInfoPage';
 import {
@@ -92,6 +93,7 @@ type SubView =
   | { type: 'crush-anonymous' }
   | { type: 'artist-meet'; artistId?: string | null }
   | { type: 'notifications' }
+  | { type: 'search' }
   | { type: 'post'; postId: string }
   | { type: 'legal'; page: LegalPageType }
   | null;
@@ -1030,6 +1032,29 @@ export function HomePage({
         );
       }
 
+      if (currentSubView.type === 'search') {
+        return (
+          <SearchPage
+            token={token}
+            onBack={popSubView}
+            onOpenProfile={openUserProfile}
+            onOpenPost={(postId) => pushSubView({ type: 'post', postId })}
+            onOpenStatus={(targetUserId) => {
+              void fetchStatuses();
+              setStatusViewerState((prev) => ({
+                userId: targetUserId,
+                nonce: (prev?.nonce ?? 0) + 1,
+              }));
+            }}
+            onOpenEvent={(eventId) => pushSubView({ type: 'events', eventId })}
+            onOpenMarketplace={(itemId) => pushSubView({ type: 'marketplace', itemId })}
+            onOpenRealGist={() => pushSubView({ type: 'real-gist' })}
+            onOpenCrushAnonymous={() => pushSubView({ type: 'crush-anonymous' })}
+            onOpenSchoolUpdates={() => pushSubView({ type: 'school-updates' })}
+          />
+        );
+      }
+
       if (currentSubView.type === 'post') {
         return (
           <PostDetailPage
@@ -1113,8 +1138,8 @@ export function HomePage({
 
     return (
       <div className="space-y-3 sm:space-y-4 pb-6">
-        {/* Top Advert Button -> Direct WhatsApp DM to Admin */}
-        <div className="px-3 sm:px-0 pt-2.5 flex items-center">
+        {/* Top Advert Button -> Direct WhatsApp DM to Admin + Search Icon */}
+        <div className="px-3 sm:px-0 pt-2.5 flex items-center justify-between gap-2">
           <a
             href="https://wa.me/2349135374809?text=Hello%20I%20want%20to%20advertise%20on%20Real%20Kenpoly%20Society"
             target="_blank"
@@ -1124,6 +1149,16 @@ export function HomePage({
             <Tag size={14} strokeWidth={2.4} />
             <span>Advert</span>
           </a>
+
+          <button
+            type="button"
+            onClick={() => pushSubView({ type: 'search' })}
+            aria-label="Search"
+            className="min-w-[40px] min-h-[40px] px-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] hover:bg-[#F3EFFA] dark:bg-[#1B152A] dark:hover:bg-[#231B36] text-[#7C3AED] dark:text-[#C4B5FD] inline-flex items-center justify-center gap-1.5 text-xs font-bold transition-colors cursor-pointer"
+          >
+            <Search size={17} strokeWidth={2.4} />
+            <span className="hidden sm:inline">Search</span>
+          </button>
         </div>
 
         {/* Owner Dashboard Announcement Banner (Purple Banner at Top of Feed) */}
@@ -1163,14 +1198,6 @@ export function HomePage({
               nonce: (prev?.nonce ?? 0) + 1,
             }))
           }
-        />
-
-        {/* Quick Create Post Box */}
-        <HomePostBox
-          currentUser={user}
-          token={token}
-          onOpenProfile={openUserProfile}
-          onPostCreated={handlePostCreated}
         />
 
         {/* Feed Tabs: For You / Following */}

@@ -252,6 +252,9 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
 
       const fd = new FormData();
       fd.append('media', uploadFile);
+      if (mediaType === 'text') {
+        fd.append('isTextStatus', '1');
+      }
       if (mediaType === 'video' && videoDurationSeconds !== null) {
         fd.append('videoDurationSeconds', String(videoDurationSeconds));
       }

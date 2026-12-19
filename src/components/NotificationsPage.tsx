@@ -63,6 +63,7 @@ function getNotificationIcon(type: NotificationType) {
       return <Flame size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
     case 'crush_like':
     case 'crush_comment':
+    case 'anon_reaction':
       return <HeartHandshake size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
     case 'market_order':
       return <ShoppingBag size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
@@ -174,7 +175,12 @@ export function NotificationsPage({
       return;
     }
 
-    if ((item.type === 'crush_like' || item.type === 'crush_comment') && onOpenCrushAnonymous) {
+    if (
+      (item.type === 'crush_like' ||
+        item.type === 'crush_comment' ||
+        item.type === 'anon_reaction') &&
+      onOpenCrushAnonymous
+    ) {
       onOpenCrushAnonymous();
       return;
     }
@@ -278,7 +284,7 @@ export function NotificationsPage({
                   : 'bg-white dark:bg-[#161221]'
               }`}
             >
-              {item.actor ? (
+              {item.actor && item.type !== 'anon_reaction' ? (
                 <Avatar
                   src={item.actor.profilePhoto}
                   alt={item.actor.fullName}
@@ -298,16 +304,20 @@ export function NotificationsPage({
               >
                 <div className="flex items-start justify-between gap-2">
                   <p className="text-sm text-[#111111] dark:text-white leading-snug break-words">
-                    {item.actor && (
+                    {item.actor && item.type !== 'anon_reaction' && (
                       <span className="font-bold mr-1.5">{item.actor.fullName}</span>
                     )}
-                    <span className="text-[#4B4458] dark:text-[#D0C7E2]">{item.messageText}</span>
+                    <span className="text-[#4B4458] dark:text-[#D0C7E2]">
+                      {item.type === 'anon_reaction'
+                        ? 'Anonymous person reacted to your post'
+                        : item.messageText}
+                    </span>
                   </p>
                   <span className="shrink-0 mt-0.5">{getNotificationIcon(item.type)}</span>
                 </div>
                 <div className="mt-1 flex items-center gap-2 text-xs text-[#5B4B75] dark:text-[#9D92B3]">
-                  {item.actor && <span>@{item.actor.nickname}</span>}
-                  {item.actor && <span aria-hidden="true">·</span>}
+                  {item.actor && item.type !== 'anon_reaction' && <span>@{item.actor.nickname}</span>}
+                  {item.actor && item.type !== 'anon_reaction' && <span aria-hidden="true">·</span>}
                   <time>{formatRelativeTime(item.createdAt)}</time>
                 </div>
               </button>

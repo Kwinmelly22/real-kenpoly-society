@@ -1087,7 +1087,7 @@ export async function handleFeedRoutes(
 
     const { data: commentRow } = await supabase
       .from('post_comments')
-      .select('id, post_id')
+      .select('id, post_id, user_id')
       .eq('id', commentId)
       .eq('post_id', postId)
       .maybeSingle();
@@ -1104,6 +1104,13 @@ export async function handleFeedRoutes(
     } else {
       list.push(userId);
       liked = true;
+      void createNotification({
+        userId: String(commentRow.user_id),
+        actorId: userId,
+        type: 'like',
+        entityId: postId,
+        messageText: 'liked your comment',
+      });
     }
     extras[commentId] = { ...current, likedByUserIds: list };
     await setMetaStoreJson(COMMENT_EXTRAS_KEY, 'Comment Extras Metadata', extras);
@@ -1248,11 +1255,16 @@ export async function handleFeedRoutes(
     const statusSocialMeta = await getMetaStoreJson<{
       likes?: Record<string, string[]>;
       reshared?: Record<string, { fromName: string }>;
+      textStatusIds?: Record<string, boolean>;
     }>('__meta_status_social_v1', {});
     const likesMap = statusSocialMeta.likes && typeof statusSocialMeta.likes === 'object' ? statusSocialMeta.likes : {};
     const resharedMap =
       statusSocialMeta.reshared && typeof statusSocialMeta.reshared === 'object'
         ? statusSocialMeta.reshared
+        : {};
+    const textStatusIdsMap =
+      statusSocialMeta.textStatusIds && typeof statusSocialMeta.textStatusIds === 'object'
+        ? statusSocialMeta.textStatusIds
         : {};
 
     const groupMap = new Map<string, UserStatusGroup>();
@@ -1271,6 +1283,7 @@ export async function handleFeedRoutes(
         mediaType: (r.media_type === 'video' ? 'video' : 'photo') as 'photo' | 'video',
         mediaUrl: String(r.media_url),
         caption: String(r.caption || ''),
+        isTextStatus: Boolean(textStatusIdsMap[stId]),
         createdAt: Number(r.created_at),
         expiresAt: Number(r.expires_at),
         viewedByMe,
@@ -1312,6 +1325,8 @@ export async function handleFeedRoutes(
     const { json, formData } = await parseRequestBody(init);
     const file = getFormFiles(formData, 'media')[0];
     const caption = typeof json.caption === 'string' ? json.caption.trim() : '';
+    const isTextStatusInput =
+      json.isTextStatus === '1' || json.isTextStatus === 'true' || json.isTextStatus === true;
     const reshareStatusId =
       typeof json.reshareStatusId === 'string' && json.reshareStatusId.trim()
         ? json.reshareStatusId.trim()
@@ -1320,6 +1335,7 @@ export async function handleFeedRoutes(
     let mediaType: 'photo' | 'video' | null = null;
     let mediaUrl = '';
     let finalCaption = caption;
+    let isTextStatus = isTextStatusInput;
     let resharedFromName: string | null = null;
     let uploadedFreshMedia = false;
 
@@ -1341,6 +1357,12 @@ export async function handleFeedRoutes(
       mediaUrl = String(srcStatus.media_url);
       finalCaption = caption || String(srcStatus.caption || '');
       resharedFromName = String(srcAuthor?.full_name || srcAuthor?.nickname || 'Campus User');
+      const prevMeta = await getMetaStoreJson<{
+        textStatusIds?: Record<string, boolean>;
+      }>('__meta_status_social_v1', {});
+      if (prevMeta.textStatusIds && prevMeta.textStatusIds[reshareStatusId]) {
+        isTextStatus = true;
+      }
     } else {
       if (!file) {
         return errorResponse('Select a photo or short video for your status.', 400);
@@ -1391,16 +1413,23 @@ export async function handleFeedRoutes(
       return errorResponse(insertErr.message || 'Could not post status.', 500);
     }
 
-    if (resharedFromName) {
+    if (resharedFromName || isTextStatus) {
       const socialMeta = await getMetaStoreJson<{
         likes?: Record<string, string[]>;
         reshared?: Record<string, { fromName: string }>;
+        textStatusIds?: Record<string, boolean>;
       }>('__meta_status_social_v1', {});
-      const reshared = socialMeta.reshared && typeof socialMeta.reshared === 'object' ? socialMeta.reshared : {};
-      reshared[statusId] = { fromName: resharedFromName };
+      const reshared = socialMeta.reshared && typeof socialMeta.reshared === 'object' ? { ...socialMeta.reshared } : {};
+      const textStatusIds =
+        socialMeta.textStatusIds && typeof socialMeta.textStatusIds === 'object'
+          ? { ...socialMeta.textStatusIds }
+          : {};
+      if (resharedFromName) reshared[statusId] = { fromName: resharedFromName };
+      if (isTextStatus) textStatusIds[statusId] = true;
       await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
         likes: socialMeta.likes && typeof socialMeta.likes === 'object' ? socialMeta.likes : {},
         reshared,
+        textStatusIds,
       });
     }
 
@@ -1412,6 +1441,7 @@ export async function handleFeedRoutes(
           mediaType,
           mediaUrl,
           caption: finalCaption,
+          isTextStatus,
           createdAt,
           expiresAt,
           viewedByMe: true,
@@ -1441,6 +1471,7 @@ export async function handleFeedRoutes(
     const socialMeta = await getMetaStoreJson<{
       likes?: Record<string, string[]>;
       reshared?: Record<string, { fromName: string }>;
+      textStatusIds?: Record<string, boolean>;
     }>('__meta_status_social_v1', {});
     const likes = socialMeta.likes && typeof socialMeta.likes === 'object' ? { ...socialMeta.likes } : {};
     const currentList = Array.isArray(likes[statusId]) ? [...likes[statusId]] : [];
@@ -1457,8 +1488,13 @@ export async function handleFeedRoutes(
     await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
       likes,
       reshared: socialMeta.reshared && typeof socialMeta.reshared === 'object' ? socialMeta.reshared : {},
+      textStatusIds:
+        socialMeta.textStatusIds && typeof socialMeta.textStatusIds === 'object'
+          ? socialMeta.textStatusIds
+          : {},
     });
 
+    // Strictly do NOT create a notification for status likes — creator sees likes inside the Status area.
     return jsonResponse({ likedByMe, likesCount: currentList.length });
   }
 
@@ -1527,7 +1563,15 @@ export async function handleFeedRoutes(
     const pagedViews = allViews.slice(offset, offset + limit);
     const hasMore = offset + pagedViews.length < totalViews;
 
-    const profilesMap = await fetchProfilesMap(pagedViews.map((v) => v.viewer_id));
+    const [profilesMap, socialMeta] = await Promise.all([
+      fetchProfilesMap(pagedViews.map((v) => v.viewer_id)),
+      getMetaStoreJson<{ likes?: Record<string, string[]> }>('__meta_status_social_v1', {}),
+    ]);
+    const likerSet = new Set<string>(
+      socialMeta.likes && Array.isArray(socialMeta.likes[statusId])
+        ? socialMeta.likes[statusId]
+        : [],
+    );
     const viewers: StatusViewer[] = pagedViews.map((v) => {
       const prof = profilesMap.get(v.viewer_id);
       const summary = prof
@@ -1549,10 +1593,11 @@ export async function handleFeedRoutes(
         level: summary.level,
         profilePhoto: summary.profilePhoto,
         viewedAt: Number(v.viewed_at) || Date.now(),
+        liked: likerSet.has(summary.id),
       };
     });
 
-    return jsonResponse({ viewers, totalViews, hasMore });
+    return jsonResponse({ viewers, totalViews, hasMore, totalLikes: likerSet.size });
   }
 
   const statusDeleteMatch = path.match(/^\/api\/statuses\/([^/]+)$/);

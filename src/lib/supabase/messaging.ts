@@ -1129,32 +1129,6 @@ export async function handleMessagingRoutes(
       await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
     }
 
-    if (type !== 'call') {
-      const notifAction = statusReply
-        ? statusReply.replyKind === 'sticker'
-          ? 'sent a sticker reply to your status'
-          : statusReply.replyKind === 'emoji'
-            ? 'reacted to your status'
-            : 'replied to your status'
-        : type === 'voice'
-          ? 'sent you a voice note'
-          : type === 'photo'
-            ? finalMediaUrls.length > 1
-              ? `sent you ${finalMediaUrls.length} photos`
-              : 'sent you a photo'
-            : type === 'video'
-              ? 'sent you a video'
-              : 'sent you a direct message';
-
-      void createNotification({
-        userId: partnerId,
-        actorId: currentUserId,
-        type: 'message',
-        entityId: currentUserId,
-        messageText: notifAction,
-      });
-    }
-
     return jsonResponse(
       {
         message: {
@@ -1231,12 +1205,19 @@ export async function handleMessagingRoutes(
 
     const { data } = await supabase
       .from('notifications')
-      .select('actor_id')
+      .select('actor_id, type')
       .eq('user_id', auth.user.id)
       .eq('is_read', false);
 
-    const count = (Array.isArray(data) ? (data as Array<{ actor_id: string | null }>) : []).filter(
-      (r) => r.actor_id !== auth.user.id && (!r.actor_id || !blockedSet.has(r.actor_id)),
+    const count = (
+      Array.isArray(data) ? (data as Array<{ actor_id: string | null; type?: string }>) : []
+    ).filter(
+      (r) =>
+        r.type !== 'message' &&
+        r.type !== 'group_message' &&
+        r.type !== 'status_like' &&
+        r.actor_id !== auth.user.id &&
+        (!r.actor_id || !blockedSet.has(r.actor_id)),
     ).length;
 
     return jsonResponse({ count });
@@ -1263,23 +1244,33 @@ export async function handleMessagingRoutes(
 
     const rows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
     const actorIds = rows
+      .filter((r) => String(r.type) !== 'anon_reaction')
       .map((r) => (typeof r.actor_id === 'string' ? r.actor_id : ''))
       .filter(Boolean);
     const profilesMap = await fetchProfilesMap(actorIds);
 
     const notifications: NotificationItem[] = rows
-      .filter((r) => !r.actor_id || !blockedSet.has(String(r.actor_id)))
+      .filter((r) => {
+        const t = String(r.type);
+        if (t === 'message' || t === 'group_message' || t === 'status_like') return false;
+        if (t === 'anon_reaction') return true;
+        return !r.actor_id || !blockedSet.has(String(r.actor_id));
+      })
       .map((r) => {
-        const actorId = typeof r.actor_id === 'string' ? r.actor_id : null;
+        const type = String(r.type) as NotificationType;
+        const isAnon = type === 'anon_reaction';
+        const actorId = !isAnon && typeof r.actor_id === 'string' ? r.actor_id : null;
         const actorProf = actorId ? profilesMap.get(actorId) : undefined;
         return {
           id: String(r.id),
-          type: String(r.type) as NotificationType,
+          type,
           entityId: typeof r.entity_id === 'string' ? r.entity_id : null,
-          messageText: String(r.message_text || ''),
+          messageText: isAnon
+            ? 'Anonymous person reacted to your post'
+            : String(r.message_text || ''),
           isRead: Boolean(r.is_read),
           createdAt: Number(r.created_at),
-          actor: actorProf ? formatUserSummary(actorProf) : null,
+          actor: isAnon ? null : actorProf ? formatUserSummary(actorProf) : null,
         };
       });
 

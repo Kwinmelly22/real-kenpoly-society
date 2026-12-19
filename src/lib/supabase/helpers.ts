@@ -563,6 +563,8 @@ export async function createNotification(params: {
   entityId: string | null;
   messageText: string;
 }): Promise<void> {
+  // Strictly do NOT create notifications for direct messages or group messages
+  if (params.type === 'message' || params.type === 'group_message') return;
   if (params.actorId && params.actorId === params.userId) return;
   try {
     await supabase.from('notifications').insert({

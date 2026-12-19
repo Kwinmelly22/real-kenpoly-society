@@ -15,6 +15,7 @@ import {
   uploadFileToSupabaseStorage,
   verifyPinWeb,
 } from '../supabase';
+import type { SearchExploreResult, SearchStatusResult } from '../../types';
 import {
   OWNER_BIO,
   applyArtistBadgeToUserSummary,
@@ -27,11 +28,13 @@ import {
   getAuthUserFromRequest,
   getBlockedUserIdsFor,
   getFormFiles,
+  getMetaStoreJson,
   invalidateAuthCacheByUserId,
   isBlockedEitherWay,
   jsonResponse,
   notifyDepartmentMembersOnJoin,
   parseCreatedAtMs,
+  parseMediaUrls,
   parseRequestBody,
   type RawProfileRow,
 } from './helpers';
@@ -79,6 +82,314 @@ export async function handleSocialRoutes(
       .map((r) => applyArtistBadgeToUserSummary(formatUserSummary(r), badgeMap));
 
     return jsonResponse({ users });
+  }
+
+  if (path === '/api/search' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    if (!q) {
+      return jsonResponse({ users: [], posts: [], statuses: [], explore: [] });
+    }
+
+    const now = Date.now();
+    const blockedSet = await getBlockedUserIdsFor(auth.user.id);
+
+    const [
+      profilesRes,
+      postsRes,
+      statusesRes,
+      eventsRes,
+      marketRes,
+      gistRes,
+      crushRes,
+      suRes,
+      anonRes,
+      badgeMap,
+      statusSocialMeta,
+    ] = await Promise.all([
+      supabase
+        .from('profiles')
+        .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+        .limit(400),
+      supabase
+        .from('posts')
+        .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+        .order('created_at', { ascending: false })
+        .limit(300),
+      supabase
+        .from('statuses')
+        .select('id, user_id, media_type, media_url, caption, created_at, expires_at')
+        .gt('expires_at', now)
+        .order('created_at', { ascending: false })
+        .limit(200),
+      supabase
+        .from('events')
+        .select('id, organizer_id, title, description, location, event_date, flyer_url, media_urls, created_at')
+        .order('created_at', { ascending: false })
+        .limit(120),
+      supabase
+        .from('marketplace_items')
+        .select('id, seller_id, title, price_ngn, category, description, location, media_urls, created_at')
+        .order('created_at', { ascending: false })
+        .limit(120),
+      supabase
+        .from('real_gist_posts')
+        .select('id, user_id, content, created_at')
+        .order('created_at', { ascending: false })
+        .limit(120),
+      supabase
+        .from('crush_posts')
+        .select('id, user_id, author_full_name, author_nickname, content, media_urls, created_at')
+        .order('created_at', { ascending: false })
+        .limit(120),
+      supabase
+        .from('school_updates_posts')
+        .select('id, author_id, content, caption, media_url, media_urls, created_at')
+        .order('created_at', { ascending: false })
+        .limit(120),
+      supabase
+        .from('anonymous_posts')
+        .select('id, content, created_at')
+        .order('created_at', { ascending: false })
+        .limit(120),
+      getArtistBadgesMap(),
+      getMetaStoreJson<{ textStatusIds?: Record<string, boolean> }>('__meta_status_social_v1', {}),
+    ]);
+
+    const profileRows = Array.isArray(profilesRes.data) ? (profilesRes.data as RawProfileRow[]) : [];
+    const profileById = new Map<string, RawProfileRow>();
+    for (const p of profileRows) profileById.set(p.id, p);
+
+    const matchedUserIds = new Set<string>();
+    const users = profileRows
+      .filter((r) => !blockedSet.has(r.id))
+      .filter((r) => {
+        const fn = (r.full_name || r.nickname || '').toLowerCase();
+        const nn = (r.nickname || '').toLowerCase();
+        const dp = (r.department || '').toLowerCase();
+        const sk = (badgeMap.get(r.id)?.skill || '').toLowerCase();
+        const hit = fn.includes(q) || nn.includes(q) || dp.includes(q) || sk.includes(q);
+        if (hit) matchedUserIds.add(r.id);
+        return hit;
+      })
+      .sort((a, b) =>
+        (a.full_name || a.nickname || '').localeCompare(b.full_name || b.nickname || ''),
+      )
+      .slice(0, 25)
+      .map((r) => applyArtistBadgeToUserSummary(formatUserSummary(r), badgeMap));
+
+    const rawPostRows = Array.isArray(postsRes.data)
+      ? (postsRes.data as Array<Record<string, unknown>>)
+      : [];
+    const matchedPostRows = rawPostRows
+      .filter((r) => !blockedSet.has(String(r.user_id)))
+      .filter((r) => {
+        const text = String(r.text || '').toLowerCase();
+        const caption = String(r.caption || '').toLowerCase();
+        return text.includes(q) || caption.includes(q) || matchedUserIds.has(String(r.user_id));
+      })
+      .slice(0, 25);
+
+    const posts = await hydratePostsList(matchedPostRows, auth.user.id, blockedSet);
+
+    const textStatusIds =
+      statusSocialMeta.textStatusIds && typeof statusSocialMeta.textStatusIds === 'object'
+        ? statusSocialMeta.textStatusIds
+        : {};
+    const rawStatusRows = Array.isArray(statusesRes.data)
+      ? (statusesRes.data as Array<Record<string, unknown>>)
+      : [];
+    const missingStatusProfileIds = rawStatusRows
+      .map((r) => String(r.user_id))
+      .filter((uid) => !profileById.has(uid));
+    if (missingStatusProfileIds.length > 0) {
+      const extraProfiles = await fetchProfilesMap(missingStatusProfileIds);
+      for (const [k, v] of extraProfiles.entries()) profileById.set(k, v);
+    }
+
+    const statuses: SearchStatusResult[] = rawStatusRows
+      .filter((r) => !blockedSet.has(String(r.user_id)))
+      .filter((r) => {
+        const cap = String(r.caption || '').toLowerCase();
+        const prof = profileById.get(String(r.user_id));
+        const fn = (prof?.full_name || '').toLowerCase();
+        const nn = (prof?.nickname || '').toLowerCase();
+        return cap.includes(q) || fn.includes(q) || nn.includes(q);
+      })
+      .slice(0, 25)
+      .map((r) => {
+        const uId = String(r.user_id);
+        const stId = String(r.id);
+        const prof = profileById.get(uId);
+        const summary = prof
+          ? applyArtistBadgeToUserSummary(formatUserSummary(prof), badgeMap)
+          : {
+              id: uId,
+              fullName: 'Kenpoly Student',
+              nickname: 'student',
+              department: '',
+              level: '',
+              profilePhoto: null,
+              isOwner: false,
+            };
+        return {
+          id: stId,
+          userId: uId,
+          mediaType: (r.media_type === 'video' ? 'video' : 'photo') as 'photo' | 'video',
+          mediaUrl: String(r.media_url || ''),
+          caption: String(r.caption || ''),
+          isTextStatus: Boolean(textStatusIds[stId]),
+          createdAt: Number(r.created_at) || now,
+          user: summary,
+        };
+      });
+
+    const explore: SearchExploreResult[] = [];
+
+    if (Array.isArray(eventsRes.data)) {
+      for (const ev of eventsRes.data as Array<Record<string, unknown>>) {
+        if (blockedSet.has(String(ev.organizer_id || ''))) continue;
+        const title = String(ev.title || '');
+        const desc = String(ev.description || '');
+        const loc = String(ev.location || '');
+        if (
+          title.toLowerCase().includes(q) ||
+          desc.toLowerCase().includes(q) ||
+          loc.toLowerCase().includes(q)
+        ) {
+          const mediaUrls = parseMediaUrls(typeof ev.flyer_url === 'string' ? ev.flyer_url : null, ev.media_urls);
+          explore.push({
+            kind: 'event',
+            id: String(ev.id),
+            title: title || 'Campus Event',
+            subtitle: [loc, String(ev.event_date || '')].filter(Boolean).join(' · '),
+            snippet: desc.slice(0, 140),
+            imageUrl: mediaUrls[0] || (typeof ev.flyer_url === 'string' ? ev.flyer_url : null),
+            createdAt: Number(ev.created_at) || now,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(marketRes.data)) {
+      for (const it of marketRes.data as Array<Record<string, unknown>>) {
+        if (blockedSet.has(String(it.seller_id || ''))) continue;
+        const title = String(it.title || '');
+        const desc = String(it.description || '');
+        const cat = String(it.category || '');
+        const loc = String(it.location || '');
+        if (
+          title.toLowerCase().includes(q) ||
+          desc.toLowerCase().includes(q) ||
+          cat.toLowerCase().includes(q) ||
+          loc.toLowerCase().includes(q)
+        ) {
+          const mediaUrls = parseMediaUrls(null, it.media_urls);
+          const price = Number(it.price_ngn) || 0;
+          explore.push({
+            kind: 'marketplace',
+            id: String(it.id),
+            title: title || 'Marketplace Item',
+            subtitle: `₦${price.toLocaleString('en-NG')}${loc ? ` · ${loc}` : ''}`,
+            snippet: desc.slice(0, 140),
+            imageUrl: mediaUrls[0] || null,
+            createdAt: Number(it.created_at) || now,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(gistRes.data)) {
+      for (const g of gistRes.data as Array<Record<string, unknown>>) {
+        const uid = String(g.user_id || '');
+        if (blockedSet.has(uid)) continue;
+        const content = String(g.content || '');
+        const prof = profileById.get(uid);
+        if (content.toLowerCase().includes(q) || matchedUserIds.has(uid)) {
+          explore.push({
+            kind: 'real_gist',
+            id: String(g.id),
+            title: prof?.full_name || prof?.nickname || 'Real Gist Post',
+            subtitle: prof?.nickname ? `@${prof.nickname}` : 'Real Gist',
+            snippet: content.slice(0, 140),
+            imageUrl: null,
+            createdAt: Number(g.created_at) || now,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(crushRes.data)) {
+      for (const c of crushRes.data as Array<Record<string, unknown>>) {
+        const uid = String(c.user_id || '');
+        if (blockedSet.has(uid)) continue;
+        const content = String(c.content || '');
+        const authorName = String(c.author_full_name || '');
+        const authorNick = String(c.author_nickname || '');
+        if (
+          content.toLowerCase().includes(q) ||
+          authorName.toLowerCase().includes(q) ||
+          authorNick.toLowerCase().includes(q)
+        ) {
+          const mediaUrls = parseMediaUrls(null, c.media_urls);
+          explore.push({
+            kind: 'crush',
+            id: String(c.id),
+            title: authorName || 'Campus Crush',
+            subtitle: authorNick ? `@${authorNick}` : 'Crush',
+            snippet: content.slice(0, 140),
+            imageUrl: mediaUrls[0] || null,
+            createdAt: Number(c.created_at) || now,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(suRes.data)) {
+      for (const s of suRes.data as Array<Record<string, unknown>>) {
+        const text = String(s.content || s.caption || '');
+        if (text.toLowerCase().includes(q)) {
+          const mediaUrls = parseMediaUrls(typeof s.media_url === 'string' ? s.media_url : null, s.media_urls);
+          explore.push({
+            kind: 'school_update',
+            id: String(s.id),
+            title: 'School Updates',
+            subtitle: 'Official campus update',
+            snippet: text.slice(0, 140),
+            imageUrl: mediaUrls[0] || null,
+            createdAt: Number(s.created_at) || now,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(anonRes.data)) {
+      for (const a of anonRes.data as Array<Record<string, unknown>>) {
+        const content = String(a.content || '');
+        if (content.toLowerCase().includes(q)) {
+          // Strictly zero author identity exposed for anonymous posts
+          explore.push({
+            kind: 'anonymous',
+            id: String(a.id),
+            title: 'Anonymous Confession',
+            subtitle: 'Anonymous',
+            snippet: content.slice(0, 140),
+            imageUrl: null,
+            createdAt: Number(a.created_at) || now,
+          });
+        }
+      }
+    }
+
+    explore.sort((a, b) => b.createdAt - a.createdAt);
+
+    return jsonResponse({
+      users,
+      posts,
+      statuses,
+      explore: explore.slice(0, 40),
+    });
   }
 
   if (path === '/api/explore' && method === 'GET') {

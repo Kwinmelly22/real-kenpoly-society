@@ -917,58 +917,6 @@ export async function handleGroupsRoutes(
       await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
     }
 
-    if (type !== 'call') {
-      // Notify unmuted classmates in the exact same Department + Level
-      const [{ data: classmates }, { data: memberSettings }] = await Promise.all([
-        supabase
-          .from('profiles')
-          .select('id')
-          .eq('department', membership.department)
-          .eq('level', membership.level)
-          .eq('department_unlocked', false)
-          .neq('id', user.id),
-        supabase
-          .from('department_group_members')
-          .select('user_id, notifications_muted')
-          .eq('department', membership.department)
-          .eq('level', membership.level),
-      ]);
-
-      const mutedMap = new Map<string, boolean>();
-      if (Array.isArray(memberSettings)) {
-        for (const m of memberSettings as Array<{ user_id: string; notifications_muted: boolean }>) {
-          mutedMap.set(m.user_id, Boolean(m.notifications_muted));
-        }
-      }
-
-      const notifAction =
-        type === 'voice'
-          ? `sent a voice note in ${groupName}`
-          : type === 'photo'
-            ? finalMediaUrls.length > 1
-              ? `sent ${finalMediaUrls.length} photos in ${groupName}`
-              : `sent a photo in ${groupName}`
-            : type === 'video'
-              ? `sent a video in ${groupName}`
-              : `sent a message in ${groupName}`;
-
-      if (Array.isArray(classmates)) {
-        await Promise.allSettled(
-          (classmates as Array<{ id: string }>)
-            .filter((c) => !mutedMap.get(c.id))
-            .map((c) =>
-              createNotification({
-                userId: c.id,
-                actorId: user.id,
-                type: 'group_message',
-                entityId: groupKey,
-                messageText: notifAction,
-              }),
-            ),
-        );
-      }
-    }
-
     return jsonResponse(
       {
         message: {

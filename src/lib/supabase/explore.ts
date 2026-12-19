@@ -88,6 +88,7 @@ const SU_ADMINS_KEY = '__meta_su_admins';
 const SU_REACTIONS_KEY = '__meta_su_reactions';
 const BORI_PLACES_KEY = '__meta_bori_places';
 const ANON_VOTES_KEY = '__meta_anon_votes';
+const ANON_AUTHORS_KEY = '__meta_anon_authors_v1';
 const EXPLORE_COMMENT_EXTRAS_KEY = '__meta_explore_comment_extras_v1';
 const FREE_ARTIST_POSTS_PER_MONTH = 3;
 const ARTIST_BOOST_DURATION_MS = 24 * 60 * 60 * 1000;
@@ -1183,7 +1184,7 @@ export async function handleExploreRoutes(
 
     const { data: post } = await supabase
       .from('school_updates_posts')
-      .select('id')
+      .select('id, author_id')
       .eq('id', postId)
       .maybeSingle();
     if (!post) return errorResponse('School update post not found.', 404);
@@ -1240,6 +1241,16 @@ export async function handleExploreRoutes(
       for (const rx of Object.values(postMap)) {
         if (rx in reactions) reactions[rx] += 1;
       }
+    }
+
+    if (myReaction && post.author_id) {
+      void createNotification({
+        userId: String(post.author_id),
+        actorId: userId,
+        type: 'like',
+        entityId: postId,
+        messageText: 'reacted to your post in School Updates',
+      });
     }
 
     return jsonResponse({ myReaction, reactions });
@@ -1846,6 +1857,7 @@ export async function handleExploreRoutes(
   if (eventCommentLikeMatch && method === 'POST') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
+    const eventId = decodeURIComponent(eventCommentLikeMatch[1]);
     const commentId = decodeURIComponent(eventCommentLikeMatch[2]);
     const key = `event:${commentId}`;
     const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
@@ -1860,6 +1872,33 @@ export async function handleExploreRoutes(
     else list.splice(idx, 1);
     cExtras[key] = { ...current, likedByUserIds: list };
     await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    if (liked) {
+      let commentAuthorId = '';
+      const { data: evComm, error: evCommErr } = await supabase
+        .from('event_comments')
+        .select('user_id')
+        .eq('id', commentId)
+        .maybeSingle();
+      if (!evCommErr && evComm) {
+        commentAuthorId = String(evComm.user_id || '');
+      } else {
+        const { data: fbComm } = await supabase
+          .from('post_comments')
+          .select('user_id')
+          .eq('id', commentId)
+          .maybeSingle();
+        if (fbComm) commentAuthorId = String(fbComm.user_id || '');
+      }
+      if (commentAuthorId) {
+        void createNotification({
+          userId: commentAuthorId,
+          actorId: auth.user.id,
+          type: 'event_comment',
+          entityId: eventId,
+          messageText: 'liked your comment on an event',
+        });
+      }
+    }
     return jsonResponse({ ok: true, liked, likesCount: list.length });
   }
 
@@ -2346,6 +2385,7 @@ export async function handleExploreRoutes(
   if (gistCommentLikeMatch && method === 'POST') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(gistCommentLikeMatch[1]);
     const commentId = decodeURIComponent(gistCommentLikeMatch[2]);
     const key = `gist:${commentId}`;
     const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
@@ -2360,6 +2400,22 @@ export async function handleExploreRoutes(
     else list.splice(idx, 1);
     cExtras[key] = { ...current, likedByUserIds: list };
     await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    if (liked) {
+      const { data: gComm } = await supabase
+        .from('real_gist_comments')
+        .select('user_id')
+        .eq('id', commentId)
+        .maybeSingle();
+      if (gComm?.user_id) {
+        void createNotification({
+          userId: String(gComm.user_id),
+          actorId: auth.user.id,
+          type: 'gist_like',
+          entityId: postId,
+          messageText: 'liked your comment in Real Gist',
+        });
+      }
+    }
     return jsonResponse({ ok: true, liked, likesCount: list.length });
   }
 
@@ -3562,6 +3618,7 @@ export async function handleExploreRoutes(
   if (crushCommentLikeMatch && method === 'POST') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(crushCommentLikeMatch[1]);
     const commentId = decodeURIComponent(crushCommentLikeMatch[2]);
     const key = `crush:${commentId}`;
     const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
@@ -3576,6 +3633,25 @@ export async function handleExploreRoutes(
     else list.splice(idx, 1);
     cExtras[key] = { ...current, likedByUserIds: list };
     await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    if (liked) {
+      const { data: cPost } = await supabase
+        .from('crush_posts')
+        .select('comments')
+        .eq('id', postId)
+        .maybeSingle();
+      const targetComment = Array.isArray(cPost?.comments)
+        ? (cPost!.comments as CrushComment[]).find((c) => c && c.id === commentId)
+        : undefined;
+      if (targetComment?.userId) {
+        void createNotification({
+          userId: targetComment.userId,
+          actorId: auth.user.id,
+          type: 'crush_like',
+          entityId: postId,
+          messageText: 'liked your comment in Crush + Anonymous',
+        });
+      }
+    }
     return jsonResponse({ ok: true, liked, likesCount: list.length });
   }
 
@@ -3790,6 +3866,15 @@ export async function handleExploreRoutes(
       return errorResponse(error.message || 'Could not save anonymous post.', 500);
     }
 
+    // Store private author mapping strictly for anonymous reaction notifications (never returned to any client)
+    try {
+      const anonAuthors = await getMetaStoreJson<Record<string, string>>(ANON_AUTHORS_KEY, {});
+      anonAuthors[postId] = auth.user.id;
+      await setMetaStoreJson(ANON_AUTHORS_KEY, 'Anonymous Authors Private Map', anonAuthors);
+    } catch {
+      // Non-blocking
+    }
+
     return jsonResponse(
       {
         post: {
@@ -3859,6 +3944,24 @@ export async function handleExploreRoutes(
       setMetaStoreJson(ANON_VOTES_KEY, 'Anonymous Reactions Map', voteStore),
       supabase.from('anonymous_posts').update({ reaction_counts: nextCounts }).eq('id', postId),
     ]);
+
+    if (myReaction) {
+      try {
+        const anonAuthors = await getMetaStoreJson<Record<string, string>>(ANON_AUTHORS_KEY, {});
+        const authorId = anonAuthors[postId];
+        if (authorId && authorId !== auth.user.id) {
+          await createNotification({
+            userId: authorId,
+            actorId: null, // Strictly anonymous — zero identity stored or revealed
+            type: 'anon_reaction',
+            entityId: postId,
+            messageText: 'Anonymous person reacted to your post',
+          });
+        }
+      } catch {
+        // Non-blocking
+      }
+    }
 
     const reactions = ALLOWED_ANONYMOUS_EMOJIS.filter((e) => (nextCounts[e] || 0) > 0);
     return jsonResponse({ reactions, reactionCounts: nextCounts, totalReactions, myReaction });

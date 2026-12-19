@@ -707,6 +707,7 @@ export type NotificationType =
   | 'gist_comment'
   | 'crush_like'
   | 'crush_comment'
+  | 'anon_reaction'
   | 'market_order'
   | 'market_offer'
   | 'boost_update'
@@ -758,6 +759,7 @@ export interface UserStatusItem {
   mediaType: StatusMediaType;
   mediaUrl: string;
   caption: string;
+  isTextStatus?: boolean;
   createdAt: number;
   expiresAt: number;
   viewedByMe: boolean;
@@ -783,6 +785,43 @@ export interface StatusViewer {
   level: string;
   profilePhoto: string | null;
   viewedAt: number;
+  liked?: boolean;
+}
+
+export interface SearchStatusResult {
+  id: string;
+  userId: string;
+  mediaType: StatusMediaType;
+  mediaUrl: string;
+  caption: string;
+  isTextStatus?: boolean;
+  createdAt: number;
+  user: UserSummary;
+}
+
+export type SearchExploreKind =
+  | 'event'
+  | 'marketplace'
+  | 'real_gist'
+  | 'crush'
+  | 'school_update'
+  | 'anonymous';
+
+export interface SearchExploreResult {
+  kind: SearchExploreKind;
+  id: string;
+  title: string;
+  subtitle: string;
+  snippet: string;
+  imageUrl: string | null;
+  createdAt: number;
+}
+
+export interface GlobalSearchResults {
+  users: UserSummary[];
+  posts: Post[];
+  statuses: SearchStatusResult[];
+  explore: SearchExploreResult[];
 }
 
 export interface HomeAnnouncement {
