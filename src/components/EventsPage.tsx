@@ -20,6 +20,11 @@ import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
+import {
+  CommentActionRow,
+  CommentInlineEditor,
+  buildThreadedComments,
+} from './CommentControls';
 import { FullscreenMediaModal, ProgressiveImage } from './MediaViewer';
 
 interface EventsPageProps {
@@ -77,6 +82,13 @@ export function EventsPage({
   const [commentText, setCommentText] = useState('');
   const [sendingComment, setSendingComment] = useState(false);
   const [commentError, setCommentError] = useState('');
+  const [replyingToComment, setReplyingToComment] = useState<EventComment | null>(null);
+  const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
+  const [savingCommentId, setSavingCommentId] = useState<string | null>(null);
+  const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
+  const [likingCommentIds, setLikingCommentIds] = useState<Record<string, boolean>>({});
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
+  const commentTapRef = useRef<{ id: string; time: number }>({ id: '', time: 0 });
   const [confirmDeleteEvent, setConfirmDeleteEvent] = useState(false);
   const [deletingEvent, setDeletingEvent] = useState(false);
   const [zoomPhoto, setZoomPhoto] = useState<string[] | null>(null);
@@ -390,7 +402,11 @@ export function EventsPage({
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ content: trimmed }),
+        body: JSON.stringify({
+          content: trimmed,
+          replyToId: replyingToComment?.id ?? null,
+          replyToNickname: replyingToComment?.author.nickname ?? null,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.comment) {
@@ -403,6 +419,7 @@ export function EventsPage({
         typeof data.commentsCount === 'number' ? data.commentsCount : eventComments.length + 1;
       setEventComments((prev) => [...prev, added]);
       setCommentText('');
+      setReplyingToComment(null);
 
       const patchCount = (ev: CampusEvent): CampusEvent =>
         ev.id === selectedEvent.id ? { ...ev, commentsCount: nextCount } : ev;
@@ -413,6 +430,147 @@ export function EventsPage({
       setCommentError('Could not connect to post comment.');
     } finally {
       setSendingComment(false);
+    }
+  }
+
+  function startReplyToEventComment(comment: EventComment) {
+    setEditingCommentId(null);
+    setReplyingToComment(comment);
+    const mention = comment.author.nickname ? `@${comment.author.nickname} ` : '';
+    setCommentText((prev) => (mention && !prev.startsWith(mention) ? mention : prev || mention));
+    window.setTimeout(() => {
+      commentInputRef.current?.focus();
+    }, 30);
+  }
+
+  async function handleToggleEventCommentLike(comment: EventComment, forceLikeOnly = false) {
+    if (!selectedEvent || likingCommentIds[comment.id]) return;
+    const prevLiked = Boolean(comment.likedByMe);
+    const prevCount = comment.likesCount ?? 0;
+    if (forceLikeOnly && prevLiked) return;
+
+    const nextLiked = !prevLiked;
+    const nextCount = nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
+    setEventComments((prev) =>
+      prev.map((c) =>
+        c.id === comment.id ? { ...c, likedByMe: nextLiked, likesCount: nextCount } : c,
+      ),
+    );
+    setLikingCommentIds((prev) => ({ ...prev, [comment.id]: true }));
+    try {
+      const res = await fetchWithTimeout(
+        `/api/events/${encodeURIComponent(selectedEvent.id)}/comments/${encodeURIComponent(comment.id)}/like`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.liked === 'boolean' && typeof data.likesCount === 'number') {
+        setEventComments((prev) =>
+          prev.map((c) =>
+            c.id === comment.id
+              ? { ...c, likedByMe: data.liked as boolean, likesCount: data.likesCount as number }
+              : c,
+          ),
+        );
+      } else {
+        setEventComments((prev) =>
+          prev.map((c) =>
+            c.id === comment.id ? { ...c, likedByMe: prevLiked, likesCount: prevCount } : c,
+          ),
+        );
+      }
+    } catch {
+      setEventComments((prev) =>
+        prev.map((c) =>
+          c.id === comment.id ? { ...c, likedByMe: prevLiked, likesCount: prevCount } : c,
+        ),
+      );
+    } finally {
+      setLikingCommentIds((prev) => {
+        const next = { ...prev };
+        delete next[comment.id];
+        return next;
+      });
+    }
+  }
+
+  function handleEventCommentTouchEnd(comment: EventComment) {
+    const now = Date.now();
+    if (commentTapRef.current.id === comment.id && now - commentTapRef.current.time < 280) {
+      commentTapRef.current = { id: '', time: 0 };
+      void handleToggleEventCommentLike(comment, true);
+      return;
+    }
+    commentTapRef.current = { id: comment.id, time: now };
+  }
+
+  async function handleSaveEventCommentEdit(commentId: string, nextContent: string) {
+    if (!selectedEvent || savingCommentId) return;
+    setSavingCommentId(commentId);
+    setCommentError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/events/${encodeURIComponent(selectedEvent.id)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ content: nextContent }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCommentError(data.error || 'Could not update comment.');
+        return;
+      }
+      const editedAt = typeof data.editedAt === 'number' ? data.editedAt : Date.now();
+      setEventComments((prev) =>
+        prev.map((c) => (c.id === commentId ? { ...c, content: nextContent, editedAt } : c)),
+      );
+      setEditingCommentId(null);
+    } finally {
+      setSavingCommentId(null);
+    }
+  }
+
+  async function handleDeleteEventComment(commentId: string) {
+    if (!selectedEvent || deletingCommentId) return;
+    setDeletingCommentId(commentId);
+    setCommentError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/events/${encodeURIComponent(selectedEvent.id)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCommentError(data.error || 'Could not delete comment.');
+        return;
+      }
+      const nextCount =
+        typeof data.commentsCount === 'number'
+          ? data.commentsCount
+          : Math.max(0, eventComments.length - 1);
+      setEventComments((prev) => prev.filter((c) => c.id !== commentId));
+      if (editingCommentId === commentId) setEditingCommentId(null);
+      if (replyingToComment?.id === commentId) setReplyingToComment(null);
+      const patchCount = (ev: CampusEvent): CampusEvent =>
+        ev.id === selectedEvent.id ? { ...ev, commentsCount: nextCount } : ev;
+      setSelectedEvent((prev) => (prev ? patchCount(prev) : null));
+      setUpcomingEvents((prev) => prev.map(patchCount));
+      setPastEvents((prev) => prev.map(patchCount));
+    } finally {
+      setDeletingCommentId(null);
     }
   }
 
@@ -461,8 +619,7 @@ export function EventsPage({
 
   // Full Event Detail View
   if (selectedEvent) {
-    const canDelete =
-      selectedEvent.organizerId === currentUserId || currentUserIsOwner;
+    const canDelete = selectedEvent.organizerId === currentUserId;
 
     return (
       <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden">
@@ -666,59 +823,110 @@ export function EventsPage({
             </p>
           ) : (
             <div className="space-y-3">
-              {eventComments.map((comment) => (
-                <div key={comment.id} className="flex items-start gap-2.5">
-                  <Avatar
-                    src={comment.author.profilePhoto}
-                    alt={comment.author.fullName}
-                    size="sm"
-                    onClick={() => onOpenProfile(comment.author.id)}
-                  />
-                  <div className="flex-1 min-w-0 bg-white dark:bg-[#161221] rounded-xl border border-[#EDE9FE] dark:border-[#2C2342] px-3 py-2">
-                    <div className="flex items-center justify-between gap-2">
+              {buildThreadedComments(eventComments, (c) => c.replyToId).map(({ comment, depth }) => {
+                const isMyComment = comment.userId === currentUserId;
+                return (
+                  <div
+                    key={comment.id}
+                    className={`flex items-start gap-2.5 ${
+                      depth === 1 ? 'ml-7 pl-2.5 border-l-2 border-[#DDD6FE] dark:border-[#34294D]' : ''
+                    }`}
+                  >
+                    <Avatar
+                      src={comment.author.profilePhoto}
+                      alt={comment.author.fullName}
+                      size="sm"
+                      onClick={() => onOpenProfile(comment.author.id)}
+                    />
+                    <div
+                      className="flex-1 min-w-0 bg-white dark:bg-[#161221] rounded-xl border border-[#EDE9FE] dark:border-[#2C2342] px-3 py-2 space-y-1"
+                      onDoubleClick={() => void handleToggleEventCommentLike(comment, true)}
+                      onTouchEnd={() => handleEventCommentTouchEnd(comment)}
+                    >
                       <button
                         type="button"
                         onClick={() => onOpenProfile(comment.author.id)}
-                        className="text-xs font-bold text-[#111111] dark:text-white hover:underline truncate cursor-pointer"
+                        className="text-xs font-bold text-[#111111] dark:text-white hover:underline truncate cursor-pointer block text-left"
                       >
                         {comment.author.fullName}{' '}
-                        <span className="font-medium text-[#6D28D9] dark:text-[#C4B5FD]">
+                        <span className="font-medium text-[#7C3AED] dark:text-[#C4B5FD]">
                           @{comment.author.nickname}
                         </span>
                       </button>
-                      <time className="text-[11px] text-[#5B4B75] dark:text-[#9D92B3] shrink-0">
-                        {formatRelativeTime(comment.createdAt)}
-                      </time>
+                      {editingCommentId === comment.id && isMyComment ? (
+                        <CommentInlineEditor
+                          initialValue={comment.content}
+                          maxLength={1000}
+                          saving={savingCommentId === comment.id}
+                          onSave={(next) => void handleSaveEventCommentEdit(comment.id, next)}
+                          onCancel={() => setEditingCommentId(null)}
+                        />
+                      ) : (
+                        <p className="text-xs text-[#111111] dark:text-white whitespace-pre-wrap break-words select-text">
+                          {comment.content}
+                        </p>
+                      )}
+                      <CommentActionRow
+                        createdAt={comment.createdAt}
+                        editedAt={comment.editedAt}
+                        likesCount={comment.likesCount ?? 0}
+                        likedByMe={Boolean(comment.likedByMe)}
+                        isMine={isMyComment}
+                        likeBusy={Boolean(likingCommentIds[comment.id])}
+                        deleteBusy={deletingCommentId === comment.id}
+                        onToggleLike={() => void handleToggleEventCommentLike(comment)}
+                        onReply={() => startReplyToEventComment(comment)}
+                        onEdit={() => setEditingCommentId(comment.id)}
+                        onDelete={() => void handleDeleteEventComment(comment.id)}
+                      />
                     </div>
-                    <p className="text-xs text-[#111111] dark:text-white mt-1 whitespace-pre-wrap break-words">
-                      {comment.content}
-                    </p>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
           {commentError && (
-            <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+            <p role="alert" className="text-xs font-medium text-[#7C3AED] dark:text-[#C4B5FD]">
               {commentError}
             </p>
           )}
 
+          {replyingToComment && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#F5F3FF] dark:bg-[#1C162B] px-3 py-1.5 text-xs">
+              <span className="font-semibold text-[#7C3AED] dark:text-[#C4B5FD] truncate">
+                Replying to @{replyingToComment.author.nickname}
+              </span>
+              <button
+                type="button"
+                onClick={() => setReplyingToComment(null)}
+                aria-label="Cancel reply"
+                className="p-1 text-zinc-500 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
           <form onSubmit={handleSendComment} className="flex items-center gap-2 pt-1">
             <input
+              ref={commentInputRef}
               type="text"
               maxLength={1000}
               value={commentText}
               onChange={(e) => setCommentText(e.target.value)}
-              placeholder="Write a comment..."
-              className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] px-3.5 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+              placeholder={
+                replyingToComment
+                  ? `Reply to @${replyingToComment.author.nickname}...`
+                  : 'Write a comment...'
+              }
+              className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] px-3.5 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#7C3AED]"
             />
             <button
               type="submit"
               disabled={!commentText.trim() || sendingComment}
               aria-label="Post event comment"
-              className="min-w-[44px] min-h-[44px] px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-45 text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+              className="min-w-[44px] min-h-[44px] px-4 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-45 text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
             >
               <Send size={17} />
             </button>

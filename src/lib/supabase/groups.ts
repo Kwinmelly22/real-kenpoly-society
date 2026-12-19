@@ -1280,8 +1280,8 @@ export async function handleGroupsRoutes(
     if (!auth) return errorResponse('Authentication required.', 401);
     const user = auth.user;
     const membership = await ensureUserDepartmentMembershipStrict(user);
-    if ((!membership || user.departmentUnlocked) && !user.isOwner) {
-      return errorResponse('Only active group members or App Owner can delete messages.', 403);
+    if (!membership || user.departmentUnlocked) {
+      return errorResponse('Only active group members can delete their own messages.', 403);
     }
     const messageId = decodeURIComponent(singleGroupMsgMatch[1]);
     const [{ data: msgRow }, msgMeta] = await Promise.all([
@@ -1290,11 +1290,9 @@ export async function handleGroupsRoutes(
     ]);
     if (!msgRow) return errorResponse('Group message not found.', 404);
 
-    if (!user.isOwner) {
-      const groupKey = makeGroupKey(membership!.department, membership!.level);
-      if (msgRow.group_key !== groupKey || msgRow.sender_id !== user.id) {
-        return errorResponse('You can only delete your own messages in your group.', 403);
-      }
+    const groupKey = makeGroupKey(membership.department, membership.level);
+    if (msgRow.group_key !== groupKey || msgRow.sender_id !== user.id) {
+      return errorResponse('You can only delete your own messages in your group.', 403);
     }
 
     const mediaToRemove = [

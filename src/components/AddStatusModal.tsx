@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { Clock, Image as ImageIcon, Video, X } from 'lucide-react';
+import { Clock, Image as ImageIcon, Type, Video, X } from 'lucide-react';
 import type { UserStatusItem } from '../types';
 import { compressImageFile, isAcceptableImageFile } from '../utils/imageCompress';
 import {
@@ -16,11 +16,105 @@ interface AddStatusModalProps {
   onCreated: () => void;
 }
 
+const TEXT_STATUS_THEMES = [
+  { id: 'violet', label: 'Purple', from: '#7C3AED', to: '#4C1D95' },
+  { id: 'bright', label: 'Bright Purple', from: '#A855F7', to: '#7C3AED' },
+  { id: 'deep', label: 'Midnight', from: '#4C1D95', to: '#1E1B4B' },
+  { id: 'royal', label: 'Royal', from: '#6D28D9', to: '#2E1065' },
+] as const;
+
+async function renderTextStatusToFile(
+  text: string,
+  fromColor: string,
+  toColor: string,
+): Promise<File> {
+  const width = 720;
+  const height = 1280;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not initialize canvas for text status.');
+  }
+
+  const grad = ctx.createLinearGradient(0, 0, width, height);
+  grad.addColorStop(0, fromColor);
+  grad.addColorStop(1, toColor);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+
+  // Subtle decorative purple glow circles
+  ctx.save();
+  ctx.globalAlpha = 0.14;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.arc(width * 0.85, height * 0.16, 170, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(width * 0.14, height * 0.84, 210, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Text layout with word wrapping
+  const trimmed = text.trim();
+  const fontSize = trimmed.length > 140 ? 44 : trimmed.length > 80 ? 54 : 64;
+  const lineHeight = fontSize * 1.28;
+  const maxWidth = width - 112;
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const words = trimmed.split(/\s+/);
+  const lines: string[] = [];
+  let currentLine = '';
+
+  for (const word of words) {
+    const testLine = currentLine ? `${currentLine} ${word}` : word;
+    if (ctx.measureText(testLine).width > maxWidth && currentLine) {
+      lines.push(currentLine);
+      currentLine = word;
+    } else {
+      currentLine = testLine;
+    }
+  }
+  if (currentLine) lines.push(currentLine);
+
+  const totalHeight = lines.length * lineHeight;
+  let y = height / 2 - totalHeight / 2 + lineHeight / 2;
+  for (const line of lines) {
+    ctx.fillText(line, width / 2, y);
+    y += lineHeight;
+  }
+
+  // Subtle brand mark footer
+  ctx.font = '600 22px system-ui, -apple-system, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.72)';
+  ctx.fillText('Real Kenpoly Society', width / 2, height - 88);
+
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => {
+        if (b) resolve(b);
+        else reject(new Error('Could not export text status image.'));
+      },
+      'image/jpeg',
+      0.9,
+    );
+  });
+
+  return new File([blob], `status-text-${Date.now()}.jpg`, { type: 'image/jpeg' });
+}
+
 export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusModalProps) {
   const [mediaFile, setMediaFile] = useState<File | null>(null);
-  const [mediaType, setMediaType] = useState<'photo' | 'video' | null>(null);
+  const [mediaType, setMediaType] = useState<'photo' | 'video' | 'text' | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [videoDurationSeconds, setVideoDurationSeconds] = useState<number | null>(null);
+  const [textContent, setTextContent] = useState('');
+  const [themeIndex, setThemeIndex] = useState(0);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [caption, setCaption] = useState('');
   const [error, setError] = useState('');
@@ -53,12 +147,15 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
 
   if (!isOpen) return null;
 
+  const activeTheme = TEXT_STATUS_THEMES[themeIndex] ?? TEXT_STATUS_THEMES[0];
+
   function clearMedia() {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     setMediaFile(null);
     setMediaType(null);
     setPreviewUrl(null);
     setVideoDurationSeconds(null);
+    setTextContent('');
     setUploadProgress(null);
     setError('');
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -114,8 +211,15 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!mediaFile || submitting || submittingRef.current) {
-      if (!mediaFile) setError('Choose a photo or short video first.');
+    if (submitting || submittingRef.current) return;
+
+    if (mediaType === 'text') {
+      if (!textContent.trim()) {
+        setError('Write something for your text status.');
+        return;
+      }
+    } else if (!mediaFile) {
+      setError('Choose a photo, video, or text status first.');
       return;
     }
 
@@ -124,18 +228,35 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
     setUploadProgress(0);
     setError('');
     try {
-      const uploadFile =
-        mediaType === 'photo'
-          ? await compressImageFile(mediaFile, { maxDimension: 1080, maxBytes: 480 * 1024 })
-          : mediaFile;
+      let uploadFile: File;
+      let statusCaption = caption.trim();
+
+      if (mediaType === 'text') {
+        uploadFile = await renderTextStatusToFile(
+          textContent.trim(),
+          activeTheme.from,
+          activeTheme.to,
+        );
+        statusCaption = textContent.trim();
+      } else if (mediaType === 'photo' && mediaFile) {
+        uploadFile = await compressImageFile(mediaFile, {
+          maxDimension: 1080,
+          maxBytes: 480 * 1024,
+        });
+      } else if (mediaFile) {
+        uploadFile = mediaFile;
+      } else {
+        setError('Choose a photo, video, or text status first.');
+        return;
+      }
 
       const fd = new FormData();
       fd.append('media', uploadFile);
       if (mediaType === 'video' && videoDurationSeconds !== null) {
         fd.append('videoDurationSeconds', String(videoDurationSeconds));
       }
-      if (caption.trim()) {
-        fd.append('caption', caption.trim());
+      if (statusCaption) {
+        fd.append('caption', statusCaption);
       }
 
       const { ok, data } = await uploadFormDataWithProgress<{
@@ -165,6 +286,10 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
       setUploadProgress(null);
     }
   }
+
+  const canSubmit =
+    !submitting &&
+    (mediaType === 'text' ? textContent.trim().length > 0 : Boolean(mediaFile));
 
   return (
     <div
@@ -208,7 +333,59 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
             className="hidden"
           />
 
-          {previewUrl && mediaType ? (
+          {mediaType === 'text' ? (
+            <div className="space-y-3">
+              <div
+                className="relative rounded-2xl overflow-hidden p-5 min-h-[240px] flex items-center justify-center shadow-inner"
+                style={{
+                  background: `linear-gradient(135deg, ${activeTheme.from}, ${activeTheme.to})`,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={clearMedia}
+                  aria-label="Back to status options"
+                  className="absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/35 hover:bg-black/55 text-white flex items-center justify-center cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+                <textarea
+                  rows={5}
+                  maxLength={220}
+                  value={textContent}
+                  onChange={(e) => {
+                    setTextContent(e.target.value);
+                    setError('');
+                  }}
+                  placeholder="Type your campus status..."
+                  autoFocus
+                  className="w-full bg-transparent text-white placeholder:text-white/65 text-center font-display text-xl font-bold leading-snug resize-none focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {TEXT_STATUS_THEMES.map((theme, idx) => (
+                    <button
+                      key={theme.id}
+                      type="button"
+                      onClick={() => setThemeIndex(idx)}
+                      aria-label={`${theme.label} background`}
+                      className={`w-8 h-8 rounded-full cursor-pointer transition-transform ${
+                        themeIndex === idx ? 'ring-2 ring-offset-2 ring-[#7C3AED] scale-110' : ''
+                      }`}
+                      style={{
+                        background: `linear-gradient(135deg, ${theme.from}, ${theme.to})`,
+                      }}
+                    />
+                  ))}
+                </div>
+                <span className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400 tabular-nums">
+                  {textContent.length}/220
+                </span>
+              </div>
+            </div>
+          ) : previewUrl && mediaType ? (
             <div className="relative rounded-2xl overflow-hidden bg-black border border-zinc-200 dark:border-[#262332]">
               {mediaType === 'photo' ? (
                 <img
@@ -241,7 +418,7 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-3 gap-2.5">
               <button
                 type="button"
                 onClick={() => {
@@ -250,9 +427,9 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
                     fileInputRef.current.click();
                   }
                 }}
-                className="min-h-[120px] rounded-2xl border border-dashed border-zinc-300 dark:border-[#34294D] bg-zinc-50 hover:bg-[#F5F2FB] dark:bg-[#1B1824] dark:hover:bg-[#231B36] flex flex-col items-center justify-center gap-2 text-zinc-800 dark:text-zinc-200 transition-colors cursor-pointer"
+                className="min-h-[118px] rounded-2xl border border-dashed border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] hover:bg-[#F3EFFA] dark:bg-[#1B1824] dark:hover:bg-[#231B36] flex flex-col items-center justify-center gap-2 text-zinc-800 dark:text-zinc-200 transition-colors cursor-pointer px-2"
               >
-                <span className="w-10 h-10 rounded-full bg-[#F3EFFA] dark:bg-[#281F3D] text-[#4C1D95] dark:text-[#C4B5FD] flex items-center justify-center">
+                <span className="w-10 h-10 rounded-full bg-[#F3EFFA] dark:bg-[#281F3D] text-[#7C3AED] dark:text-[#A855F7] flex items-center justify-center">
                   <ImageIcon size={20} />
                 </span>
                 <span className="text-xs font-semibold">Photo</span>
@@ -266,40 +443,56 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
                     fileInputRef.current.click();
                   }
                 }}
-                className="min-h-[120px] rounded-2xl border border-dashed border-zinc-300 dark:border-[#34294D] bg-zinc-50 hover:bg-[#F5F2FB] dark:bg-[#1B1824] dark:hover:bg-[#231B36] flex flex-col items-center justify-center gap-2 text-zinc-800 dark:text-zinc-200 transition-colors cursor-pointer"
+                className="min-h-[118px] rounded-2xl border border-dashed border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] hover:bg-[#F3EFFA] dark:bg-[#1B1824] dark:hover:bg-[#231B36] flex flex-col items-center justify-center gap-2 text-zinc-800 dark:text-zinc-200 transition-colors cursor-pointer px-2 text-center"
               >
-                <span className="w-10 h-10 rounded-full bg-[#F3EFFA] dark:bg-[#281F3D] text-[#4C1D95] dark:text-[#C4B5FD] flex items-center justify-center">
+                <span className="w-10 h-10 rounded-full bg-[#F3EFFA] dark:bg-[#281F3D] text-[#7C3AED] dark:text-[#A855F7] flex items-center justify-center">
                   <Video size={20} />
                 </span>
-                <span className="text-xs font-semibold">Short Video (max 30s)</span>
+                <span className="text-xs font-semibold leading-tight">Video (30s)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setError('');
+                  setMediaType('text');
+                }}
+                className="min-h-[118px] rounded-2xl border border-dashed border-[#A855F7]/70 bg-[#FAF8FF] hover:bg-[#F3EFFA] dark:bg-[#1B1824] dark:hover:bg-[#231B36] flex flex-col items-center justify-center gap-2 text-zinc-800 dark:text-zinc-200 transition-colors cursor-pointer px-2"
+              >
+                <span className="w-10 h-10 rounded-full bg-[#7C3AED] text-white flex items-center justify-center">
+                  <Type size={20} />
+                </span>
+                <span className="text-xs font-semibold">Text</span>
               </button>
             </div>
           )}
 
-          <div>
-            <input
-              type="text"
-              maxLength={300}
-              value={caption}
-              onChange={(e) => setCaption(e.target.value)}
-              placeholder="Add a caption (optional)..."
-              className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-zinc-50 dark:bg-[#1B1824] px-3.5 py-2 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6]"
-            />
-          </div>
+          {mediaType !== 'text' && (
+            <div>
+              <input
+                type="text"
+                maxLength={300}
+                value={caption}
+                onChange={(e) => setCaption(e.target.value)}
+                placeholder="Add a caption (optional)..."
+                className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-zinc-50 dark:bg-[#1B1824] px-3.5 py-2 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#7C3AED]"
+              />
+            </div>
+          )}
 
           {submitting && uploadProgress !== null && (
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs font-semibold text-[#4C1D95] dark:text-[#C4B5FD] tabular-nums">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#7C3AED] dark:text-[#C4B5FD] tabular-nums">
                 <span>
                   {mediaType === 'video' && videoDurationSeconds
                     ? `Uploading video (${formatVideoDuration(videoDurationSeconds)})`
-                    : 'Uploading status...'}
+                    : 'Sharing status...'}
                 </span>
                 <span>{uploadProgress}%</span>
               </div>
               <div className="h-2 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
                 <div
-                  className="h-full bg-[#4C1D95] transition-all duration-150"
+                  className="h-full bg-[#7C3AED] transition-all duration-150"
                   style={{ width: `${uploadProgress}%` }}
                 />
               </div>
@@ -307,7 +500,10 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
           )}
 
           {error && (
-            <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">
+            <p
+              role="alert"
+              className="text-xs font-semibold text-[#7C3AED] dark:text-[#C4B5FD] bg-[#F5F3FF] dark:bg-[#211C30] rounded-xl px-3 py-2"
+            >
               {error}
             </p>
           )}
@@ -323,8 +519,8 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
             </button>
             <button
               type="submit"
-              disabled={!mediaFile || submitting}
-              className="flex-1 min-h-[44px] rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-45 text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer"
+              disabled={!canSubmit}
+              className="flex-1 min-h-[44px] rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-45 text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer"
             >
               {submitting ? 'Sharing...' : 'Share Status'}
             </button>
@@ -334,3 +530,4 @@ export function AddStatusModal({ isOpen, token, onClose, onCreated }: AddStatusM
     </div>
   );
 }
+

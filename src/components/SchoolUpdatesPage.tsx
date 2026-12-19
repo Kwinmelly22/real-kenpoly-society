@@ -697,7 +697,7 @@ export function SchoolUpdatesPage({
 
   async function handleSaveEditedPost(e: FormEvent) {
     e.preventDefault();
-    if (!editingPost || editSaving || !(channel?.isOwner || channel?.isAdmin)) return;
+    if (!editingPost || editSaving || editingPost.authorId !== currentUserId) return;
     setEditError('');
 
     const totalEditPhotos = editExistingPhotos.length + editNewPhotos.length;
@@ -1097,7 +1097,7 @@ export function SchoolUpdatesPage({
                     ? [post.mediaUrl]
                     : []
                 : [];
-            const canManagePost = Boolean(channel.isOwner || channel.isAdmin);
+            const canManagePost = post.authorId === currentUserId;
 
             return (
               <article

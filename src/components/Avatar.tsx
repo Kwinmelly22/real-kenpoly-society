@@ -6,6 +6,7 @@ interface AvatarProps {
   alt: string;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl';
   isOnline?: boolean;
+  statusRing?: 'none' | 'unviewed' | 'viewed';
   onClick?: (e: MouseEvent<HTMLButtonElement>) => void;
   className?: string;
 }
@@ -28,20 +29,12 @@ const ICON_SIZES: Record<NonNullable<AvatarProps['size']>, number> = {
   '2xl': 52,
 };
 
-const DOT_SIZES: Record<NonNullable<AvatarProps['size']>, string> = {
-  xs: 'w-2 h-2',
-  sm: 'w-2.5 h-2.5',
-  md: 'w-3 h-3',
-  lg: 'w-3.5 h-3.5',
-  xl: 'w-4 h-4',
-  '2xl': 'w-5 h-5',
-};
-
 export function Avatar({
   src,
   alt,
   size = 'md',
   isOnline = false,
+  statusRing = 'none',
   onClick,
   className = '',
 }: AvatarProps) {
@@ -50,6 +43,13 @@ export function Avatar({
   useEffect(() => {
     setFailed(false);
   }, [src]);
+
+  const ringClass =
+    statusRing === 'unviewed'
+      ? 'border-[3px] border-[#A855F7] p-[2px] rounded-full'
+      : statusRing === 'viewed'
+        ? 'border-[3px] border-[#9CA3AF] p-[2px] rounded-full'
+        : '';
 
   const circle =
     src && !failed ? (
@@ -65,22 +65,31 @@ export function Avatar({
     ) : (
       <div
         aria-label={alt}
-        className={`${SIZE_CLASSES[size]} rounded-full bg-[#F2EEF9] dark:bg-[#231B36] ring-1 ring-[#DDD6FE] dark:ring-[#3A2E58] text-[#5B21B6] dark:text-[#C4B5FD] flex items-center justify-center shrink-0 ${className}`}
+        className={`${SIZE_CLASSES[size]} rounded-full bg-[#F2EEF9] dark:bg-[#231B36] ring-1 ring-[#DDD6FE] dark:ring-[#3A2E58] text-[#7C3AED] dark:text-[#A855F7] flex items-center justify-center shrink-0 ${className}`}
       >
         <UserIcon size={ICON_SIZES[size]} strokeWidth={1.9} />
       </div>
     );
 
+  const ringed =
+    statusRing !== 'none' ? (
+      <span className={`inline-flex items-center justify-center shrink-0 ${ringClass}`}>
+        {circle}
+      </span>
+    ) : (
+      circle
+    );
+
   const inner = isOnline ? (
     <span className="relative inline-flex shrink-0">
-      {circle}
+      {ringed}
       <span
         aria-label="Online"
-        className={`absolute bottom-0 right-0 ${DOT_SIZES[size]} rounded-full bg-emerald-500 ring-2 ring-white dark:ring-[#161221]`}
+        className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-[#A855F7] border-2 border-white box-border"
       />
     </span>
   ) : (
-    circle
+    ringed
   );
 
   if (!onClick) {
@@ -92,7 +101,7 @@ export function Avatar({
       type="button"
       onClick={onClick}
       aria-label={alt}
-      className="rounded-full shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D28D9] transition-transform active:scale-95"
+      className="rounded-full shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A855F7] transition-transform active:scale-95"
     >
       {inner}
     </button>

@@ -304,6 +304,16 @@ export function ProfilePage({
     });
   }
 
+  function handleCommentMutated(postId: string, comments: PostComment[], commentsCount: number) {
+    setPosts((prev) => {
+      const next = prev.map((p) => (p.id === postId ? { ...p, comments, commentsCount } : p));
+      if (profile) {
+        void saveCachedProfile(profileUserId, profile, next, hasMorePosts);
+      }
+      return next;
+    });
+  }
+
   function handlePostUpdated(updatedPost: Post) {
     setPosts((prev) => {
       const next = prev.map((p) => (p.id === updatedPost.id ? updatedPost : p));
@@ -650,6 +660,7 @@ export function ProfilePage({
                 currentUserIsOwner={currentUser.isOwner}
                 onLikeUpdated={handleLikeUpdated}
                 onCommentAdded={handleCommentAdded}
+                onCommentMutated={handleCommentMutated}
                 onPostUpdated={handlePostUpdated}
                 onPostDeleted={handlePostDeleted}
                 onRequestEdit={(p) => setEditingPost(p)}

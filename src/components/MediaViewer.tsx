@@ -78,6 +78,7 @@ interface SwipeablePhotoGalleryProps {
   altPrefix?: string;
   compact?: boolean;
   roundedClass?: string;
+  aspectClass?: string;
   onOpenFullscreen?: (index: number) => void;
 }
 
@@ -86,6 +87,7 @@ export function SwipeablePhotoGallery({
   altPrefix = 'Post photo',
   compact = false,
   roundedClass = '',
+  aspectClass = '',
   onOpenFullscreen,
 }: SwipeablePhotoGalleryProps) {
   const [activeIndex, setActiveIndex] = useState(0);
@@ -193,9 +195,13 @@ export function SwipeablePhotoGallery({
                     alt={`${altPrefix}${count > 1 ? ` (${idx + 1} of ${count})` : ''}`}
                     draggable={false}
                     onError={() => setFailedIndices((prev) => ({ ...prev, [idx]: true }))}
-                    containerClassName="w-full"
+                    containerClassName={`w-full ${aspectClass}`}
                     className={`w-full object-cover block ${
-                      compact ? 'max-h-56 sm:max-h-64' : 'max-h-[520px]'
+                      aspectClass
+                        ? 'h-full'
+                        : compact
+                          ? 'max-h-56 sm:max-h-64'
+                          : 'max-h-[520px]'
                     }`}
                   />
                 </button>
@@ -605,6 +611,7 @@ interface PostVideoPlayerProps {
   src: string;
   compact?: boolean;
   roundedClass?: string;
+  aspectClass?: string;
   isUploading?: boolean;
   autoPlayOnView?: boolean;
 }
@@ -735,6 +742,7 @@ export function PostVideoPlayer({
   src,
   compact = false,
   roundedClass = '',
+  aspectClass = '',
   isUploading = false,
   autoPlayOnView = false,
 }: PostVideoPlayerProps) {
@@ -1070,7 +1078,7 @@ export function PostVideoPlayer({
   return (
     <div
       ref={containerRef}
-      className={`relative bg-black overflow-hidden select-none ${roundedClass}`}
+      className={`relative bg-black overflow-hidden select-none ${aspectClass} ${roundedClass}`}
       onClick={startOrTogglePlay}
     >
       {/* Real Video Element - do not preload/download video bytes until user taps Play */}
@@ -1083,7 +1091,13 @@ export function PostVideoPlayer({
         preload={hasStarted || autoPlayOnView ? 'auto' : 'none'}
         poster={thumbnailUrl ?? undefined}
         className={`w-full block cursor-pointer object-cover ${
-          hasStarted ? (compact ? 'max-h-60' : 'max-h-[540px]') : heightClass
+          aspectClass
+            ? 'h-full'
+            : hasStarted
+              ? compact
+                ? 'max-h-60'
+                : 'max-h-[540px]'
+              : heightClass
         } ${!hasStarted && thumbnailUrl && !autoPlayOnView ? 'opacity-0 pointer-events-none' : ''}`}
       />
 
@@ -1094,7 +1108,7 @@ export function PostVideoPlayer({
           alt="Video cover preview"
           loading="lazy"
           decoding="async"
-          className={`absolute inset-0 w-full ${heightClass} object-cover pointer-events-none`}
+          className={`absolute inset-0 w-full ${aspectClass ? 'h-full' : heightClass} object-cover pointer-events-none`}
         />
       )}
 

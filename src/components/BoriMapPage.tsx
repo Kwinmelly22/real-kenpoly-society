@@ -27,6 +27,7 @@ import type { BoriCustomPlace, MarketplaceItem, UserSummary } from '../types';
 import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
+import { EngineeringCampusMap } from './EngineeringCampusMap';
 import { SwipeablePhotoGallery } from './MediaViewer';
 
 import imgCampus from '../assets/images/bori_kenpoly_campus_1796812391586.jpg';
@@ -282,6 +283,28 @@ export function BoriMapPage({
   onOpenMarketItem,
   onOpenProfile,
 }: BoriMapPageProps) {
+  const [mapView, setMapView] = useState<'engineering' | 'bori'>('engineering');
+
+  if (mapView === 'engineering') {
+    return <EngineeringCampusMap onSwitchToBoriMap={() => setMapView('bori')} />;
+  }
+
+  return (
+    <WiderBoriMapView
+      token={token}
+      onOpenMarketItem={onOpenMarketItem}
+      onOpenProfile={onOpenProfile}
+      onSwitchToEngineering={() => setMapView('engineering')}
+    />
+  );
+}
+
+function WiderBoriMapView({
+  token,
+  onOpenMarketItem,
+  onOpenProfile,
+  onSwitchToEngineering,
+}: BoriMapPageProps & { onSwitchToEngineering: () => void }) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
@@ -808,6 +831,19 @@ export function BoriMapPage({
               <span className="hidden sm:inline">Center</span>
             </button>
           </div>
+        </div>
+
+        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#EDE9FE] dark:border-[#2C2342]">
+          <button
+            type="button"
+            onClick={onSwitchToEngineering}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold text-[#7C3AED] dark:text-[#A855F7] hover:bg-[#EDE9FE] dark:hover:bg-[#2E2347] cursor-pointer"
+          >
+            Campuses (2)
+          </button>
+          <span className="px-3 py-1.5 rounded-lg bg-[#7C3AED] text-white text-xs font-bold">
+            Wider Bori Map
+          </span>
         </div>
 
         {/* Search Bar strictly inside Bori */}

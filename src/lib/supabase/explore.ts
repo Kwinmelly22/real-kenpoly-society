@@ -88,8 +88,16 @@ const SU_ADMINS_KEY = '__meta_su_admins';
 const SU_REACTIONS_KEY = '__meta_su_reactions';
 const BORI_PLACES_KEY = '__meta_bori_places';
 const ANON_VOTES_KEY = '__meta_anon_votes';
+const EXPLORE_COMMENT_EXTRAS_KEY = '__meta_explore_comment_extras_v1';
 const FREE_ARTIST_POSTS_PER_MONTH = 3;
 const ARTIST_BOOST_DURATION_MS = 24 * 60 * 60 * 1000;
+
+interface ExploreCommentExtraMeta {
+  likedByUserIds?: string[];
+  editedAt?: number | null;
+  replyToId?: string | null;
+  replyToNickname?: string | null;
+}
 
 interface SuPostFlagsStore {
   editedAtByPostId: Record<string, number>;
@@ -1244,16 +1252,15 @@ export async function handleExploreRoutes(
     const user = auth.user;
     const postId = decodeURIComponent(suPostMatch[1]);
 
-    if (!(await isSchoolUpdatesAdmin(user))) {
-      return errorResponse('Only the App Owner and School Updates Admins can edit updates.', 403);
-    }
-
     const { data: post } = await supabase
       .from('school_updates_posts')
       .select('*')
       .eq('id', postId)
       .maybeSingle();
     if (!post) return errorResponse('Post not found.', 404);
+    if (post.author_id !== user.id) {
+      return errorResponse('Only the post author can edit this update.', 403);
+    }
 
     const { json, formData, isMultipart } = await parseRequestBody(init);
     const content = typeof json.content === 'string' ? json.content.trim() : '';
@@ -1408,9 +1415,8 @@ export async function handleExploreRoutes(
       .maybeSingle();
     if (!post) return errorResponse('Post not found.', 404);
 
-    const isAdm = await isSchoolUpdatesAdmin(user);
-    if (!isAdm) {
-      return errorResponse('Only the App Owner and School Updates Admins can delete this update.', 403);
+    if (post.author_id !== user.id) {
+      return errorResponse('Only the post author can delete this update.', 403);
     }
 
     await supabase.from('school_updates_posts').delete().eq('id', postId);
@@ -1734,6 +1740,12 @@ export async function handleExploreRoutes(
     const eventId = decodeURIComponent(eventCommentsMatch[1]);
     const { json } = await parseRequestBody(init);
     const content = typeof json.content === 'string' ? json.content.trim() : '';
+    const replyToId =
+      typeof json.replyToId === 'string' && json.replyToId.trim() ? json.replyToId.trim() : null;
+    const replyToNickname =
+      typeof json.replyToNickname === 'string' && json.replyToNickname.trim()
+        ? json.replyToNickname.trim()
+        : null;
     if (!content || content.length > 1000) {
       return errorResponse('Comment must be 1 to 1000 characters.', 400);
     }
@@ -1784,6 +1796,15 @@ export async function handleExploreRoutes(
       commentsCount = typeof count === 'number' ? count : 1;
     }
 
+    if (replyToId || replyToNickname) {
+      const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+        EXPLORE_COMMENT_EXTRAS_KEY,
+        {},
+      );
+      cExtras[`event:${commentId}`] = { replyToId, replyToNickname };
+      await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    }
+
     await createNotification({
       userId: ev.organizer_id,
       actorId: user.id,
@@ -1799,6 +1820,11 @@ export async function handleExploreRoutes(
           eventId,
           userId: user.id,
           content,
+          likesCount: 0,
+          likedByMe: false,
+          editedAt: null,
+          replyToId,
+          replyToNickname,
           createdAt,
           author: {
             id: user.id,
@@ -1814,6 +1840,126 @@ export async function handleExploreRoutes(
       },
       201,
     );
+  }
+
+  const eventCommentLikeMatch = path.match(/^\/api\/events\/([^/]+)\/comments\/([^/]+)\/like$/);
+  if (eventCommentLikeMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const commentId = decodeURIComponent(eventCommentLikeMatch[2]);
+    const key = `event:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    const current = cExtras[key] || {};
+    const list = Array.isArray(current.likedByUserIds) ? [...current.likedByUserIds] : [];
+    const idx = list.indexOf(auth.user.id);
+    const liked = idx < 0;
+    if (liked) list.push(auth.user.id);
+    else list.splice(idx, 1);
+    cExtras[key] = { ...current, likedByUserIds: list };
+    await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    return jsonResponse({ ok: true, liked, likesCount: list.length });
+  }
+
+  const singleEventCommentMatch = path.match(/^\/api\/events\/([^/]+)\/comments\/([^/]+)$/);
+  if (singleEventCommentMatch && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const eventId = decodeURIComponent(singleEventCommentMatch[1]);
+    const commentId = decodeURIComponent(singleEventCommentMatch[2]);
+    const { json } = await parseRequestBody(init);
+    const content = typeof json.content === 'string' ? json.content.trim() : '';
+    if (!content || content.length > 1000) {
+      return errorResponse('Comment must be 1 to 1000 characters.', 400);
+    }
+
+    let usingFallback = false;
+    let { data: row, error: err } = await supabase
+      .from('event_comments')
+      .select('id, user_id')
+      .eq('id', commentId)
+      .eq('event_id', eventId)
+      .maybeSingle();
+    if (err && isSupabaseTableMissingError(err)) {
+      usingFallback = true;
+      const fb = await supabase
+        .from('post_comments')
+        .select('id, user_id')
+        .eq('id', commentId)
+        .eq('post_id', `event:${eventId}`)
+        .maybeSingle();
+      row = fb.data;
+    }
+    if (!row) return errorResponse('Comment not found.', 404);
+    if (row.user_id !== auth.user.id) {
+      return errorResponse('Only the comment author can edit this comment.', 403);
+    }
+
+    await supabase
+      .from(usingFallback ? 'post_comments' : 'event_comments')
+      .update({ content })
+      .eq('id', commentId);
+    const editedAt = Date.now();
+    const key = `event:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    cExtras[key] = { ...(cExtras[key] || {}), editedAt };
+    await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    return jsonResponse({ ok: true, commentId, content, editedAt });
+  }
+
+  if (singleEventCommentMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const eventId = decodeURIComponent(singleEventCommentMatch[1]);
+    const commentId = decodeURIComponent(singleEventCommentMatch[2]);
+
+    let usingFallback = false;
+    let { data: row, error: err } = await supabase
+      .from('event_comments')
+      .select('id, user_id')
+      .eq('id', commentId)
+      .eq('event_id', eventId)
+      .maybeSingle();
+    if (err && isSupabaseTableMissingError(err)) {
+      usingFallback = true;
+      const fb = await supabase
+        .from('post_comments')
+        .select('id, user_id')
+        .eq('id', commentId)
+        .eq('post_id', `event:${eventId}`)
+        .maybeSingle();
+      row = fb.data;
+    }
+    if (!row) return errorResponse('Comment not found.', 404);
+    if (row.user_id !== auth.user.id) {
+      return errorResponse('Only the comment author can delete this comment.', 403);
+    }
+
+    await supabase.from(usingFallback ? 'post_comments' : 'event_comments').delete().eq('id', commentId);
+    const key = `event:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    if (cExtras[key]) {
+      delete cExtras[key];
+      await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    }
+    const { count } = usingFallback
+      ? await supabase
+          .from('post_comments')
+          .select('id', { head: true, count: 'exact' })
+          .eq('post_id', `event:${eventId}`)
+      : await supabase
+          .from('event_comments')
+          .select('id', { head: true, count: 'exact' })
+          .eq('event_id', eventId);
+    return jsonResponse({ ok: true, commentId, commentsCount: typeof count === 'number' ? count : 0 });
   }
 
   const singleEventMatch = path.match(/^\/api\/events\/([^/]+)$/);
@@ -1843,18 +1989,29 @@ export async function handleExploreRoutes(
       rawComments = Array.isArray(fbComms) ? (fbComms as Array<Record<string, unknown>>) : [];
     }
 
-    const commAuthors = await fetchProfilesMap(rawComments.map((c) => String(c.user_id)));
+    const [commAuthors, cExtras] = await Promise.all([
+      fetchProfilesMap(rawComments.map((c) => String(c.user_id))),
+      getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(EXPLORE_COMMENT_EXTRAS_KEY, {}),
+    ]);
     const comments: EventComment[] = [];
     for (const c of rawComments) {
       const uId = String(c.user_id);
       if (blockedSet.has(uId)) continue;
       const prof = commAuthors.get(uId);
       if (!prof) continue;
+      const cId = String(c.id);
+      const ex = cExtras[`event:${cId}`] || {};
+      const likedIds = Array.isArray(ex.likedByUserIds) ? ex.likedByUserIds : [];
       comments.push({
-        id: String(c.id),
+        id: cId,
         eventId,
         userId: uId,
         content: String(c.content || ''),
+        likesCount: likedIds.length,
+        likedByMe: likedIds.includes(auth.user.id),
+        editedAt: ex.editedAt ?? null,
+        replyToId: ex.replyToId ?? null,
+        replyToNickname: ex.replyToNickname ?? null,
         createdAt: Number(c.created_at),
         author: formatUserSummary(prof),
       });
@@ -1874,7 +2031,7 @@ export async function handleExploreRoutes(
       .eq('id', eventId)
       .maybeSingle();
     if (!ev) return errorResponse('Event not found.', 404);
-    if (ev.organizer_id !== auth.user.id && !auth.user.isOwner) {
+    if (ev.organizer_id !== auth.user.id) {
       return errorResponse('Only the event organizer can delete this event.', 403);
     }
 
@@ -1935,7 +2092,10 @@ export async function handleExploreRoutes(
     ]);
 
     const cRows = Array.isArray(commentRows) ? (commentRows as Array<Record<string, unknown>>) : [];
-    const profilesMap = await fetchProfilesMap([...authorIds, ...cRows.map((c) => String(c.user_id))]);
+    const [profilesMap, cExtras] = await Promise.all([
+      fetchProfilesMap([...authorIds, ...cRows.map((c) => String(c.user_id))]),
+      getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(EXPLORE_COMMENT_EXTRAS_KEY, {}),
+    ]);
 
     const likesCountMap = new Map<string, number>();
     const likedByMeSet = new Set<string>();
@@ -1953,12 +2113,20 @@ export async function handleExploreRoutes(
       const cProf = profilesMap.get(cUid);
       if (!cProf) continue;
       const pId = String(c.post_id);
+      const cId = String(c.id);
+      const ex = cExtras[`gist:${cId}`] || {};
+      const likedIds = Array.isArray(ex.likedByUserIds) ? ex.likedByUserIds : [];
       const list = commentsByPost.get(pId) || [];
       list.push({
-        id: String(c.id),
+        id: cId,
         postId: pId,
         userId: cUid,
         content: String(c.content || ''),
+        likesCount: likedIds.length,
+        likedByMe: likedIds.includes(currentUserId),
+        editedAt: ex.editedAt ?? null,
+        replyToId: ex.replyToId ?? null,
+        replyToNickname: ex.replyToNickname ?? null,
         createdAt: Number(c.created_at),
         author: formatUserSummary(cProf),
       });
@@ -2092,6 +2260,12 @@ export async function handleExploreRoutes(
     const postId = decodeURIComponent(gistCommentsMatch[1]);
     const { json } = await parseRequestBody(init);
     const content = typeof json.content === 'string' ? json.content.trim() : '';
+    const replyToId =
+      typeof json.replyToId === 'string' && json.replyToId.trim() ? json.replyToId.trim() : null;
+    const replyToNickname =
+      typeof json.replyToNickname === 'string' && json.replyToNickname.trim()
+        ? json.replyToNickname.trim()
+        : null;
 
     if (!content || content.length > 1000) {
       return errorResponse('Comment must be 1 to 1000 characters.', 400);
@@ -2117,6 +2291,15 @@ export async function handleExploreRoutes(
       created_at: createdAt,
     });
 
+    if (replyToId || replyToNickname) {
+      const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+        EXPLORE_COMMENT_EXTRAS_KEY,
+        {},
+      );
+      cExtras[`gist:${commentId}`] = { replyToId, replyToNickname };
+      await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    }
+
     await createNotification({
       userId: post.user_id,
       actorId: user.id,
@@ -2137,6 +2320,11 @@ export async function handleExploreRoutes(
           postId,
           userId: user.id,
           content,
+          likesCount: 0,
+          likedByMe: false,
+          editedAt: null,
+          replyToId,
+          replyToNickname,
           createdAt,
           author: {
             id: user.id,
@@ -2154,6 +2342,96 @@ export async function handleExploreRoutes(
     );
   }
 
+  const gistCommentLikeMatch = path.match(/^\/api\/real-gist\/([^/]+)\/comments\/([^/]+)\/like$/);
+  if (gistCommentLikeMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const commentId = decodeURIComponent(gistCommentLikeMatch[2]);
+    const key = `gist:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    const current = cExtras[key] || {};
+    const list = Array.isArray(current.likedByUserIds) ? [...current.likedByUserIds] : [];
+    const idx = list.indexOf(auth.user.id);
+    const liked = idx < 0;
+    if (liked) list.push(auth.user.id);
+    else list.splice(idx, 1);
+    cExtras[key] = { ...current, likedByUserIds: list };
+    await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    return jsonResponse({ ok: true, liked, likesCount: list.length });
+  }
+
+  const singleGistCommentMatch = path.match(/^\/api\/real-gist\/([^/]+)\/comments\/([^/]+)$/);
+  if (singleGistCommentMatch && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(singleGistCommentMatch[1]);
+    const commentId = decodeURIComponent(singleGistCommentMatch[2]);
+    const { json } = await parseRequestBody(init);
+    const content = typeof json.content === 'string' ? json.content.trim() : '';
+    if (!content || content.length > 1000) {
+      return errorResponse('Comment must be 1 to 1000 characters.', 400);
+    }
+
+    const { data: row } = await supabase
+      .from('real_gist_comments')
+      .select('id, user_id')
+      .eq('id', commentId)
+      .eq('post_id', postId)
+      .maybeSingle();
+    if (!row) return errorResponse('Comment not found.', 404);
+    if (row.user_id !== auth.user.id) {
+      return errorResponse('Only the comment author can edit this comment.', 403);
+    }
+
+    await supabase.from('real_gist_comments').update({ content }).eq('id', commentId);
+    const editedAt = Date.now();
+    const key = `gist:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    cExtras[key] = { ...(cExtras[key] || {}), editedAt };
+    await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    return jsonResponse({ ok: true, commentId, content, editedAt });
+  }
+
+  if (singleGistCommentMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(singleGistCommentMatch[1]);
+    const commentId = decodeURIComponent(singleGistCommentMatch[2]);
+
+    const { data: row } = await supabase
+      .from('real_gist_comments')
+      .select('id, user_id')
+      .eq('id', commentId)
+      .eq('post_id', postId)
+      .maybeSingle();
+    if (!row) return errorResponse('Comment not found.', 404);
+    if (row.user_id !== auth.user.id) {
+      return errorResponse('Only the comment author can delete this comment.', 403);
+    }
+
+    await supabase.from('real_gist_comments').delete().eq('id', commentId);
+    const key = `gist:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    if (cExtras[key]) {
+      delete cExtras[key];
+      await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    }
+    const { count } = await supabase
+      .from('real_gist_comments')
+      .select('id', { head: true, count: 'exact' })
+      .eq('post_id', postId);
+    return jsonResponse({ ok: true, commentId, commentsCount: typeof count === 'number' ? count : 0 });
+  }
+
   const gistDeleteMatch = path.match(/^\/api\/real-gist\/([^/]+)$/);
   if (gistDeleteMatch && method === 'DELETE') {
     const auth = await getAuthUserFromRequest(init?.headers);
@@ -2166,8 +2444,8 @@ export async function handleExploreRoutes(
       .eq('id', postId)
       .maybeSingle();
     if (!post) return errorResponse('Gist post not found.', 404);
-    if (post.user_id !== auth.user.id && !auth.user.isOwner) {
-      return errorResponse('Only the post owner can delete this post.', 403);
+    if (post.user_id !== auth.user.id) {
+      return errorResponse('Only the post author can delete this post.', 403);
     }
 
     await supabase.from('real_gist_posts').delete().eq('id', postId);
@@ -3025,15 +3303,29 @@ export async function handleExploreRoutes(
       : null;
 
     const rawList = pagedAll.filter((r) => !blockedSet.has(String(r.user_id)));
-    const authorProfiles = await fetchProfilesMap(rawList.map((r) => String(r.user_id)));
+    const [authorProfiles, cExtras] = await Promise.all([
+      fetchProfilesMap(rawList.map((r) => String(r.user_id))),
+      getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(EXPLORE_COMMENT_EXTRAS_KEY, {}),
+    ]);
 
     const posts: CrushPost[] = rawList.map((r) => {
       const likesArr = Array.isArray(r.likes_user_ids)
         ? r.likes_user_ids.map(String).filter((id) => !blockedSet.has(id))
         : [];
-      const commentsArr = (Array.isArray(r.comments) ? (r.comments as CrushComment[]) : []).filter(
-        (c) => c && !blockedSet.has(c.userId),
-      );
+      const commentsArr = (Array.isArray(r.comments) ? (r.comments as CrushComment[]) : [])
+        .filter((c) => c && !blockedSet.has(c.userId))
+        .map((c) => {
+          const ex = cExtras[`crush:${c.id}`] || {};
+          const likedIds = Array.isArray(ex.likedByUserIds) ? ex.likedByUserIds : [];
+          return {
+            ...c,
+            likesCount: likedIds.length,
+            likedByMe: likedIds.includes(currentUserId),
+            editedAt: ex.editedAt ?? c.editedAt ?? null,
+            replyToId: ex.replyToId ?? c.replyToId ?? null,
+            replyToNickname: ex.replyToNickname ?? c.replyToNickname ?? null,
+          };
+        });
       const liveProf = authorProfiles.get(String(r.user_id));
       const author = liveProf
         ? formatUserSummary(liveProf)
@@ -3197,6 +3489,12 @@ export async function handleExploreRoutes(
     const postId = decodeURIComponent(crushCommMatch[1]);
     const { json } = await parseRequestBody(init);
     const content = typeof json.content === 'string' ? json.content.trim() : '';
+    const replyToId =
+      typeof json.replyToId === 'string' && json.replyToId.trim() ? json.replyToId.trim() : null;
+    const replyToNickname =
+      typeof json.replyToNickname === 'string' && json.replyToNickname.trim()
+        ? json.replyToNickname.trim()
+        : null;
 
     if (!content || content.length > 1000) {
       return errorResponse('Comment must be 1 to 1000 characters.', 400);
@@ -3219,6 +3517,11 @@ export async function handleExploreRoutes(
       postId,
       userId: user.id,
       content,
+      likesCount: 0,
+      likedByMe: false,
+      editedAt: null,
+      replyToId,
+      replyToNickname,
       createdAt,
       author: {
         id: user.id,
@@ -3235,6 +3538,15 @@ export async function handleExploreRoutes(
     existingComments.push(comment);
     await supabase.from('crush_posts').update({ comments: existingComments }).eq('id', postId);
 
+    if (replyToId || replyToNickname) {
+      const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+        EXPLORE_COMMENT_EXTRAS_KEY,
+        {},
+      );
+      cExtras[`crush:${commentId}`] = { replyToId, replyToNickname };
+      await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    }
+
     await createNotification({
       userId: post.user_id,
       actorId: user.id,
@@ -3244,6 +3556,98 @@ export async function handleExploreRoutes(
     });
 
     return jsonResponse({ comment, commentsCount: existingComments.length }, 201);
+  }
+
+  const crushCommentLikeMatch = path.match(/^\/api\/crush-posts\/([^/]+)\/comments\/([^/]+)\/like$/);
+  if (crushCommentLikeMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const commentId = decodeURIComponent(crushCommentLikeMatch[2]);
+    const key = `crush:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    const current = cExtras[key] || {};
+    const list = Array.isArray(current.likedByUserIds) ? [...current.likedByUserIds] : [];
+    const idx = list.indexOf(auth.user.id);
+    const liked = idx < 0;
+    if (liked) list.push(auth.user.id);
+    else list.splice(idx, 1);
+    cExtras[key] = { ...current, likedByUserIds: list };
+    await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    return jsonResponse({ ok: true, liked, likesCount: list.length });
+  }
+
+  const singleCrushCommentMatch = path.match(/^\/api\/crush-posts\/([^/]+)\/comments\/([^/]+)$/);
+  if (singleCrushCommentMatch && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(singleCrushCommentMatch[1]);
+    const commentId = decodeURIComponent(singleCrushCommentMatch[2]);
+    const { json } = await parseRequestBody(init);
+    const content = typeof json.content === 'string' ? json.content.trim() : '';
+    if (!content || content.length > 1000) {
+      return errorResponse('Comment must be 1 to 1000 characters.', 400);
+    }
+
+    const { data: post } = await supabase
+      .from('crush_posts')
+      .select('id, comments')
+      .eq('id', postId)
+      .maybeSingle();
+    if (!post) return errorResponse('Crush post not found.', 404);
+    const existing = Array.isArray(post.comments) ? [...(post.comments as CrushComment[])] : [];
+    const targetIdx = existing.findIndex((c) => c && c.id === commentId);
+    if (targetIdx < 0) return errorResponse('Comment not found.', 404);
+    if (existing[targetIdx].userId !== auth.user.id) {
+      return errorResponse('Only the comment author can edit this comment.', 403);
+    }
+
+    const editedAt = Date.now();
+    existing[targetIdx] = { ...existing[targetIdx], content, editedAt };
+    await supabase.from('crush_posts').update({ comments: existing }).eq('id', postId);
+    const key = `crush:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    cExtras[key] = { ...(cExtras[key] || {}), editedAt };
+    await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    return jsonResponse({ ok: true, commentId, content, editedAt });
+  }
+
+  if (singleCrushCommentMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(singleCrushCommentMatch[1]);
+    const commentId = decodeURIComponent(singleCrushCommentMatch[2]);
+
+    const { data: post } = await supabase
+      .from('crush_posts')
+      .select('id, comments')
+      .eq('id', postId)
+      .maybeSingle();
+    if (!post) return errorResponse('Crush post not found.', 404);
+    const existing = Array.isArray(post.comments) ? [...(post.comments as CrushComment[])] : [];
+    const target = existing.find((c) => c && c.id === commentId);
+    if (!target) return errorResponse('Comment not found.', 404);
+    if (target.userId !== auth.user.id) {
+      return errorResponse('Only the comment author can delete this comment.', 403);
+    }
+
+    const nextComments = existing.filter((c) => c && c.id !== commentId);
+    await supabase.from('crush_posts').update({ comments: nextComments }).eq('id', postId);
+    const key = `crush:${commentId}`;
+    const cExtras = await getMetaStoreJson<Record<string, ExploreCommentExtraMeta>>(
+      EXPLORE_COMMENT_EXTRAS_KEY,
+      {},
+    );
+    if (cExtras[key]) {
+      delete cExtras[key];
+      await setMetaStoreJson(EXPLORE_COMMENT_EXTRAS_KEY, 'Explore Comment Extras', cExtras);
+    }
+    return jsonResponse({ ok: true, commentId, commentsCount: nextComments.length });
   }
 
   const crushDeleteMatch = path.match(/^\/api\/crush-posts\/([^/]+)$/);
@@ -3258,8 +3662,8 @@ export async function handleExploreRoutes(
       .eq('id', postId)
       .maybeSingle();
     if (!post) return errorResponse('Crush post not found.', 404);
-    if (post.user_id !== auth.user.id && !auth.user.isOwner) {
-      return errorResponse('Only the post owner can delete this post.', 403);
+    if (post.user_id !== auth.user.id) {
+      return errorResponse('Only the post author can delete this post.', 403);
     }
 
     await supabase.from('crush_posts').delete().eq('id', postId);
@@ -4314,8 +4718,8 @@ export async function handleExploreRoutes(
     const idx = store.posts.findIndex((p) => p.id === postId);
     if (idx < 0) return errorResponse('Artist post not found.', 404);
     const target = store.posts[idx];
-    if (target.userId !== auth.user.id && !auth.user.isOwner) {
-      return errorResponse('You do not have permission to delete this artist post.', 403);
+    if (target.userId !== auth.user.id) {
+      return errorResponse('Only the post author can delete this artist post.', 403);
     }
 
     store.posts.splice(idx, 1);

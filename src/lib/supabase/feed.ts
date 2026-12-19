@@ -45,6 +45,7 @@ const STATUS_TTL_MS = 24 * 60 * 60 * 1000;
 interface PostFlagsStore {
   editedAtByPostId: Record<string, number>;
   pinnedPosts: Record<string, number>;
+  sponsoredPostIds: Record<string, boolean>;
   reportsByPostId: Record<string, Array<{ userId: string; createdAt: number }>>;
 }
 
@@ -52,6 +53,15 @@ interface CommentExtraMeta {
   mediaType?: 'text' | 'photo' | 'video' | 'voice';
   durationSeconds?: number | null;
   replyTo?: PostCommentReplyPreview | null;
+  likedByUserIds?: string[];
+  editedAt?: number | null;
+}
+
+const POST_SOCIAL_META_KEY = '__meta_post_fyp_social_v1';
+
+interface PostSocialMetaStore {
+  sharesByPostId: Record<string, number>;
+  bookmarksByPostId: Record<string, string[]>;
 }
 
 async function getPostFlagsStore(): Promise<PostFlagsStore> {
@@ -59,7 +69,20 @@ async function getPostFlagsStore(): Promise<PostFlagsStore> {
   return {
     editedAtByPostId: raw.editedAtByPostId && typeof raw.editedAtByPostId === 'object' ? raw.editedAtByPostId : {},
     pinnedPosts: raw.pinnedPosts && typeof raw.pinnedPosts === 'object' ? raw.pinnedPosts : {},
+    sponsoredPostIds: raw.sponsoredPostIds && typeof raw.sponsoredPostIds === 'object' ? raw.sponsoredPostIds : {},
     reportsByPostId: raw.reportsByPostId && typeof raw.reportsByPostId === 'object' ? raw.reportsByPostId : {},
+  };
+}
+
+async function getPostSocialMetaStore(): Promise<PostSocialMetaStore> {
+  const raw = await getMetaStoreJson<Partial<PostSocialMetaStore>>(POST_SOCIAL_META_KEY, {});
+  return {
+    sharesByPostId:
+      raw.sharesByPostId && typeof raw.sharesByPostId === 'object' ? raw.sharesByPostId : {},
+    bookmarksByPostId:
+      raw.bookmarksByPostId && typeof raw.bookmarksByPostId === 'object'
+        ? raw.bookmarksByPostId
+        : {},
   };
 }
 
@@ -74,17 +97,41 @@ export async function hydratePostsList(
   const postIds = visible.map((p) => String(p.id));
   const authorIds = visible.map((p) => String(p.user_id));
 
-  const [{ data: likesRows }, { data: commentRows }, flagsStore, commentExtras, badgeMap] = await Promise.all([
+  const uniqueAuthorIds = Array.from(new Set(authorIds));
+  const [
+    { data: likesRows },
+    { data: commentRows },
+    { data: followRows },
+    flagsStore,
+    socialMeta,
+    commentExtras,
+    badgeMap,
+  ] = await Promise.all([
     supabase.from('post_likes').select('post_id, user_id').in('post_id', postIds),
     supabase
       .from('post_comments')
       .select('id, post_id, user_id, content, media_urls, created_at')
       .in('post_id', postIds)
       .order('created_at', { ascending: true }),
+    uniqueAuthorIds.length > 0
+      ? supabase
+          .from('follows')
+          .select('following_id')
+          .eq('follower_id', currentUserId)
+          .in('following_id', uniqueAuthorIds)
+      : Promise.resolve({ data: [] as Array<{ following_id: string }> }),
     getPostFlagsStore(),
+    getPostSocialMetaStore(),
     getMetaStoreJson<Record<string, CommentExtraMeta>>(COMMENT_EXTRAS_KEY, {}),
     getArtistBadgesMap(),
   ]);
+
+  const followingAuthorSet = new Set<string>();
+  if (Array.isArray(followRows)) {
+    for (const f of followRows as Array<{ following_id: string }>) {
+      if (f.following_id) followingAuthorSet.add(String(f.following_id));
+    }
+  }
 
   const commentList = Array.isArray(commentRows)
     ? (commentRows as Array<Record<string, unknown>>)
@@ -112,6 +159,7 @@ export async function hydratePostsList(
     const cId = String(c.id);
     const mediaUrls = parseMediaUrls(null, c.media_urls);
     const extra = commentExtras[cId] || {};
+    const likedUsers = Array.isArray(extra.likedByUserIds) ? extra.likedByUserIds : [];
     const inferredMediaType =
       extra.mediaType ||
       (mediaUrls.length > 0 ? 'photo' : 'text');
@@ -125,6 +173,9 @@ export async function hydratePostsList(
       mediaUrls,
       durationSeconds: extra.durationSeconds ?? null,
       replyTo: extra.replyTo ?? null,
+      likesCount: likedUsers.length,
+      likedByMe: likedUsers.includes(currentUserId),
+      editedAt: extra.editedAt ?? null,
       createdAt: Number(c.created_at),
       author: {
         id: summary.id,
@@ -161,6 +212,14 @@ export async function hydratePostsList(
     const postComments = commentsByPost.get(postId) || [];
     const pinnedAt = flagsStore.pinnedPosts[postId] ?? null;
 
+    const bookmarkers = Array.isArray(socialMeta.bookmarksByPostId[postId])
+      ? socialMeta.bookmarksByPostId[postId]
+      : [];
+    const sharesCount =
+      typeof socialMeta.sharesByPostId[postId] === 'number'
+        ? Math.max(0, Math.floor(socialMeta.sharesByPostId[postId]))
+        : 0;
+
     out.push({
       id: postId,
       userId: uId,
@@ -171,10 +230,15 @@ export async function hydratePostsList(
       editedAt: flagsStore.editedAtByPostId[postId] ?? null,
       isPinned: Boolean(pinnedAt),
       pinnedAt,
+      isSponsored: Boolean(flagsStore.sponsoredPostIds[postId]),
       createdAt: Number(p.created_at),
       likesCount: likesCountMap.get(postId) || 0,
       likedByMe: likedByMeSet.has(postId),
       commentsCount: postComments.length,
+      sharesCount,
+      bookmarksCount: bookmarkers.length,
+      bookmarkedByMe: bookmarkers.includes(currentUserId),
+      isFollowingAuthor: followingAuthorSet.has(uId),
       comments: postComments,
       author: authorSummary,
     });
@@ -199,12 +263,34 @@ export async function handleFeedRoutes(
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 20) : 10;
     const rawBefore = Number(url.searchParams.get('before'));
     const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
+    const tabParam = (url.searchParams.get('tab') || '').toLowerCase();
+    const isFollowingTab = tabParam === 'following';
+
+    let followingIds: string[] | null = null;
+    if (isFollowingTab) {
+      const { data: myFollowRows } = await supabase
+        .from('follows')
+        .select('following_id')
+        .eq('follower_id', auth.user.id);
+      followingIds = Array.isArray(myFollowRows)
+        ? (myFollowRows as Array<{ following_id: string }>)
+            .map((r) => String(r.following_id))
+            .filter(Boolean)
+        : [];
+      if (followingIds.length === 0) {
+        return jsonResponse({ posts: [], hasMore: false, nextCursor: null });
+      }
+    }
 
     let query = supabase
       .from('posts')
       .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
       .order('created_at', { ascending: false })
       .limit(limit + 1);
+
+    if (followingIds !== null) {
+      query = query.in('user_id', followingIds);
+    }
 
     if (before !== null) {
       query = query.lt('created_at', before);
@@ -219,7 +305,7 @@ export async function handleFeedRoutes(
     const lastRow = pageRows[pageRows.length - 1];
     const nextCursor = lastRow ? Number(lastRow.created_at) || null : null;
 
-    const pinnedIds = Object.keys(flagsStore.pinnedPosts);
+    const pinnedIds = isFollowingTab ? [] : Object.keys(flagsStore.pinnedPosts);
     let combinedRows = [...pageRows];
 
     if (before === null && pinnedIds.length > 0) {
@@ -240,7 +326,7 @@ export async function handleFeedRoutes(
     }
 
     const posts = await hydratePostsList(combinedRows, auth.user.id, blockedSet);
-    if (before === null) {
+    if (before === null && !isFollowingTab) {
       posts.sort((a, b) => {
         const aPin = a.isPinned ? 1 : 0;
         const bPin = b.isPinned ? 1 : 0;
@@ -437,8 +523,8 @@ export async function handleFeedRoutes(
       .eq('id', postId)
       .maybeSingle();
     if (!post) return errorResponse('Post not found.', 404);
-    if (post.user_id !== auth.user.id && !auth.user.isOwner) {
-      return errorResponse('Only the post owner or App Owner can edit this post.', 403);
+    if (post.user_id !== auth.user.id) {
+      return errorResponse('Only the post author can edit this post.', 403);
     }
 
     if (caption.length > 2000) {
@@ -555,11 +641,13 @@ export async function handleFeedRoutes(
   if (pinPostMatch && method === 'POST') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);
-    if (!auth.user.isOwner) return errorResponse('Only the App Owner can pin or unpin posts.', 403);
     const postId = decodeURIComponent(pinPostMatch[1]);
 
-    const { data: post } = await supabase.from('posts').select('id').eq('id', postId).maybeSingle();
+    const { data: post } = await supabase.from('posts').select('id, user_id').eq('id', postId).maybeSingle();
     if (!post) return errorResponse('Post not found.', 404);
+    if (post.user_id !== auth.user.id) {
+      return errorResponse('Only the post author can pin or unpin this post.', 403);
+    }
 
     const flagsStore = await getPostFlagsStore();
     const currentlyPinned = Boolean(flagsStore.pinnedPosts[postId]);
@@ -576,6 +664,34 @@ export async function handleFeedRoutes(
     }
     await setMetaStoreJson(POST_FLAGS_KEY, 'Post Flags Metadata', flagsStore);
     return jsonResponse({ ok: true, isPinned, pinnedAt });
+  }
+
+  const sponsorPostMatch = path.match(/^\/api\/posts\/([^/]+)\/sponsor$/);
+  if (sponsorPostMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    if (!auth.user.isOwner) {
+      return errorResponse('Only the App Owner can approve or remove sponsored adverts.', 403);
+    }
+    const postId = decodeURIComponent(sponsorPostMatch[1]);
+
+    const { data: post } = await supabase.from('posts').select('id').eq('id', postId).maybeSingle();
+    if (!post) return errorResponse('Post not found.', 404);
+
+    const { json } = await parseRequestBody(init);
+    const flagsStore = await getPostFlagsStore();
+    const nextSponsored =
+      typeof json.isSponsored === 'boolean'
+        ? json.isSponsored
+        : !Boolean(flagsStore.sponsoredPostIds[postId]);
+
+    if (nextSponsored) {
+      flagsStore.sponsoredPostIds[postId] = true;
+    } else {
+      delete flagsStore.sponsoredPostIds[postId];
+    }
+    await setMetaStoreJson(POST_FLAGS_KEY, 'Post Flags Metadata', flagsStore);
+    return jsonResponse({ ok: true, postId, isSponsored: nextSponsored });
   }
 
   const reportPostMatch = path.match(/^\/api\/posts\/([^/]+)\/report$/);
@@ -607,8 +723,8 @@ export async function handleFeedRoutes(
       .eq('id', postId)
       .maybeSingle();
     if (!post) return errorResponse('Post not found.', 404);
-    if (post.user_id !== auth.user.id && !auth.user.isOwner) {
-      return errorResponse('You do not have permission to delete this post.', 403);
+    if (post.user_id !== auth.user.id) {
+      return errorResponse('Only the post author can delete this post.', 403);
     }
 
     const { data: commentMediaRows } = await supabase
@@ -649,6 +765,10 @@ export async function handleFeedRoutes(
       }
       if (flagsStore.pinnedPosts[postId]) {
         delete flagsStore.pinnedPosts[postId];
+        dirtyFlags = true;
+      }
+      if (flagsStore.sponsoredPostIds[postId]) {
+        delete flagsStore.sponsoredPostIds[postId];
         dirtyFlags = true;
       }
       if (flagsStore.reportsByPostId[postId]) {
@@ -725,6 +845,58 @@ export async function handleFeedRoutes(
       .eq('post_id', postId);
 
     return jsonResponse({ liked, likesCount: count ?? 0 });
+  }
+
+  const shareMatch = path.match(/^\/api\/posts\/([^/]+)\/share$/);
+  if (shareMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(shareMatch[1]);
+
+    const { data: post } = await supabase
+      .from('posts')
+      .select('id')
+      .eq('id', postId)
+      .maybeSingle();
+    if (!post) return errorResponse('Post not found.', 404);
+
+    const socialMeta = await getPostSocialMetaStore();
+    const nextShares = (socialMeta.sharesByPostId[postId] || 0) + 1;
+    socialMeta.sharesByPostId[postId] = nextShares;
+    await setMetaStoreJson(POST_SOCIAL_META_KEY, 'Post FYP Social Metadata', socialMeta);
+    return jsonResponse({ sharesCount: nextShares });
+  }
+
+  const bookmarkMatch = path.match(/^\/api\/posts\/([^/]+)\/bookmark$/);
+  if (bookmarkMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(bookmarkMatch[1]);
+    const userId = auth.user.id;
+
+    const { data: post } = await supabase
+      .from('posts')
+      .select('id')
+      .eq('id', postId)
+      .maybeSingle();
+    if (!post) return errorResponse('Post not found.', 404);
+
+    const socialMeta = await getPostSocialMetaStore();
+    const list = Array.isArray(socialMeta.bookmarksByPostId[postId])
+      ? [...socialMeta.bookmarksByPostId[postId]]
+      : [];
+    const idx = list.indexOf(userId);
+    let bookmarked = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      bookmarked = false;
+    } else {
+      list.push(userId);
+      bookmarked = true;
+    }
+    socialMeta.bookmarksByPostId[postId] = list;
+    await setMetaStoreJson(POST_SOCIAL_META_KEY, 'Post FYP Social Metadata', socialMeta);
+    return jsonResponse({ bookmarked, bookmarksCount: list.length });
   }
 
   const commentMatch = path.match(/^\/api\/posts\/([^/]+)\/comments$/);
@@ -884,6 +1056,9 @@ export async function handleFeedRoutes(
           mediaUrls,
           durationSeconds: mediaType === 'voice' ? durationSeconds ?? 0 : null,
           replyTo,
+          likesCount: 0,
+          likedByMe: false,
+          editedAt: null,
           createdAt,
           author: {
             id: authorSummary.id,
@@ -900,6 +1075,108 @@ export async function handleFeedRoutes(
       },
       201,
     );
+  }
+
+  const commentLikeMatch = path.match(/^\/api\/posts\/([^/]+)\/comments\/([^/]+)\/like$/);
+  if (commentLikeMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(commentLikeMatch[1]);
+    const commentId = decodeURIComponent(commentLikeMatch[2]);
+    const userId = auth.user.id;
+
+    const { data: commentRow } = await supabase
+      .from('post_comments')
+      .select('id, post_id')
+      .eq('id', commentId)
+      .eq('post_id', postId)
+      .maybeSingle();
+    if (!commentRow) return errorResponse('Comment not found.', 404);
+
+    const extras = await getMetaStoreJson<Record<string, CommentExtraMeta>>(COMMENT_EXTRAS_KEY, {});
+    const current = extras[commentId] || {};
+    const list = Array.isArray(current.likedByUserIds) ? [...current.likedByUserIds] : [];
+    const idx = list.indexOf(userId);
+    let liked = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      liked = false;
+    } else {
+      list.push(userId);
+      liked = true;
+    }
+    extras[commentId] = { ...current, likedByUserIds: list };
+    await setMetaStoreJson(COMMENT_EXTRAS_KEY, 'Comment Extras Metadata', extras);
+    return jsonResponse({ ok: true, liked, likesCount: list.length });
+  }
+
+  const singleCommentMatch = path.match(/^\/api\/posts\/([^/]+)\/comments\/([^/]+)$/);
+  if (singleCommentMatch && method === 'PATCH') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(singleCommentMatch[1]);
+    const commentId = decodeURIComponent(singleCommentMatch[2]);
+
+    const { json } = await parseRequestBody(init);
+    const content = typeof json.content === 'string' ? json.content.trim() : '';
+    if (!content || content.length > 500) {
+      return errorResponse('Comment must be 1 to 500 characters.', 400);
+    }
+
+    const { data: commentRow } = await supabase
+      .from('post_comments')
+      .select('id, post_id, user_id')
+      .eq('id', commentId)
+      .eq('post_id', postId)
+      .maybeSingle();
+    if (!commentRow) return errorResponse('Comment not found.', 404);
+    if (commentRow.user_id !== auth.user.id) {
+      return errorResponse('Only the comment author can edit this comment.', 403);
+    }
+
+    const editedAt = Date.now();
+    await supabase.from('post_comments').update({ content }).eq('id', commentId);
+    const extras = await getMetaStoreJson<Record<string, CommentExtraMeta>>(COMMENT_EXTRAS_KEY, {});
+    const current = extras[commentId] || {};
+    extras[commentId] = { ...current, editedAt };
+    await setMetaStoreJson(COMMENT_EXTRAS_KEY, 'Comment Extras Metadata', extras);
+
+    return jsonResponse({ ok: true, commentId, content, editedAt });
+  }
+
+  if (singleCommentMatch && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(singleCommentMatch[1]);
+    const commentId = decodeURIComponent(singleCommentMatch[2]);
+
+    const { data: commentRow } = await supabase
+      .from('post_comments')
+      .select('id, post_id, user_id, media_urls')
+      .eq('id', commentId)
+      .eq('post_id', postId)
+      .maybeSingle();
+    if (!commentRow) return errorResponse('Comment not found.', 404);
+    if (commentRow.user_id !== auth.user.id) {
+      return errorResponse('Only the comment author can delete this comment.', 403);
+    }
+
+    await supabase.from('post_comments').delete().eq('id', commentId);
+    const mediaToRemove = parseMediaUrls(null, commentRow.media_urls);
+    if (mediaToRemove.length > 0) void removeSupabaseStorageUrls(mediaToRemove);
+
+    const extras = await getMetaStoreJson<Record<string, CommentExtraMeta>>(COMMENT_EXTRAS_KEY, {});
+    if (extras[commentId]) {
+      delete extras[commentId];
+      await setMetaStoreJson(COMMENT_EXTRAS_KEY, 'Comment Extras Metadata', extras);
+    }
+
+    const { count } = await supabase
+      .from('post_comments')
+      .select('id', { head: true, count: 'exact' })
+      .eq('post_id', postId);
+
+    return jsonResponse({ ok: true, commentId, commentsCount: count ?? 0 });
   }
 
   // 24-HOUR STATUSES
@@ -968,6 +1245,16 @@ export async function handleFeedRoutes(
       }
     }
 
+    const statusSocialMeta = await getMetaStoreJson<{
+      likes?: Record<string, string[]>;
+      reshared?: Record<string, { fromName: string }>;
+    }>('__meta_status_social_v1', {});
+    const likesMap = statusSocialMeta.likes && typeof statusSocialMeta.likes === 'object' ? statusSocialMeta.likes : {};
+    const resharedMap =
+      statusSocialMeta.reshared && typeof statusSocialMeta.reshared === 'object'
+        ? statusSocialMeta.reshared
+        : {};
+
     const groupMap = new Map<string, UserStatusGroup>();
     for (const r of rows) {
       const uId = String(r.user_id);
@@ -976,6 +1263,8 @@ export async function handleFeedRoutes(
       const stId = String(r.id);
       const isMine = uId === currentUserId;
       const viewedByMe = isMine ? true : viewedByMeSet.has(stId);
+      const likers = Array.isArray(likesMap[stId]) ? likesMap[stId] : [];
+      const resharedInfo = resharedMap[stId] || null;
       const item = {
         id: stId,
         userId: uId,
@@ -986,6 +1275,10 @@ export async function handleFeedRoutes(
         expiresAt: Number(r.expires_at),
         viewedByMe,
         viewsCount: viewsCountMap.get(stId) || 0,
+        isReshared: Boolean(resharedInfo),
+        resharedFromName: resharedInfo?.fromName ?? null,
+        likedByMe: likers.includes(currentUserId),
+        likesCount: likers.length,
       };
 
       const existing = groupMap.get(uId);
@@ -1019,35 +1312,64 @@ export async function handleFeedRoutes(
     const { json, formData } = await parseRequestBody(init);
     const file = getFormFiles(formData, 'media')[0];
     const caption = typeof json.caption === 'string' ? json.caption.trim() : '';
-
-    if (!file) {
-      return errorResponse('Select a photo or short video for your status.', 400);
-    }
-    if (caption.length > 300) {
-      return errorResponse('Status caption cannot exceed 300 characters.', 400);
-    }
+    const reshareStatusId =
+      typeof json.reshareStatusId === 'string' && json.reshareStatusId.trim()
+        ? json.reshareStatusId.trim()
+        : '';
 
     let mediaType: 'photo' | 'video' | null = null;
-    if (isImageFile(file) || isImageMime(file.type)) mediaType = 'photo';
-    else if (isVideoMime(file.type)) mediaType = 'video';
-
-    if (!mediaType) {
-      return errorResponse(
-        'Status must be a photo (JPG, PNG, WebP, GIF) or video (MP4, WebM, MOV).',
-        400,
-      );
-    }
-
-    if (mediaType === 'video') {
-      const durCheck = validateVideoDurationInput(json.videoDurationSeconds);
-      if (durCheck.ok === false) return errorResponse(durCheck.error, 400);
-    }
-
     let mediaUrl = '';
-    try {
-      mediaUrl = await uploadFileToSupabaseStorage('statuses', file);
-    } catch (err) {
-      return errorResponse(err instanceof Error ? err.message : 'Status upload failed.', 400);
+    let finalCaption = caption;
+    let resharedFromName: string | null = null;
+    let uploadedFreshMedia = false;
+
+    if (reshareStatusId) {
+      const { data: srcStatus } = await supabase
+        .from('statuses')
+        .select('id, user_id, media_type, media_url, caption')
+        .eq('id', reshareStatusId)
+        .maybeSingle();
+      if (!srcStatus) {
+        return errorResponse('Original status is no longer available.', 404);
+      }
+      const { data: srcAuthor } = await supabase
+        .from('profiles')
+        .select('full_name, nickname')
+        .eq('id', String(srcStatus.user_id))
+        .maybeSingle();
+      mediaType = srcStatus.media_type === 'video' ? 'video' : 'photo';
+      mediaUrl = String(srcStatus.media_url);
+      finalCaption = caption || String(srcStatus.caption || '');
+      resharedFromName = String(srcAuthor?.full_name || srcAuthor?.nickname || 'Campus User');
+    } else {
+      if (!file) {
+        return errorResponse('Select a photo or short video for your status.', 400);
+      }
+      if (caption.length > 300) {
+        return errorResponse('Status caption cannot exceed 300 characters.', 400);
+      }
+
+      if (isImageFile(file) || isImageMime(file.type)) mediaType = 'photo';
+      else if (isVideoMime(file.type)) mediaType = 'video';
+
+      if (!mediaType) {
+        return errorResponse(
+          'Status must be a photo (JPG, PNG, WebP, GIF) or video (MP4, WebM, MOV).',
+          400,
+        );
+      }
+
+      if (mediaType === 'video') {
+        const durCheck = validateVideoDurationInput(json.videoDurationSeconds);
+        if (durCheck.ok === false) return errorResponse(durCheck.error, 400);
+      }
+
+      try {
+        mediaUrl = await uploadFileToSupabaseStorage('statuses', file);
+        uploadedFreshMedia = true;
+      } catch (err) {
+        return errorResponse(err instanceof Error ? err.message : 'Status upload failed.', 400);
+      }
     }
 
     const statusId = generateUuid();
@@ -1059,14 +1381,27 @@ export async function handleFeedRoutes(
       user_id: auth.user.id,
       media_type: mediaType,
       media_url: mediaUrl,
-      caption,
+      caption: finalCaption,
       created_at: createdAt,
       expires_at: expiresAt,
     });
 
     if (insertErr) {
-      void removeSupabaseStorageUrls([mediaUrl]);
+      if (uploadedFreshMedia) void removeSupabaseStorageUrls([mediaUrl]);
       return errorResponse(insertErr.message || 'Could not post status.', 500);
+    }
+
+    if (resharedFromName) {
+      const socialMeta = await getMetaStoreJson<{
+        likes?: Record<string, string[]>;
+        reshared?: Record<string, { fromName: string }>;
+      }>('__meta_status_social_v1', {});
+      const reshared = socialMeta.reshared && typeof socialMeta.reshared === 'object' ? socialMeta.reshared : {};
+      reshared[statusId] = { fromName: resharedFromName };
+      await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
+        likes: socialMeta.likes && typeof socialMeta.likes === 'object' ? socialMeta.likes : {},
+        reshared,
+      });
     }
 
     return jsonResponse(
@@ -1076,15 +1411,55 @@ export async function handleFeedRoutes(
           userId: auth.user.id,
           mediaType,
           mediaUrl,
-          caption,
+          caption: finalCaption,
           createdAt,
           expiresAt,
           viewedByMe: true,
           viewsCount: 0,
+          isReshared: Boolean(resharedFromName),
+          resharedFromName,
+          likedByMe: false,
+          likesCount: 0,
         },
       },
       201,
     );
+  }
+
+  const statusLikeMatch = path.match(/^\/api\/statuses\/([^/]+)\/like$/);
+  if (statusLikeMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const statusId = decodeURIComponent(statusLikeMatch[1]);
+    const { data: statusRow } = await supabase
+      .from('statuses')
+      .select('id, user_id')
+      .eq('id', statusId)
+      .maybeSingle();
+    if (!statusRow) return errorResponse('Status not found.', 404);
+
+    const socialMeta = await getMetaStoreJson<{
+      likes?: Record<string, string[]>;
+      reshared?: Record<string, { fromName: string }>;
+    }>('__meta_status_social_v1', {});
+    const likes = socialMeta.likes && typeof socialMeta.likes === 'object' ? { ...socialMeta.likes } : {};
+    const currentList = Array.isArray(likes[statusId]) ? [...likes[statusId]] : [];
+    const idx = currentList.indexOf(auth.user.id);
+    let likedByMe = false;
+    if (idx >= 0) {
+      currentList.splice(idx, 1);
+      likedByMe = false;
+    } else {
+      currentList.push(auth.user.id);
+      likedByMe = true;
+    }
+    likes[statusId] = currentList;
+    await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
+      likes,
+      reshared: socialMeta.reshared && typeof socialMeta.reshared === 'object' ? socialMeta.reshared : {},
+    });
+
+    return jsonResponse({ likedByMe, likesCount: currentList.length });
   }
 
   const statusViewMatch = path.match(/^\/api\/statuses\/([^/]+)\/view$/);

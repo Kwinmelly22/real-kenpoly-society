@@ -38,6 +38,11 @@ import { formatRelativeTime } from '../utils/time';
 import { compressImageFiles, isAcceptableImageFile } from '../utils/imageCompress';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
+import {
+  CommentActionRow,
+  CommentInlineEditor,
+  buildThreadedComments,
+} from './CommentControls';
 import { FullscreenMediaModal, SwipeablePhotoGallery } from './MediaViewer';
 
 interface CrushAnonymousPageProps {
@@ -76,12 +81,19 @@ export function CrushAnonymousPage({
   const [openCommentsByPost, setOpenCommentsByPost] = useState<Record<string, boolean>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [commentBusyId, setCommentBusyId] = useState<string | null>(null);
+  const [replyTargetByPost, setReplyTargetByPost] = useState<Record<string, CrushComment | null>>({});
+  const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
+  const [savingCommentId, setSavingCommentId] = useState<string | null>(null);
+  const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
+  const [likingCommentIds, setLikingCommentIds] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{
     images: string[];
     index: number;
   } | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const commentInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const commentTapRef = useRef<{ id: string; time: number }>({ id: '', time: 0 });
 
   // Anonymous state (Tab 2)
   const [anonPosts, setAnonPosts] = useState<AnonymousPost[]>([]);
@@ -447,6 +459,7 @@ export function CrushAnonymousPage({
     const draft = (commentDrafts[postId] || '').trim();
     if (!draft || commentBusyId === postId) return;
 
+    const replyTarget = replyTargetByPost[postId] || null;
     setCommentBusyId(postId);
     try {
       const res = await fetchWithTimeout(`/api/crush-posts/${encodeURIComponent(postId)}/comments`, {
@@ -455,7 +468,11 @@ export function CrushAnonymousPage({
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ content: draft }),
+        body: JSON.stringify({
+          content: draft,
+          replyToId: replyTarget?.id ?? null,
+          replyToNickname: replyTarget?.author.nickname ?? null,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.comment) return;
@@ -476,8 +493,195 @@ export function CrushAnonymousPage({
         ),
       );
       setCommentDrafts((prev) => ({ ...prev, [postId]: '' }));
+      setReplyTargetByPost((prev) => ({ ...prev, [postId]: null }));
     } finally {
       setCommentBusyId(null);
+    }
+  }
+
+  function startReplyToCrushComment(postId: string, comment: CrushComment) {
+    setEditingCommentId(null);
+    setReplyTargetByPost((prev) => ({ ...prev, [postId]: comment }));
+    const mention = comment.author.nickname ? `@${comment.author.nickname} ` : '';
+    setCommentDrafts((prev) => {
+      const curr = prev[postId] || '';
+      return {
+        ...prev,
+        [postId]: mention && !curr.startsWith(mention) ? mention : curr || mention,
+      };
+    });
+    window.setTimeout(() => {
+      commentInputRefs.current[postId]?.focus();
+    }, 30);
+  }
+
+  async function handleToggleCrushCommentLike(
+    postId: string,
+    comment: CrushComment,
+    forceLikeOnly = false,
+  ) {
+    if (likingCommentIds[comment.id]) return;
+    const prevLiked = Boolean(comment.likedByMe);
+    const prevCount = comment.likesCount ?? 0;
+    if (forceLikeOnly && prevLiked) return;
+
+    const nextLiked = !prevLiked;
+    const nextCount = nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
+    setCrushPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId
+          ? {
+              ...p,
+              comments: p.comments.map((c) =>
+                c.id === comment.id ? { ...c, likedByMe: nextLiked, likesCount: nextCount } : c,
+              ),
+            }
+          : p,
+      ),
+    );
+    setLikingCommentIds((prev) => ({ ...prev, [comment.id]: true }));
+    try {
+      const res = await fetchWithTimeout(
+        `/api/crush-posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(comment.id)}/like`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.liked === 'boolean' && typeof data.likesCount === 'number') {
+        setCrushPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId
+              ? {
+                  ...p,
+                  comments: p.comments.map((c) =>
+                    c.id === comment.id
+                      ? { ...c, likedByMe: data.liked as boolean, likesCount: data.likesCount as number }
+                      : c,
+                  ),
+                }
+              : p,
+          ),
+        );
+      } else {
+        setCrushPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId
+              ? {
+                  ...p,
+                  comments: p.comments.map((c) =>
+                    c.id === comment.id ? { ...c, likedByMe: prevLiked, likesCount: prevCount } : c,
+                  ),
+                }
+              : p,
+          ),
+        );
+      }
+    } catch {
+      setCrushPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                comments: p.comments.map((c) =>
+                  c.id === comment.id ? { ...c, likedByMe: prevLiked, likesCount: prevCount } : c,
+                ),
+              }
+            : p,
+        ),
+      );
+    } finally {
+      setLikingCommentIds((prev) => {
+        const next = { ...prev };
+        delete next[comment.id];
+        return next;
+      });
+    }
+  }
+
+  function handleCrushCommentTouchEnd(postId: string, comment: CrushComment) {
+    const now = Date.now();
+    if (commentTapRef.current.id === comment.id && now - commentTapRef.current.time < 280) {
+      commentTapRef.current = { id: '', time: 0 };
+      void handleToggleCrushCommentLike(postId, comment, true);
+      return;
+    }
+    commentTapRef.current = { id: comment.id, time: now };
+  }
+
+  async function handleSaveCrushCommentEdit(postId: string, commentId: string, nextContent: string) {
+    if (savingCommentId) return;
+    setSavingCommentId(commentId);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/crush-posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ content: nextContent }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const editedAt = typeof data.editedAt === 'number' ? data.editedAt : Date.now();
+      setCrushPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                comments: p.comments.map((c) =>
+                  c.id === commentId ? { ...c, content: nextContent, editedAt } : c,
+                ),
+              }
+            : p,
+        ),
+      );
+      setEditingCommentId(null);
+    } finally {
+      setSavingCommentId(null);
+    }
+  }
+
+  async function handleDeleteCrushComment(postId: string, commentId: string) {
+    if (deletingCommentId) return;
+    setDeletingCommentId(commentId);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/crush-posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      setCrushPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                comments: p.comments.filter((c) => c.id !== commentId),
+                commentsCount:
+                  typeof data.commentsCount === 'number'
+                    ? data.commentsCount
+                    : Math.max(0, p.comments.length - 1),
+              }
+            : p,
+        ),
+      );
+      if (editingCommentId === commentId) setEditingCommentId(null);
+      if (replyTargetByPost[postId]?.id === commentId) {
+        setReplyTargetByPost((prev) => ({ ...prev, [postId]: null }));
+      }
+    } finally {
+      setDeletingCommentId(null);
     }
   }
 
@@ -1056,37 +1260,83 @@ export function CrushAnonymousPage({
                             No comments yet.
                           </p>
                         ) : (
-                          <div className="space-y-2">
-                            {post.comments.map((c) => (
-                              <div key={c.id} className="flex items-start gap-2">
-                                <Avatar
-                                  src={c.author.profilePhoto}
-                                  alt={c.author.fullName}
-                                  size="sm"
-                                  onClick={() => onOpenProfile(c.author.id)}
-                                />
-                                <div className="flex-1 min-w-0 rounded-xl bg-[#FAF8FF] dark:bg-[#1B1529] px-3 py-2">
-                                  <div className="flex items-center justify-between gap-2">
+                          <div className="space-y-2.5">
+                            {buildThreadedComments(post.comments, (c) => c.replyToId).map(({ comment: c, depth }) => {
+                              const isMyComment = c.userId === currentUser.id;
+                              return (
+                                <div
+                                  key={c.id}
+                                  className={`flex items-start gap-2 ${
+                                    depth === 1 ? 'ml-7 pl-2.5 border-l-2 border-[#DDD6FE] dark:border-[#34294D]' : ''
+                                  }`}
+                                >
+                                  <Avatar
+                                    src={c.author.profilePhoto}
+                                    alt={c.author.fullName}
+                                    size="sm"
+                                    onClick={() => onOpenProfile(c.author.id)}
+                                  />
+                                  <div
+                                    className="flex-1 min-w-0 rounded-xl bg-[#FAF8FF] dark:bg-[#1B1529] px-3 py-2 space-y-1"
+                                    onDoubleClick={() => void handleToggleCrushCommentLike(post.id, c, true)}
+                                    onTouchEnd={() => handleCrushCommentTouchEnd(post.id, c)}
+                                  >
                                     <button
                                       type="button"
                                       onClick={() => onOpenProfile(c.author.id)}
-                                      className="text-xs font-bold text-[#111111] dark:text-white hover:underline truncate cursor-pointer"
+                                      className="text-xs font-bold text-[#111111] dark:text-white hover:underline truncate cursor-pointer block text-left"
                                     >
                                       {c.author.fullName}{' '}
-                                      <span className="font-medium text-[#6D28D9] dark:text-[#C4B5FD]">
+                                      <span className="font-medium text-[#7C3AED] dark:text-[#C4B5FD]">
                                         @{c.author.nickname}
                                       </span>
                                     </button>
-                                    <time className="text-[11px] text-[#5B4B75] dark:text-[#9D92B3] shrink-0">
-                                      {formatRelativeTime(c.createdAt)}
-                                    </time>
+                                    {editingCommentId === c.id && isMyComment ? (
+                                      <CommentInlineEditor
+                                        initialValue={c.content}
+                                        maxLength={1000}
+                                        saving={savingCommentId === c.id}
+                                        onSave={(next) => void handleSaveCrushCommentEdit(post.id, c.id, next)}
+                                        onCancel={() => setEditingCommentId(null)}
+                                      />
+                                    ) : (
+                                      <p className="text-xs text-[#111111] dark:text-white whitespace-pre-wrap break-words select-text">
+                                        {c.content}
+                                      </p>
+                                    )}
+                                    <CommentActionRow
+                                      createdAt={c.createdAt}
+                                      editedAt={c.editedAt}
+                                      likesCount={c.likesCount ?? 0}
+                                      likedByMe={Boolean(c.likedByMe)}
+                                      isMine={isMyComment}
+                                      likeBusy={Boolean(likingCommentIds[c.id])}
+                                      deleteBusy={deletingCommentId === c.id}
+                                      onToggleLike={() => void handleToggleCrushCommentLike(post.id, c)}
+                                      onReply={() => startReplyToCrushComment(post.id, c)}
+                                      onEdit={() => setEditingCommentId(c.id)}
+                                      onDelete={() => void handleDeleteCrushComment(post.id, c.id)}
+                                    />
                                   </div>
-                                  <p className="text-xs text-[#111111] dark:text-white mt-0.5 whitespace-pre-wrap break-words">
-                                    {c.content}
-                                  </p>
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {replyTargetByPost[post.id] && (
+                          <div className="flex items-center justify-between gap-2 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#F5F3FF] dark:bg-[#1C162B] px-3 py-1.5 text-xs">
+                            <span className="font-semibold text-[#7C3AED] dark:text-[#C4B5FD] truncate">
+                              Replying to @{replyTargetByPost[post.id]?.author.nickname}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setReplyTargetByPost((prev) => ({ ...prev, [post.id]: null }))}
+                              aria-label="Cancel reply"
+                              className="p-1 text-zinc-500 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+                            >
+                              <X size={13} />
+                            </button>
                           </div>
                         )}
 
@@ -1095,6 +1345,9 @@ export function CrushAnonymousPage({
                           className="flex items-center gap-2"
                         >
                           <input
+                            ref={(el) => {
+                              commentInputRefs.current[post.id] = el;
+                            }}
                             type="text"
                             maxLength={1000}
                             value={commentDrafts[post.id] || ''}
@@ -1104,8 +1357,12 @@ export function CrushAnonymousPage({
                                 [post.id]: e.target.value,
                               }))
                             }
-                            placeholder="Write a comment..."
-                            className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"
+                            placeholder={
+                              replyTargetByPost[post.id]
+                                ? `Reply to @${replyTargetByPost[post.id]?.author.nickname}...`
+                                : 'Write a comment...'
+                            }
+                            className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#7C3AED]"
                           />
                           <button
                             type="submit"
@@ -1113,7 +1370,7 @@ export function CrushAnonymousPage({
                               !(commentDrafts[post.id] || '').trim() || commentBusyId === post.id
                             }
                             aria-label="Send comment"
-                            className="min-w-[44px] min-h-[44px] rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-45 text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+                            className="min-w-[44px] min-h-[44px] rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-45 text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
                           >
                             <Send size={16} />
                           </button>

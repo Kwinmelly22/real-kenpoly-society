@@ -1610,7 +1610,7 @@ export function ArtistMeetPage({
                             <span
                               className={`px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 ${
                                 req.status === 'accepted'
-                                  ? 'bg-green-100 text-green-800 dark:bg-green-950/60 dark:text-green-300'
+                                  ? 'bg-[#EDE9FE] text-[#5B21B6] dark:bg-[#2E2347] dark:text-[#C4B5FD]'
                                   : req.status === 'declined'
                                     ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
                                     : 'bg-[#EDE9FE] text-[#5B21B6] dark:bg-[#2E2347] dark:text-[#C4B5FD]'
@@ -1641,7 +1641,7 @@ export function ArtistMeetPage({
                                 type="button"
                                 disabled={busy}
                                 onClick={() => void handleRespondCollabRequest(req.id, 'accept')}
-                                className="min-h-[40px] px-3 rounded-xl bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                className="min-h-[40px] px-3 rounded-xl bg-[#7C3AED] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                               >
                                 <Check size={14} />
                                 <span>{busy ? 'Please wait...' : 'Accept'}</span>
@@ -1658,7 +1658,7 @@ export function ArtistMeetPage({
                             </div>
                           ) : req.status === 'accepted' ? (
                             <div className="flex items-center justify-between gap-2 pt-1">
-                              <span className="text-xs font-bold text-green-700 dark:text-green-300">
+                              <span className="text-xs font-bold text-[#7C3AED] dark:text-[#A855F7]">
                                 You are now collaborators
                               </span>
                               <button
@@ -1720,7 +1720,7 @@ export function ArtistMeetPage({
                           <span
                             className={`px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 ${
                               req.status === 'accepted'
-                                ? 'bg-green-100 text-green-800 dark:bg-green-950/60 dark:text-green-300'
+                                ? 'bg-[#EDE9FE] text-[#5B21B6] dark:bg-[#2E2347] dark:text-[#C4B5FD]'
                                 : req.status === 'declined'
                                   ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
                                   : 'bg-[#EDE9FE] text-[#5B21B6] dark:bg-[#2E2347] dark:text-[#C4B5FD]'
@@ -1747,7 +1747,7 @@ export function ArtistMeetPage({
 
                         {req.status === 'accepted' && (
                           <div className="flex items-center justify-between gap-2 pt-1">
-                            <span className="text-xs font-bold text-green-700 dark:text-green-300">
+                            <span className="text-xs font-bold text-[#7C3AED] dark:text-[#A855F7]">
                               You are now collaborators
                             </span>
                             <button
@@ -1998,7 +1998,7 @@ export function ArtistMeetPage({
                               <span
                                 className={`px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 ${
                                   singer.availableForCollab
-                                    ? 'bg-green-100 text-green-800 dark:bg-green-950/50 dark:text-green-300'
+                                    ? 'bg-[#EDE9FE] text-[#5B21B6] dark:bg-[#2E2347] dark:text-[#C4B5FD]'
                                     : 'bg-zinc-100 text-zinc-600 dark:bg-[#231B36] dark:text-[#B8AECB]'
                                 }`}
                               >
@@ -2169,7 +2169,7 @@ export function ArtistMeetPage({
                               <button
                                 type="button"
                                 onClick={() => onOpenChat(singer.user)}
-                                className="min-h-[38px] px-1.5 rounded-xl bg-green-600 hover:bg-green-700 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                                className="min-h-[38px] px-1.5 rounded-xl bg-[#7C3AED] hover:bg-[#5B21B6] text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
                               >
                                 <Check size={12} />
                                 <span>Collabing</span>
@@ -2288,7 +2288,7 @@ export function ArtistMeetPage({
                     onClick={() => void handleToggleMyCollabAvailability()}
                     className={`mt-0.5 px-2 py-0.5 rounded text-xs font-extrabold cursor-pointer ${
                       selectedSinger.availableForCollab
-                        ? 'bg-green-100 text-green-800 dark:bg-green-950/60 dark:text-green-300'
+                        ? 'bg-[#EDE9FE] text-[#5B21B6] dark:bg-[#2E2347] dark:text-[#C4B5FD]'
                         : 'bg-zinc-200 text-zinc-700 dark:bg-[#2C2342] dark:text-zinc-300'
                     }`}
                   >
@@ -2298,7 +2298,7 @@ export function ArtistMeetPage({
                   <p
                     className={`text-xs font-extrabold mt-0.5 ${
                       selectedSinger.availableForCollab
-                        ? 'text-green-700 dark:text-green-300'
+                        ? 'text-[#7C3AED] dark:text-[#A855F7]'
                         : 'text-[#4B4458] dark:text-[#B8AECB]'
                     }`}
                   >
@@ -2368,7 +2368,7 @@ export function ArtistMeetPage({
                         setSelectedSinger(null);
                         onOpenChat(targetUser);
                       }}
-                      className="w-full sm:w-auto flex-1 min-h-[42px] px-4 rounded-xl bg-green-600 hover:bg-green-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="w-full sm:w-auto flex-1 min-h-[42px] px-4 rounded-xl bg-[#7C3AED] hover:bg-[#5B21B6] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                     >
                       <Check size={15} />
                       <span>Collaborators · Message</span>
@@ -2723,7 +2723,7 @@ export function ArtistMeetPage({
                 {sampleAudioFile && samplePreviewUrl && (
                   <div className="rounded-xl bg-white dark:bg-[#161221] border border-[#EDE9FE] dark:border-[#2C2342] p-2.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-xs font-bold text-green-700 dark:text-green-300 truncate">
+                      <p className="text-xs font-bold text-[#7C3AED] dark:text-[#A855F7] truncate">
                         Attached: {sampleAudioFile.name}
                       </p>
                       <button
@@ -2935,7 +2935,7 @@ export function ArtistMeetPage({
 
             {collabSentUser ? (
               <div className="space-y-4 py-2 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-green-100 text-green-700 flex items-center justify-center mx-auto">
+                <div className="w-12 h-12 rounded-2xl bg-[#EDE9FE] text-[#7C3AED] dark:bg-[#2E2347] dark:text-[#A855F7] flex items-center justify-center mx-auto">
                   <Check size={24} />
                 </div>
                 <p className="text-sm font-bold text-[#111111] dark:text-white">
@@ -3258,7 +3258,7 @@ export function ArtistMeetPage({
               {sampleModalFile && sampleModalPreviewUrl && (
                 <div className="rounded-xl bg-[#FAF8FF] dark:bg-[#1B1529] border border-[#EDE9FE] dark:border-[#2C2342] p-2.5 space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="text-xs font-bold text-green-700 dark:text-green-300 truncate">
+                    <p className="text-xs font-bold text-[#7C3AED] dark:text-[#A855F7] truncate">
                       Attached: {sampleModalFile.name}
                     </p>
                     <button

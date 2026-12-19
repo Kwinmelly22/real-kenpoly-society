@@ -566,7 +566,7 @@ export async function handleMarketplaceRoutes(
       .eq('id', itemId)
       .maybeSingle();
     if (!existing) return errorResponse('Marketplace item not found.', 404);
-    if (existing.seller_id !== auth.user.id && !auth.user.isOwner) {
+    if (existing.seller_id !== auth.user.id) {
       return errorResponse('Only the seller can delete this listing.', 403);
     }
 

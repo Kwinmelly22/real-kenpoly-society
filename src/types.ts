@@ -61,6 +61,9 @@ export interface PostComment {
   mediaUrls?: string[];
   durationSeconds?: number | null;
   replyTo?: PostCommentReplyPreview | null;
+  likesCount?: number;
+  likedByMe?: boolean;
+  editedAt?: number | null;
   createdAt: number;
   author: {
     id: string;
@@ -84,10 +87,15 @@ export interface Post {
   editedAt?: number | null;
   isPinned?: boolean;
   pinnedAt?: number | null;
+  isSponsored?: boolean;
   createdAt: number;
   likesCount: number;
   likedByMe: boolean;
   commentsCount: number;
+  sharesCount?: number;
+  bookmarksCount?: number;
+  bookmarkedByMe?: boolean;
+  isFollowingAuthor?: boolean;
   comments: PostComment[];
   author: {
     id: string;
@@ -123,6 +131,19 @@ export interface MessageReplyPreview {
   content: string;
 }
 
+export interface StatusReplyPreview {
+  statusId: string;
+  statusAuthorId: string;
+  statusAuthorName: string;
+  mediaType: 'photo' | 'video';
+  mediaUrl: string;
+  caption: string;
+  statusCreatedAt: number;
+  replyKind?: 'text' | 'emoji' | 'sticker' | 'photo';
+  stickerEmoji?: string | null;
+  stickerLabel?: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   senderId: string;
@@ -133,6 +154,7 @@ export interface ChatMessage {
   mediaUrls?: string[];
   durationSeconds: number | null;
   callMeta?: CallMessageMeta | null;
+  statusReply?: StatusReplyPreview | null;
   marketItemId?: string | null;
   isRead?: boolean;
   editedAt?: number | null;
@@ -251,6 +273,11 @@ export interface EventComment {
   eventId: string;
   userId: string;
   content: string;
+  likesCount?: number;
+  likedByMe?: boolean;
+  editedAt?: number | null;
+  replyToId?: string | null;
+  replyToNickname?: string | null;
   createdAt: number;
   author: UserSummary;
 }
@@ -280,6 +307,11 @@ export interface RealGistComment {
   postId: string;
   userId: string;
   content: string;
+  likesCount?: number;
+  likedByMe?: boolean;
+  editedAt?: number | null;
+  replyToId?: string | null;
+  replyToNickname?: string | null;
   createdAt: number;
   author: UserSummary;
 }
@@ -387,6 +419,11 @@ export interface ArtistPostComment {
   postId: string;
   userId: string;
   content: string;
+  likesCount?: number;
+  likedByMe?: boolean;
+  editedAt?: number | null;
+  replyToId?: string | null;
+  replyToNickname?: string | null;
   createdAt: number;
   author: UserSummary;
 }
@@ -622,6 +659,11 @@ export interface CrushComment {
   postId: string;
   userId: string;
   content: string;
+  likesCount?: number;
+  likedByMe?: boolean;
+  editedAt?: number | null;
+  replyToId?: string | null;
+  replyToNickname?: string | null;
   createdAt: number;
   author: UserSummary;
 }
@@ -720,6 +762,10 @@ export interface UserStatusItem {
   expiresAt: number;
   viewedByMe: boolean;
   viewsCount: number;
+  isReshared?: boolean;
+  resharedFromName?: string | null;
+  likedByMe?: boolean;
+  likesCount?: number;
 }
 
 export interface UserStatusGroup {
@@ -766,3 +812,4 @@ export interface NotificationItem {
   createdAt: number;
   actor: UserSummary | null;
 }
+

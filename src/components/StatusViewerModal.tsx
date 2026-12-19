@@ -3,11 +3,26 @@ import {
   useEffect,
   useRef,
   useState,
-  type PointerEvent as ReactPointerEvent,
+  type ChangeEvent,
+  type FormEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { ChevronUp, Eye, Trash2, Volume2, VolumeX, X } from 'lucide-react';
-import type { StatusViewer, UserStatusGroup } from '../types';
+import {
+  ChevronUp,
+  Eye,
+  Heart,
+  ImagePlus,
+  Repeat2,
+  Send,
+  Share2,
+  Smile,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import type { StatusReplyPreview, StatusViewer, UserStatusGroup, UserSummary } from '../types';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
@@ -23,10 +38,24 @@ interface StatusViewerModalProps {
   onStatusViewed: (statusId: string) => void;
   onStatusDeleted: (statusId: string) => void;
   onOpenProfile: (userId: string) => void;
+  onReplySentOpenChat?: (partner: UserSummary) => void;
+  onStatusReshared?: () => void;
+  onToast?: (msg: string) => void;
 }
 
 const PHOTO_DURATION_MS = 5000;
 const FALLBACK_VIDEO_DURATION_MS = 15000;
+
+const QUICK_EMOJIS = ['😂', '🔥', '❤️', '😍', '👏', '🙌', '💯', '😮'];
+
+const CAMPUS_STICKERS: Array<{ id: string; emoji: string; label: string }> = [
+  { id: 'stk-fire', emoji: '🔥', label: 'Fire Vibe' },
+  { id: 'stk-laugh', emoji: '😂', label: 'Too Funny' },
+  { id: 'stk-love', emoji: '💜', label: 'Pure Love' },
+  { id: 'stk-star', emoji: '⭐', label: 'Iconic' },
+  { id: 'stk-clap', emoji: '👏', label: 'Respect' },
+  { id: 'stk-crown', emoji: '👑', label: 'Legend' },
+];
 
 function computeInitialIndices(groups: UserStatusGroup[], initialUserId: string) {
   const foundIdx = groups.findIndex((g) => g.user.id === initialUserId);
@@ -41,6 +70,12 @@ function computeInitialIndices(groups: UserStatusGroup[], initialUserId: string)
   };
 }
 
+function isPureEmojiMessage(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 12) return false;
+  return !/[a-zA-Z0-9]/.test(trimmed);
+}
+
 export function StatusViewerModal({
   groups,
   initialUserId,
@@ -50,6 +85,9 @@ export function StatusViewerModal({
   onStatusViewed,
   onStatusDeleted,
   onOpenProfile,
+  onReplySentOpenChat,
+  onStatusReshared,
+  onToast,
 }: StatusViewerModalProps) {
   const initialPos = computeInitialIndices(groups, initialUserId);
   const [groupIndex, setGroupIndex] = useState(initialPos.groupIndex);
@@ -61,6 +99,18 @@ export function StatusViewerModal({
   const [deleteError, setDeleteError] = useState('');
   const [videoDurationMs, setVideoDurationMs] = useState(FALLBACK_VIDEO_DURATION_MS);
 
+  // Reply, Like, Sticker, Photo & Reshare state
+  const [replyText, setReplyText] = useState('');
+  const [replyFocused, setReplyFocused] = useState(false);
+  const [sendingReply, setSendingReply] = useState(false);
+  const [showPicker, setShowPicker] = useState(false);
+  const [likedMap, setLikedMap] = useState<Record<string, { liked: boolean; count: number }>>({});
+  const [reshareSheetOpen, setReshareSheetOpen] = useState(false);
+  const [resharing, setResharing] = useState(false);
+  const [forwardOpen, setForwardOpen] = useState(false);
+  const [forwardTargets, setForwardTargets] = useState<UserSummary[]>([]);
+  const [forwardLoading, setForwardLoading] = useState(false);
+
   // Creator-only Viewers sheet state
   const [showViewers, setShowViewers] = useState(false);
   const [viewers, setViewers] = useState<StatusViewer[]>([]);
@@ -71,8 +121,10 @@ export function StatusViewerModal({
   const [viewersError, setViewersError] = useState('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const viewedSetRef = useRef<Set<string>>(new Set());
   const holdTimerRef = useRef<number | null>(null);
+  const longPressSheetTimerRef = useRef<number | null>(null);
   const wasHeldRef = useRef(false);
   const closedRef = useRef(false);
   const progressRef = useRef(0);
@@ -97,6 +149,10 @@ export function StatusViewerModal({
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
+    if (longPressSheetTimerRef.current) {
+      window.clearTimeout(longPressSheetTimerRef.current);
+      longPressSheetTimerRef.current = null;
+    }
     stopAndResetVideo();
     setFeedVideosSuspended(false);
     onClose();
@@ -105,10 +161,8 @@ export function StatusViewerModal({
   useEffect(() => {
     setFeedVideosSuspended(true);
     return () => {
-      if (holdTimerRef.current) {
-        window.clearTimeout(holdTimerRef.current);
-        holdTimerRef.current = null;
-      }
+      if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+      if (longPressSheetTimerRef.current) window.clearTimeout(longPressSheetTimerRef.current);
       stopAndResetVideo();
       setFeedVideosSuspended(false);
     };
@@ -121,15 +175,19 @@ export function StatusViewerModal({
       : null;
 
   const isStatusCreator = Boolean(currentItem && currentItem.userId === currentUserId);
-  const effectivelyPaused = paused || showViewers;
+  const effectivelyPaused =
+    paused || showViewers || replyFocused || showPicker || reshareSheetOpen || forwardOpen || sendingReply;
 
-  // Reset viewer list when changing status slide
   useEffect(() => {
     setShowViewers(false);
+    setShowPicker(false);
+    setReshareSheetOpen(false);
+    setForwardOpen(false);
     setViewers([]);
     setViewersHasMore(false);
     setViewersError('');
     setDeleteError('');
+    setReplyText('');
     if (currentItem) {
       setViewersTotal(currentItem.viewsCount);
     }
@@ -174,12 +232,9 @@ export function StatusViewerModal({
       return;
     }
     setProgress(0);
-    if (videoRef.current) {
-      videoRef.current.currentTime = 0;
-    }
+    if (videoRef.current) videoRef.current.currentTime = 0;
   }, [itemIndex, groupIndex, groups, stopAndResetVideo]);
 
-  // Record view (creator is excluded both client-side and server-side)
   useEffect(() => {
     if (!currentItem) return;
     if (currentItem.userId !== currentUserId && !viewedSetRef.current.has(currentItem.id)) {
@@ -196,10 +251,8 @@ export function StatusViewerModal({
     }
   }, [currentItem, currentUserId, token, onStatusViewed]);
 
-  // Smooth progress timer for photos; video drives via timeupdate / ended
   useEffect(() => {
     if (!currentItem || effectivelyPaused) return;
-
     if (currentItem.mediaType === 'photo') {
       const startedAt = performance.now() - (progressRef.current / 100) * PHOTO_DURATION_MS;
       let rafId = 0;
@@ -216,11 +269,9 @@ export function StatusViewerModal({
       rafId = window.requestAnimationFrame(tick);
       return () => window.cancelAnimationFrame(rafId);
     }
-
     return undefined;
   }, [currentItem, effectivelyPaused, goNext]);
 
-  // Sync video playback cleanly with pause/mute
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid || !currentItem || currentItem.mediaType !== 'video') return;
@@ -238,32 +289,28 @@ export function StatusViewerModal({
     }
   }, [effectivelyPaused, muted, currentItem]);
 
-  // Keyboard navigation
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
-        if (showViewers) {
-          setShowViewers(false);
-        } else {
-          handleClose();
-        }
-      } else if (!showViewers && e.key === 'ArrowRight') {
+        if (forwardOpen) setForwardOpen(false);
+        else if (reshareSheetOpen) setReshareSheetOpen(false);
+        else if (showViewers) setShowViewers(false);
+        else if (showPicker) setShowPicker(false);
+        else handleClose();
+      } else if (!effectivelyPaused && e.key === 'ArrowRight') {
         goNext();
-      } else if (!showViewers && e.key === 'ArrowLeft') {
+      } else if (!effectivelyPaused && e.key === 'ArrowLeft') {
         goPrev();
       }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleClose, goNext, goPrev, showViewers]);
+  }, [handleClose, goNext, goPrev, showViewers, showPicker, reshareSheetOpen, forwardOpen, effectivelyPaused]);
 
   const loadViewers = useCallback(
     async (statusId: string, offset: number, append: boolean) => {
-      if (append) {
-        setViewersLoadingMore(true);
-      } else {
-        setViewersLoading(true);
-      }
+      if (append) setViewersLoadingMore(true);
+      else setViewersLoading(true);
       setViewersError('');
       try {
         const res = await fetchWithTimeout(
@@ -287,9 +334,7 @@ export function StatusViewerModal({
           const seen = new Set(prev.map((v) => v.id));
           return [...prev, ...incoming.filter((v) => !seen.has(v.id))];
         });
-        if (typeof data.totalViews === 'number') {
-          setViewersTotal(data.totalViews);
-        }
+        if (typeof data.totalViews === 'number') setViewersTotal(data.totalViews);
         setViewersHasMore(Boolean(data.hasMore));
       } catch {
         setViewersError(
@@ -305,8 +350,202 @@ export function StatusViewerModal({
 
   if (!currentGroup || !currentItem) return null;
 
-  // Strictly ONLY the status creator can delete their own status (no owner override)
   const canDelete = currentItem.userId === currentUserId;
+  const localLike = likedMap[currentItem.id];
+  const isLiked = localLike ? localLike.liked : Boolean(currentItem.likedByMe);
+  const likesCount = localLike ? localLike.count : currentItem.likesCount || 0;
+
+  function buildStatusReplyMeta(
+    replyKind: StatusReplyPreview['replyKind'],
+    stickerEmoji?: string | null,
+    stickerLabel?: string | null,
+  ): StatusReplyPreview {
+    return {
+      statusId: currentItem!.id,
+      statusAuthorId: currentGroup!.user.id,
+      statusAuthorName: currentGroup!.user.fullName,
+      mediaType: currentItem!.mediaType,
+      mediaUrl: currentItem!.mediaUrl,
+      caption: currentItem!.caption,
+      statusCreatedAt: currentItem!.createdAt,
+      replyKind,
+      stickerEmoji: stickerEmoji ?? null,
+      stickerLabel: stickerLabel ?? null,
+    };
+  }
+
+  async function sendStatusReplyPayload(
+    targetPartner: UserSummary,
+    payload: {
+      text?: string;
+      replyKind: StatusReplyPreview['replyKind'];
+      stickerEmoji?: string;
+      stickerLabel?: string;
+      photoFile?: File;
+    },
+  ) {
+    if (sendingReply || !currentItem || !currentGroup) return;
+    setSendingReply(true);
+    try {
+      const statusReply = buildStatusReplyMeta(
+        payload.replyKind,
+        payload.stickerEmoji,
+        payload.stickerLabel,
+      );
+      let res: Response;
+      if (payload.photoFile) {
+        const fd = new FormData();
+        fd.append('type', 'photo');
+        fd.append('content', payload.text?.trim() || '');
+        fd.append('statusReply', JSON.stringify(statusReply));
+        fd.append('media', payload.photoFile);
+        res = await fetchWithTimeout(
+          `/api/messages/dm/${encodeURIComponent(targetPartner.id)}`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+            body: fd,
+          },
+          25000,
+        );
+      } else {
+        res = await fetchWithTimeout(
+          `/api/messages/dm/${encodeURIComponent(targetPartner.id)}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              type: 'text',
+              content: payload.text || payload.stickerEmoji || '',
+              statusReply,
+            }),
+          },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+      }
+      if (!res.ok) {
+        onToast?.('Could not send reply.');
+        return;
+      }
+      onToast?.(
+        payload.replyKind === 'sticker'
+          ? `Sent sticker to ${targetPartner.fullName}`
+          : `Replied to ${targetPartner.fullName}`,
+      );
+      handleClose();
+      onReplySentOpenChat?.(targetPartner);
+    } catch {
+      onToast?.('Network error sending reply.');
+    } finally {
+      setSendingReply(false);
+    }
+  }
+
+  function handleSubmitReply(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = replyText.trim();
+    if (!trimmed || !currentGroup) return;
+    const replyKind: StatusReplyPreview['replyKind'] = isPureEmojiMessage(trimmed) ? 'emoji' : 'text';
+    void sendStatusReplyPayload(currentGroup.user, { text: trimmed, replyKind });
+  }
+
+  function handlePhotoSelected(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !currentGroup) return;
+    void sendStatusReplyPayload(currentGroup.user, {
+      text: replyText.trim(),
+      replyKind: 'photo',
+      photoFile: file,
+    });
+  }
+
+  async function handleToggleLike(e: ReactMouseEvent) {
+    e.stopPropagation();
+    if (!currentItem) return;
+    const nextLiked = !isLiked;
+    const nextCount = Math.max(0, likesCount + (nextLiked ? 1 : -1));
+    setLikedMap((prev) => ({
+      ...prev,
+      [currentItem.id]: { liked: nextLiked, count: nextCount },
+    }));
+    try {
+      const res = await fetchWithTimeout(
+        `/api/statuses/${encodeURIComponent(currentItem.id)}/like`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = (await res.json().catch(() => ({}))) as { likedByMe?: boolean; likesCount?: number };
+      if (res.ok && typeof data.likedByMe === 'boolean') {
+        setLikedMap((prev) => ({
+          ...prev,
+          [currentItem.id]: { liked: data.likedByMe!, count: data.likesCount ?? nextCount },
+        }));
+      }
+    } catch {
+      // keep optimistic
+    }
+  }
+
+  async function handleReshareToMyStatus() {
+    if (resharing || !currentItem) return;
+    setResharing(true);
+    try {
+      const res = await fetchWithTimeout(
+        '/api/statuses',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ reshareStatusId: currentItem.id }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (!res.ok) {
+        onToast?.('Could not reshare status.');
+        return;
+      }
+      setReshareSheetOpen(false);
+      onStatusReshared?.();
+      onToast?.('Reshared to My Status!');
+    } catch {
+      onToast?.('Network error resharing status.');
+    } finally {
+      setResharing(false);
+    }
+  }
+
+  async function handleOpenForwardList() {
+    setReshareSheetOpen(false);
+    setForwardOpen(true);
+    setForwardLoading(true);
+    try {
+      const res = await fetchWithTimeout(
+        '/api/messages/threads?limit=25&offset=0',
+        { headers: { Authorization: `Bearer ${token}` } },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        threads?: Array<{ user: UserSummary }>;
+      };
+      const users = (Array.isArray(data.threads) ? data.threads : [])
+        .map((t) => t.user)
+        .filter((u) => u && u.id !== currentUserId);
+      setForwardTargets(users);
+    } catch {
+      setForwardTargets([]);
+    } finally {
+      setForwardLoading(false);
+    }
+  }
 
   function handleOpenViewers(e: ReactMouseEvent) {
     e.stopPropagation();
@@ -331,11 +570,9 @@ export function StatusViewerModal({
         DEFAULT_FETCH_TIMEOUT_MS,
       );
       if (res.ok) {
-        const deletedId = currentItem.id;
-        onStatusDeleted(deletedId);
-        if (currentGroup.items.length <= 1 && groups.length <= 1) {
-          handleClose();
-        } else if (itemIndex + 1 < currentGroup.items.length) {
+        onStatusDeleted(currentItem.id);
+        if (currentGroup.items.length <= 1 && groups.length <= 1) handleClose();
+        else if (itemIndex + 1 < currentGroup.items.length) {
           setProgress(0);
           setPaused(false);
         } else {
@@ -355,21 +592,33 @@ export function StatusViewerModal({
   }
 
   function handlePointerDown() {
-    if (showViewers) return;
+    if (effectivelyPaused) return;
     wasHeldRef.current = false;
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+    if (longPressSheetTimerRef.current) window.clearTimeout(longPressSheetTimerRef.current);
     holdTimerRef.current = window.setTimeout(() => {
       wasHeldRef.current = true;
       setPaused(true);
     }, 180);
+    if (!isStatusCreator) {
+      longPressSheetTimerRef.current = window.setTimeout(() => {
+        wasHeldRef.current = true;
+        setPaused(false);
+        setReshareSheetOpen(true);
+      }, 650);
+    }
   }
 
   function handlePointerUp(e: ReactPointerEvent<HTMLDivElement>) {
-    if (showViewers) return;
     if (holdTimerRef.current) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
+    if (longPressSheetTimerRef.current) {
+      window.clearTimeout(longPressSheetTimerRef.current);
+      longPressSheetTimerRef.current = null;
+    }
+    if (reshareSheetOpen || forwardOpen || showViewers || replyFocused || showPicker) return;
     if (wasHeldRef.current) {
       wasHeldRef.current = false;
       setPaused(false);
@@ -377,18 +626,13 @@ export function StatusViewerModal({
     }
     const rect = e.currentTarget.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
-    if (clickX < rect.width * 0.34) {
-      goPrev();
-    } else {
-      goNext();
-    }
+    if (clickX < rect.width * 0.34) goPrev();
+    else goNext();
   }
 
   function handlePointerCancel() {
-    if (holdTimerRef.current) {
-      window.clearTimeout(holdTimerRef.current);
-      holdTimerRef.current = null;
-    }
+    if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+    if (longPressSheetTimerRef.current) window.clearTimeout(longPressSheetTimerRef.current);
     wasHeldRef.current = false;
     setPaused(false);
   }
@@ -396,24 +640,22 @@ export function StatusViewerModal({
   return (
     <div
       onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          handleClose();
-        }
+        if (e.target === e.currentTarget) handleClose();
       }}
-      className="fixed inset-0 z-50 bg-black/95 flex flex-col items-center justify-center select-none"
+      className="fixed inset-0 z-50 bg-[#0B0B0F] flex flex-col items-center justify-center select-none"
       role="dialog"
       aria-modal="true"
       aria-label={`${currentGroup.user.fullName}'s Status`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="relative w-full max-w-xl h-full sm:h-[92vh] sm:rounded-3xl overflow-hidden bg-black flex flex-col"
+        className="relative w-full max-w-xl h-full sm:h-[94vh] sm:rounded-3xl overflow-hidden bg-[#0B0B0F] flex flex-col border-0 sm:border sm:border-[#24242B]"
       >
         {/* Top Progress Bars + Author Header */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onPointerUp={(e) => e.stopPropagation()}
-          className="absolute inset-x-0 top-0 z-30 bg-gradient-to-b from-black/80 via-black/45 to-transparent pt-3 pb-6 px-3 sm:px-5 space-y-3"
+          className="absolute inset-x-0 top-0 z-30 bg-gradient-to-b from-[#0B0B0F]/95 via-[#0B0B0F]/60 to-transparent pt-3 pb-6 px-3 sm:px-5 space-y-3"
         >
           {/* Progress Segments */}
           <div className="flex items-center gap-1.5 w-full">
@@ -423,19 +665,16 @@ export function StatusViewerModal({
               return (
                 <div
                   key={item.id}
-                  className="flex-1 h-[3px] rounded-full bg-white/30 overflow-hidden"
+                  className="flex-1 h-[3px] rounded-full bg-white/25 overflow-hidden"
                 >
-                  <div
-                    className="h-full bg-white transition-none"
-                    style={{ width: `${fillPct}%` }}
-                  />
+                  <div className="h-full bg-[#A855F7] transition-none" style={{ width: `${fillPct}%` }} />
                 </div>
               );
             })}
           </div>
 
-          {/* Author Row & Action Buttons */}
-          <div className="flex items-center justify-between gap-3 w-full">
+          {/* Author Row with bright Purple Ring */}
+          <div className="flex items-center justify-between gap-2.5 w-full">
             <button
               type="button"
               onClick={(e) => {
@@ -450,44 +689,46 @@ export function StatusViewerModal({
                 src={currentGroup.user.profilePhoto}
                 alt={currentGroup.user.fullName}
                 size="sm"
+                statusRing={currentGroup.hasUnviewed ? 'unviewed' : 'viewed'}
               />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-sm font-semibold text-white truncate">
+                  <span className="text-sm font-bold text-white truncate">
                     {currentGroup.user.fullName}
                   </span>
-                  <span className="text-xs text-white/70 shrink-0">
+                  <span className="text-xs text-white/70 shrink-0 tabular-nums">
                     {formatRelativeTime(currentItem.createdAt)}
                   </span>
                 </div>
-                <p className="text-[11px] text-white/75 truncate">
-                  @{currentGroup.user.nickname}
+                <p className="text-[11px] text-[#A855F7] truncate inline-flex items-center gap-1">
+                  {currentItem.isReshared ? (
+                    <>
+                      <Repeat2 size={11} />
+                      <span>
+                        Reshared{currentItem.resharedFromName ? ` from ${currentItem.resharedFromName}` : ''}
+                      </span>
+                    </>
+                  ) : (
+                    <span>@{currentGroup.user.nickname}</span>
+                  )}
                 </p>
               </div>
             </button>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {isStatusCreator ? (
+              {isStatusCreator && (
                 <button
                   type="button"
                   onClick={handleOpenViewers}
                   aria-label={`Viewed by ${viewersTotal}`}
-                  className="min-h-[38px] px-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-semibold inline-flex items-center gap-1.5 tabular-nums cursor-pointer"
+                  className="min-h-[38px] px-2.5 rounded-full bg-[#1F1F23] hover:bg-[#2A2A30] text-white text-xs font-semibold inline-flex items-center gap-1.5 tabular-nums cursor-pointer"
                 >
                   <Eye size={15} />
                   <span>{viewersTotal}</span>
                 </button>
-              ) : (
-                <span
-                  aria-label={`${currentItem.viewsCount} views`}
-                  className="min-h-[34px] px-2.5 rounded-full bg-white/10 text-white/85 text-xs font-medium inline-flex items-center gap-1 tabular-nums"
-                >
-                  <Eye size={13} />
-                  <span>{currentItem.viewsCount}</span>
-                </span>
               )}
 
-              {currentItem.mediaType === 'video' && (
+              {!isStatusCreator && currentItem.mediaType === 'video' && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -495,7 +736,7 @@ export function StatusViewerModal({
                     setMuted((m) => !m);
                   }}
                   aria-label={muted ? 'Unmute status video' : 'Mute status video'}
-                  className="min-w-[38px] min-h-[38px] rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+                  className="min-w-[38px] min-h-[38px] rounded-full bg-[#1F1F23] hover:bg-[#2A2A30] text-white flex items-center justify-center cursor-pointer"
                 >
                   {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
                 </button>
@@ -507,7 +748,7 @@ export function StatusViewerModal({
                   onClick={handleDeleteCurrent}
                   disabled={deleting}
                   aria-label="Delete status"
-                  className="min-w-[38px] min-h-[38px] rounded-full bg-white/15 hover:bg-red-600/80 text-white flex items-center justify-center cursor-pointer"
+                  className="min-w-[38px] min-h-[38px] rounded-full bg-[#1F1F23] hover:bg-red-600/80 text-white flex items-center justify-center cursor-pointer"
                 >
                   <Trash2 size={17} />
                 </button>
@@ -520,7 +761,7 @@ export function StatusViewerModal({
                   handleClose();
                 }}
                 aria-label="Close status viewer"
-                className="min-w-[40px] min-h-[40px] rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+                className="min-w-[40px] min-h-[40px] rounded-full bg-[#1F1F23] hover:bg-[#2A2A30] text-white flex items-center justify-center cursor-pointer"
               >
                 <X size={21} />
               </button>
@@ -534,12 +775,16 @@ export function StatusViewerModal({
           )}
         </div>
 
-        {/* Main Media Area (Tap left = Back, Tap right = Next, Hold = Pause) */}
+        {/* Main Media Area (Tap left = Prev, Tap right = Next, Long-press = Reshare Sheet) */}
         <div
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerCancel}
-          className="flex-1 relative flex items-center justify-center overflow-hidden w-full cursor-pointer touch-manipulation"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            if (!isStatusCreator) setReshareSheetOpen(true);
+          }}
+          className="flex-1 relative flex items-center justify-center overflow-hidden w-full cursor-pointer touch-manipulation bg-[#0B0B0F]"
         >
           {currentItem.mediaType === 'photo' ? (
             <img
@@ -559,9 +804,7 @@ export function StatusViewerModal({
               muted={muted}
               onLoadedMetadata={(e) => {
                 const dur = e.currentTarget.duration;
-                if (Number.isFinite(dur) && dur > 0) {
-                  setVideoDurationMs(dur * 1000);
-                }
+                if (Number.isFinite(dur) && dur > 0) setVideoDurationMs(dur * 1000);
               }}
               onTimeUpdate={(e) => {
                 const vid = e.currentTarget;
@@ -569,9 +812,7 @@ export function StatusViewerModal({
                   Number.isFinite(vid.duration) && vid.duration > 0
                     ? vid.duration * 1000
                     : videoDurationMs;
-                if (durMs > 0) {
-                  setProgress(Math.min(100, ((vid.currentTime * 1000) / durMs) * 100));
-                }
+                if (durMs > 0) setProgress(Math.min(100, ((vid.currentTime * 1000) / durMs) * 100));
               }}
               onEnded={goNext}
               className="w-full h-full object-contain"
@@ -580,41 +821,280 @@ export function StatusViewerModal({
 
           {/* Caption Overlay */}
           {currentItem.caption && (
-            <div className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-5 pt-10 pb-14 text-center pointer-events-none">
+            <div className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-[#0B0B0F]/95 via-[#0B0B0F]/60 to-transparent px-5 pt-10 pb-4 text-center pointer-events-none">
               <p className="text-sm sm:text-base font-medium text-white leading-relaxed drop-shadow-sm">
                 {currentItem.caption}
               </p>
             </div>
           )}
+        </div>
 
-          {/* Creator-only Bottom Pill to Open Viewers */}
-          {isStatusCreator && !showViewers && (
-            <button
-              type="button"
-              onPointerDown={(e) => e.stopPropagation()}
-              onPointerUp={(e) => e.stopPropagation()}
-              onClick={handleOpenViewers}
-              className="absolute bottom-3.5 left-1/2 -translate-x-1/2 z-30 min-h-[38px] px-4 rounded-full bg-black/65 hover:bg-black/80 border border-white/20 text-white text-xs font-semibold inline-flex items-center gap-1.5 backdrop-blur-xs cursor-pointer"
-            >
-              <ChevronUp size={15} />
-              <Eye size={14} />
-              <span className="tabular-nums">Viewed by {viewersTotal}</span>
-            </button>
+        {/* Bottom Dock: WhatsApp-style Reply + Like + Sticker + Reshare */}
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          className="bg-[#0B0B0F] border-t border-[#1F1F23] px-3 pt-2.5 pb-3 pb-safe space-y-2.5 shrink-0 z-30"
+        >
+          {/* Action Quick Row: My Status = Viewed by only; Others = Like + Reshare */}
+          <div className="flex items-center justify-between gap-2 px-1">
+            {isStatusCreator ? (
+              <div className="w-full flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={handleOpenViewers}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-[#1F1F23] hover:bg-[#2A2A30] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ChevronUp size={15} />
+                  <Eye size={14} className="text-[#A855F7]" />
+                  <span className="tabular-nums">Viewed by {viewersTotal}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteCurrent}
+                  disabled={deleting}
+                  aria-label="Delete status"
+                  className="min-h-[38px] px-3 rounded-xl bg-[#1F1F23] hover:bg-red-600/80 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 size={14} />
+                  <span>Delete</span>
+                </button>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => void handleToggleLike(e)}
+                  className={`min-h-[36px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    isLiked
+                      ? 'bg-[#7C3AED] text-white'
+                      : 'bg-[#1F1F23] text-zinc-200 hover:bg-[#2A2A30]'
+                  }`}
+                >
+                  <Heart size={15} fill={isLiked ? '#FFFFFF' : 'none'} />
+                  <span>{isLiked ? 'Liked' : 'Like'}</span>
+                  {likesCount > 0 && <span className="tabular-nums">{likesCount}</span>}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setReshareSheetOpen(true)}
+                  className="min-h-[36px] px-3 rounded-xl bg-[#1F1F23] hover:bg-[#2A2A30] text-[#A855F7] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Repeat2 size={15} />
+                  <span>Reshare</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Emoji & Sticker Quick Picker */}
+          {showPicker && !isStatusCreator && (
+            <div className="rounded-2xl bg-[#1F1F23] border border-[#2A2A30] p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-1 overflow-x-auto no-scrollbar">
+                {QUICK_EMOJIS.map((em) => (
+                  <button
+                    key={em}
+                    type="button"
+                    disabled={sendingReply}
+                    onClick={() =>
+                      void sendStatusReplyPayload(currentGroup.user, {
+                        text: em,
+                        replyKind: 'emoji',
+                      })
+                    }
+                    className="w-10 h-10 rounded-xl hover:bg-[#2A2A30] text-xl flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    {em}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {CAMPUS_STICKERS.map((stk) => (
+                  <button
+                    key={stk.id}
+                    type="button"
+                    disabled={sendingReply}
+                    onClick={() =>
+                      void sendStatusReplyPayload(currentGroup.user, {
+                        text: stk.emoji,
+                        replyKind: 'sticker',
+                        stickerEmoji: stk.emoji,
+                        stickerLabel: stk.label,
+                      })
+                    }
+                    className="rounded-xl bg-[#2A2A30] hover:bg-[#7C3AED] p-2.5 flex flex-col items-center gap-1 transition-colors cursor-pointer"
+                  >
+                    <span className="text-2xl">{stk.emoji}</span>
+                    <span className="text-[10px] font-bold text-white/90 truncate">{stk.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Reply Composer (Hidden on own status) */}
+          {!isStatusCreator && (
+            <form onSubmit={handleSubmitReply} className="flex items-center gap-2">
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={handlePhotoSelected}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPicker((p) => !p)}
+                aria-label="Emoji and stickers"
+                className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center shrink-0 cursor-pointer ${
+                  showPicker ? 'bg-[#7C3AED] text-white' : 'bg-[#1F1F23] text-[#A855F7]'
+                }`}
+              >
+                <Smile size={20} />
+              </button>
+              <button
+                type="button"
+                onClick={() => photoInputRef.current?.click()}
+                aria-label="Reply with photo"
+                className="min-w-[44px] min-h-[44px] rounded-full bg-[#1F1F23] text-[#A855F7] flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <ImagePlus size={19} />
+              </button>
+
+              <input
+                type="text"
+                value={replyText}
+                onFocus={() => setReplyFocused(true)}
+                onBlur={() => setReplyFocused(false)}
+                onChange={(e) => setReplyText(e.target.value)}
+                placeholder={`Reply to ${currentGroup.user.fullName}...`}
+                className="flex-1 min-w-0 min-h-[44px] px-4 rounded-full bg-[#1F1F23] border border-[#2A2A30] text-white placeholder:text-zinc-400 focus:outline-none focus:border-[#A855F7]"
+              />
+
+              <button
+                type="button"
+                onClick={(e) => void handleToggleLike(e)}
+                aria-label="Like status"
+                className="min-w-[44px] min-h-[44px] rounded-full bg-[#1F1F23] text-[#A855F7] flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <Heart size={20} fill={isLiked ? '#A855F7' : 'none'} />
+              </button>
+
+              <button
+                type="submit"
+                disabled={sendingReply || !replyText.trim()}
+                aria-label="Send reply"
+                className="min-w-[44px] min-h-[44px] rounded-full bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-40 text-white flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <Send size={18} />
+              </button>
+            </form>
           )}
         </div>
+
+        {/* Reshare Bottom Sheet (Only for other people's statuses) */}
+        {reshareSheetOpen && !isStatusCreator && (
+          <div
+            onClick={() => setReshareSheetOpen(false)}
+            className="absolute inset-0 z-40 bg-black/65 flex items-end"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full bg-[#1F1F23] border-t border-[#2A2A30] rounded-t-3xl p-4 space-y-2"
+            >
+              <div className="w-10 h-1 rounded-full bg-zinc-600 mx-auto mb-2" />
+              <button
+                type="button"
+                disabled={resharing}
+                onClick={() => void handleReshareToMyStatus()}
+                className="w-full min-h-[52px] px-4 rounded-2xl bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Repeat2 size={18} />
+                <span>{resharing ? 'Resharing...' : 'Reshare to My Status'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenForwardList()}
+                className="w-full min-h-[52px] px-4 rounded-2xl bg-[#2A2A30] hover:bg-[#34343C] text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Share2 size={18} className="text-[#A855F7]" />
+                <span>Forward to Chat</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setReshareSheetOpen(false)}
+                className="w-full min-h-[44px] rounded-xl text-zinc-400 text-sm font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Forward to Chat Sheet */}
+        {forwardOpen && (
+          <div
+            onClick={() => setForwardOpen(false)}
+            className="absolute inset-0 z-40 bg-black/65 flex items-end"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full bg-[#1F1F23] border-t border-[#2A2A30] rounded-t-3xl max-h-[68%] flex flex-col"
+            >
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#2A2A30]">
+                <h2 className="text-sm font-bold text-white">Forward Status to Chat</h2>
+                <button
+                  type="button"
+                  onClick={() => setForwardOpen(false)}
+                  aria-label="Close forward sheet"
+                  className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-zinc-300 cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <div className="overflow-y-auto p-3 space-y-1.5">
+                {forwardLoading ? (
+                  <p className="py-8 text-center text-xs text-zinc-400">Loading chats...</p>
+                ) : forwardTargets.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-zinc-400">No recent chats found.</p>
+                ) : (
+                  forwardTargets.map((target) => (
+                    <button
+                      key={target.id}
+                      type="button"
+                      disabled={sendingReply}
+                      onClick={() =>
+                        void sendStatusReplyPayload(target, {
+                          text: currentItem.caption || `Shared ${currentGroup.user.fullName}'s status`,
+                          replyKind: 'text',
+                        })
+                      }
+                      className="w-full p-2.5 rounded-xl bg-[#2A2A30] hover:bg-[#7C3AED] flex items-center gap-3 text-left transition-colors cursor-pointer"
+                    >
+                      <Avatar src={target.profilePhoto} alt={target.fullName} size="sm" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold text-white truncate">{target.fullName}</p>
+                        <p className="text-xs text-zinc-300 truncate">@{target.nickname}</p>
+                      </div>
+                      <Send size={16} className="text-[#A855F7] shrink-0" />
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Creator-only Viewers Bottom Sheet */}
         {showViewers && isStatusCreator && (
           <div
             onClick={(e) => e.stopPropagation()}
-            onPointerDown={(e) => e.stopPropagation()}
-            onPointerUp={(e) => e.stopPropagation()}
-            className="absolute inset-x-0 bottom-0 z-40 bg-white dark:bg-[#161221] rounded-t-3xl border-t border-[#EDE9FE] dark:border-[#2C2342] max-h-[68%] flex flex-col shadow-2xl"
+            className="absolute inset-x-0 bottom-0 z-40 bg-[#1F1F23] rounded-t-3xl border-t border-[#2A2A30] max-h-[68%] flex flex-col shadow-2xl"
           >
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#EDE9FE] dark:border-[#2C2342]">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#2A2A30]">
               <div className="flex items-center gap-2">
-                <Eye size={17} className="text-[#6D28D9] dark:text-[#C4B5FD]" />
-                <h2 className="font-display text-base font-bold text-[#111111] dark:text-white tabular-nums">
+                <Eye size={17} className="text-[#A855F7]" />
+                <h2 className="font-display text-base font-bold text-white tabular-nums">
                   Viewed by {viewersTotal}
                 </h2>
               </div>
@@ -622,40 +1102,28 @@ export function StatusViewerModal({
                 type="button"
                 onClick={() => setShowViewers(false)}
                 aria-label="Close viewers list"
-                className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] cursor-pointer"
+                className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-zinc-300 hover:bg-[#2A2A30] cursor-pointer"
               >
                 <X size={19} />
               </button>
             </div>
 
-            <div className="overflow-y-auto flex-1 divide-y divide-[#F3EEFF] dark:divide-[#262038]">
+            <div className="overflow-y-auto flex-1 divide-y divide-[#2A2A30]">
               {viewersLoading ? (
-                <div className="p-4 space-y-3">
-                  {[0, 1, 2].map((i) => (
-                    <div key={i} className="flex items-center gap-3 animate-pulse">
-                      <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] shrink-0" />
-                      <div className="flex-1 space-y-2">
-                        <div className="h-3.5 w-32 rounded bg-zinc-200 dark:bg-[#241D35]" />
-                        <div className="h-3 w-20 rounded bg-zinc-200 dark:bg-[#241D35]" />
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <p className="p-8 text-center text-sm text-zinc-400">Loading viewers...</p>
               ) : viewersError ? (
                 <div className="p-6 text-center space-y-3">
-                  <p className="text-sm text-[#5B4B75] dark:text-[#B8AECB]">{viewersError}</p>
+                  <p className="text-sm text-zinc-300">{viewersError}</p>
                   <button
                     type="button"
                     onClick={() => void loadViewers(currentItem.id, 0, false)}
-                    className="min-h-[40px] px-4 rounded-xl bg-[#6D28D9] text-white text-xs font-semibold cursor-pointer"
+                    className="min-h-[40px] px-4 rounded-xl bg-[#7C3AED] text-white text-xs font-semibold cursor-pointer"
                   >
                     Tap to retry
                   </button>
                 </div>
               ) : viewers.length === 0 ? (
-                <p className="p-8 text-center text-sm text-[#5B4B75] dark:text-[#B8AECB]">
-                  No views yet
-                </p>
+                <p className="p-8 text-center text-sm text-zinc-400">No views yet</p>
               ) : (
                 <>
                   {viewers.map((entry) => (
@@ -668,24 +1136,18 @@ export function StatusViewerModal({
                         handleClose();
                         onOpenProfile(targetUserId);
                       }}
-                      className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8FF] dark:hover:bg-[#1E1633] cursor-pointer"
+                      className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#2A2A30] cursor-pointer"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <Avatar
-                          src={entry.profilePhoto}
-                          alt={entry.fullName}
-                          size="sm"
-                        />
+                        <Avatar src={entry.profilePhoto} alt={entry.fullName} size="sm" />
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-[#111111] dark:text-white truncate">
+                          <p className="text-sm font-semibold text-white truncate">
                             {entry.fullName}
                           </p>
-                          <p className="text-xs text-[#6D28D9] dark:text-[#C4B5FD] truncate">
-                            @{entry.nickname}
-                          </p>
+                          <p className="text-xs text-[#A855F7] truncate">@{entry.nickname}</p>
                         </div>
                       </div>
-                      <span className="text-xs text-[#6B5F7A] dark:text-[#B8AECB] shrink-0">
+                      <span className="text-xs text-zinc-400 shrink-0">
                         {formatRelativeTime(entry.viewedAt)}
                       </span>
                     </button>
@@ -697,7 +1159,7 @@ export function StatusViewerModal({
                         type="button"
                         disabled={viewersLoadingMore}
                         onClick={() => void loadViewers(currentItem.id, viewers.length, true)}
-                        className="min-h-[40px] px-4 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#F5F3FF] dark:hover:bg-[#231B36] disabled:opacity-60 cursor-pointer"
+                        className="min-h-[40px] px-4 rounded-xl border border-[#3A3A44] text-xs font-semibold text-[#A855F7] hover:bg-[#2A2A30] disabled:opacity-60 cursor-pointer"
                       >
                         {viewersLoadingMore ? 'Loading...' : 'Load more'}
                       </button>
@@ -712,4 +1174,3 @@ export function StatusViewerModal({
     </div>
   );
 }
-

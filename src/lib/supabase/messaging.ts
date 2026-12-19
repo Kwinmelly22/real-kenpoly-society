@@ -5,6 +5,7 @@ import type {
   MessageReplyPreview,
   NotificationItem,
   NotificationType,
+  StatusReplyPreview,
 } from '../../types';
 import { formatDuration } from '../../utils/time';
 import {
@@ -50,6 +51,7 @@ interface StoredMessageMetaEntry {
   isDeleted?: boolean;
   replyTo?: MessageReplyPreview | null;
   callMeta?: CallMessageMeta | null;
+  statusReply?: StatusReplyPreview | null;
 }
 
 export interface MsgMetaStore {
@@ -912,6 +914,7 @@ export async function handleMessagingRoutes(
           isDeleted,
           replyTo: isDeleted ? null : meta.replyTo ?? null,
           callMeta: isDeleted ? null : meta.callMeta ?? null,
+          statusReply: isDeleted ? null : meta.statusReply ?? null,
           createdAt: Number(m.created_at),
         };
       }),
@@ -941,6 +944,32 @@ export async function handleMessagingRoutes(
       typeof json.replyToMessageId === 'string' && json.replyToMessageId.trim()
         ? json.replyToMessageId.trim()
         : null;
+    const rawStatusReply = json.statusReply;
+    let statusReply: StatusReplyPreview | null = null;
+    if (rawStatusReply && typeof rawStatusReply === 'object') {
+      const sr = rawStatusReply as Record<string, unknown>;
+      if (typeof sr.statusId === 'string' && typeof sr.mediaUrl === 'string' && sr.mediaUrl.trim()) {
+        const replyKind: StatusReplyPreview['replyKind'] =
+          sr.replyKind === 'emoji' || sr.replyKind === 'sticker' || sr.replyKind === 'photo'
+            ? sr.replyKind
+            : 'text';
+        statusReply = {
+          statusId: sr.statusId.trim(),
+          statusAuthorId: typeof sr.statusAuthorId === 'string' ? sr.statusAuthorId : partnerId,
+          statusAuthorName:
+            typeof sr.statusAuthorName === 'string' && sr.statusAuthorName.trim()
+              ? sr.statusAuthorName.trim()
+              : 'Status',
+          mediaType: sr.mediaType === 'video' ? 'video' : 'photo',
+          mediaUrl: sr.mediaUrl.trim(),
+          caption: typeof sr.caption === 'string' ? sr.caption.slice(0, 200) : '',
+          statusCreatedAt: Number(sr.statusCreatedAt) || Date.now(),
+          replyKind,
+          stickerEmoji: typeof sr.stickerEmoji === 'string' ? sr.stickerEmoji : null,
+          stickerLabel: typeof sr.stickerLabel === 'string' ? sr.stickerLabel : null,
+        };
+      }
+    }
     const rawDuration = Number(json.durationSeconds);
     const durationSeconds =
       Number.isFinite(rawDuration) && rawDuration >= 0
@@ -958,7 +987,9 @@ export async function handleMessagingRoutes(
       return errorResponse('Message type must be text, voice, photo, video, or call.', 400);
     }
     if (content.length > 1000) return errorResponse('Message cannot exceed 1000 characters.', 400);
-    if (type === 'text' && !content) return errorResponse('Message cannot be empty.', 400);
+    if (type === 'text' && !content && !statusReply?.stickerEmoji) {
+      return errorResponse('Message cannot be empty.', 400);
+    }
 
     const mediaCheck =
       type === 'call'
@@ -1088,18 +1119,24 @@ export async function handleMessagingRoutes(
       console.error('Failed to clear prior unread on reply:', clearPriorErr);
     }
 
-    if (replyTo || callMeta) {
+    if (replyTo || callMeta || statusReply) {
       const msgMeta = await getMsgMetaStore();
       msgMeta.dm[msgId] = {
         ...(replyTo ? { replyTo } : {}),
         ...(callMeta ? { callMeta } : {}),
+        ...(statusReply ? { statusReply } : {}),
       };
       await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
     }
 
     if (type !== 'call') {
-      const notifAction =
-        type === 'voice'
+      const notifAction = statusReply
+        ? statusReply.replyKind === 'sticker'
+          ? 'sent a sticker reply to your status'
+          : statusReply.replyKind === 'emoji'
+            ? 'reacted to your status'
+            : 'replied to your status'
+        : type === 'voice'
           ? 'sent you a voice note'
           : type === 'photo'
             ? finalMediaUrls.length > 1
@@ -1130,6 +1167,7 @@ export async function handleMessagingRoutes(
           mediaUrls: finalMediaUrls,
           durationSeconds: savedDuration,
           callMeta,
+          statusReply,
           marketItemId,
           isRead: false,
           editedAt: null,

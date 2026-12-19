@@ -31,6 +31,7 @@ import type {
   ChatThread,
   MarketplaceItem,
   User,
+  UserStatusGroup,
   UserSummary,
 } from '../types';
 import { callEngine } from '../utils/callEngine';
@@ -84,6 +85,8 @@ interface ChatPageProps {
   initialPartner: UserSummary | null;
   initialChatId?: string | null;
   initialMarketItem?: MarketplaceItem | null;
+  statusGroups?: UserStatusGroup[];
+  onOpenStatus?: (userId: string) => void;
   canGoBack?: boolean;
   onBack: () => void;
   onOpenProfile: (userId: string) => void;
@@ -134,10 +137,12 @@ interface SwipeableThreadRowProps {
   thread: ChatThread;
   currentUserId: string;
   isPartnerOnline: boolean;
+  statusRing: 'none' | 'unviewed' | 'viewed';
   isSwipedOpen: boolean;
   onSetSwipedOpen: (open: boolean) => void;
   onOpenThread: () => void;
   onOpenProfile: () => void;
+  onOpenStatus?: () => void;
   onRequestDelete: () => void;
 }
 
@@ -145,10 +150,12 @@ function SwipeableThreadRow({
   thread,
   currentUserId,
   isPartnerOnline,
+  statusRing,
   isSwipedOpen,
   onSetSwipedOpen,
   onOpenThread,
   onOpenProfile,
+  onOpenStatus,
   onRequestDelete,
 }: SwipeableThreadRowProps) {
   const [dragOffset, setDragOffset] = useState(0);
@@ -262,8 +269,11 @@ function SwipeableThreadRow({
           alt={thread.user.fullName}
           size="md"
           isOnline={isPartnerOnline}
+          statusRing={statusRing}
           onClick={() => {
-            if (!movedRef.current) onOpenProfile();
+            if (movedRef.current) return;
+            if (statusRing !== 'none' && onOpenStatus) onOpenStatus();
+            else onOpenProfile();
           }}
         />
         <button
@@ -304,7 +314,7 @@ function SwipeableThreadRow({
                 ) : (
                   <Phone
                     size={12}
-                    className="text-emerald-600 dark:text-emerald-400 shrink-0"
+                    className="text-[#A855F7] shrink-0"
                     aria-hidden="true"
                   />
                 )
@@ -369,12 +379,22 @@ export function ChatPage({
   initialPartner,
   initialChatId = null,
   initialMarketItem = null,
+  statusGroups = [],
+  onOpenStatus,
   canGoBack = true,
   onBack,
   onOpenProfile,
   onOpenMarketItem,
   onUnreadMessagesChanged,
 }: ChatPageProps) {
+  const statusGroupMap = useMemo(() => {
+    const map = new Map<string, UserStatusGroup>();
+    for (const g of statusGroups) {
+      if (g?.user?.id && g.items.length > 0) map.set(g.user.id, g);
+    }
+    return map;
+  }, [statusGroups]);
+
   const initialPartnerId =
     initialPartner?.id || extractPartnerFromChatId(initialChatId, currentUser.id) || null;
   const [inDirectChat, setInDirectChat] = useState<boolean>(
@@ -1796,7 +1816,7 @@ export function ChatPage({
                   </button>
                 </div>
               )}
-              <div className="divide-y divide-[#F3EEFF] dark:divide-[#2C2342]">
+              <div className="divide-y divide-[#F3EEFF] dark:divide-[#24242B]">
                 {threads.map((thread) => {
                   const presenceEntry = partnerPresenceMap[thread.user.id];
                   const isThreadOnline = isUserCurrentlyOnline(
@@ -1805,18 +1825,28 @@ export function ChatPage({
                     presenceEntry?.isOnline ?? thread.user.isOnline,
                     presenceEntry?.lastSeenAt ?? thread.user.lastSeenAt,
                   );
+                  const userStatusGroup = statusGroupMap.get(thread.user.id);
+                  const threadStatusRing: 'none' | 'unviewed' | 'viewed' = !userStatusGroup
+                    ? 'none'
+                    : userStatusGroup.hasUnviewed
+                      ? 'unviewed'
+                      : 'viewed';
                   return (
                     <SwipeableThreadRow
                       key={thread.user.id}
                       thread={thread}
                       currentUserId={currentUser.id}
                       isPartnerOnline={isThreadOnline}
+                      statusRing={threadStatusRing}
                       isSwipedOpen={swipedThreadId === thread.user.id}
                       onSetSwipedOpen={(open) =>
                         setSwipedThreadId(open ? thread.user.id : null)
                       }
                       onOpenThread={() => openPartnerConversation(thread.user)}
                       onOpenProfile={() => onOpenProfile(thread.user.id)}
+                      onOpenStatus={
+                        onOpenStatus ? () => onOpenStatus(thread.user.id) : undefined
+                      }
                       onRequestDelete={() => setConfirmDeleteUser(thread.user)}
                     />
                   );
@@ -1892,9 +1922,15 @@ export function ChatPage({
     partnerLastSeenAt,
   );
   const presenceLabel = formatPresenceStatusLabel(partnerIsOnline, partnerLastSeenAt);
+  const activePartnerStatus = activePartnerId ? statusGroupMap.get(activePartnerId) : undefined;
+  const activePartnerStatusRing: 'none' | 'unviewed' | 'viewed' = !activePartnerStatus
+    ? 'none'
+    : activePartnerStatus.hasUnviewed
+      ? 'unviewed'
+      : 'viewed';
 
   return (
-    <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] flex flex-col h-[calc(100vh-132px)] lg:h-[calc(100vh-110px)] min-h-[440px] overflow-hidden">
+    <section className="bg-white dark:bg-[#0B0B0F] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#24242B] flex flex-col h-[calc(100vh-132px)] lg:h-[calc(100vh-110px)] min-h-[440px] overflow-hidden">
       {/* Chat Header — Always rendered immediately without flickering */}
       <div className="flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-3 border-b border-[#EDE9FE] dark:border-[#2C2342] shrink-0">
         <button
@@ -1922,8 +1958,13 @@ export function ChatPage({
           alt={displayName}
           size="md"
           isOnline={partnerIsOnline}
+          statusRing={activePartnerStatusRing}
           onClick={() => {
-            if (activePartnerId) onOpenProfile(activePartnerId);
+            if (activePartnerStatusRing !== 'none' && activePartnerId && onOpenStatus) {
+              onOpenStatus(activePartnerId);
+            } else if (activePartnerId) {
+              onOpenProfile(activePartnerId);
+            }
           }}
         />
 
@@ -1940,7 +1981,7 @@ export function ChatPage({
           <p
             className={`text-xs truncate ${
               partnerIsOnline
-                ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                ? 'font-semibold text-[#A855F7]'
                 : 'font-medium text-[#6B5F7A] dark:text-[#9D92B3]'
             }`}
           >
@@ -2154,7 +2195,7 @@ export function ChatPage({
             void loadOlderMessages();
           }
         }}
-        className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#FAF8FF] dark:bg-[#0D0B14]"
+        className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#FAF8FF] dark:bg-[#0B0B0F]"
       >
         {hasMoreMessages && !loadingMessages && (
           <div className="text-center pb-1">
@@ -2242,22 +2283,57 @@ export function ChatPage({
                     e.preventDefault();
                     setActionMessage(m);
                   }}
-                  className={`max-w-[78%] rounded-2xl px-3.5 py-2.5 text-sm break-words shadow-xs select-none ${
-                    mine
-                      ? 'bg-[#6D28D9] text-white rounded-br-xs'
-                      : 'bg-white dark:bg-[#27272A] text-[#111111] dark:text-white border border-[#EDE9FE] dark:border-[#3F3F46] rounded-bl-xs'
-                  }`}
+                  className={
+                    m.statusReply && !m.isDeleted
+                      ? 'max-w-[82%] bg-[#1F1F23] border-l-[3px] border-[#A855F7] rounded-[12px] p-2 text-sm text-white break-words shadow-sm select-none'
+                      : `max-w-[78%] rounded-2xl px-3.5 py-2.5 text-sm break-words shadow-xs select-none ${
+                          mine
+                            ? 'bg-[#7C3AED] text-white rounded-br-xs'
+                            : 'bg-white dark:bg-[#1F1F23] text-[#111111] dark:text-white border border-[#EDE9FE] dark:border-[#2A2A30] rounded-bl-xs'
+                        }`
+                  }
                 >
                   {m.isDeleted ? (
                     <p className="italic opacity-80">This message was deleted</p>
                   ) : (
                     <>
+                      {/* WhatsApp-style Status Reply Preview Card */}
+                      {m.statusReply && (
+                        <div className="flex items-center gap-2 bg-[#2A2A30] rounded-[8px] p-[6px] mb-[6px]">
+                          {m.statusReply.mediaType === 'video' ? (
+                            <video
+                              src={m.statusReply.mediaUrl}
+                              muted
+                              playsInline
+                              className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0 bg-black"
+                            />
+                          ) : (
+                            <img
+                              src={m.statusReply.mediaUrl}
+                              alt="Status preview"
+                              className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[11px] font-bold text-[#A855F7] truncate">
+                              {mine
+                                ? `Replied to ${m.statusReply.statusAuthorName}'s status`
+                                : 'Replied to your status'}
+                            </p>
+                            <p className="text-[11px] text-zinc-300 truncate tabular-nums">
+                              {m.statusReply.caption || 'Status'} ·{' '}
+                              {formatClockTime(m.statusReply.statusCreatedAt)}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
                       {m.replyTo && (
                         <div
                           className={`mb-2 pl-2.5 border-l-2 rounded-r-lg py-1 pr-2 text-xs ${
                             mine
                               ? 'border-white/75 bg-white/15 text-white'
-                              : 'border-[#6D28D9] dark:border-[#A78BFA] bg-[#FAF8FF] dark:bg-[#1E182D] text-[#4B4458] dark:text-[#D0C7E2]'
+                              : 'border-[#A855F7] bg-[#FAF8FF] dark:bg-[#2A2A30] text-[#4B4458] dark:text-[#D0C7E2]'
                           }`}
                         >
                           <p className="font-bold text-[11px] truncate">{m.replyTo.senderName}</p>
@@ -2320,6 +2396,17 @@ export function ChatPage({
                             }
                           }}
                         />
+                      ) : m.statusReply?.replyKind === 'sticker' ? (
+                        <div className="px-1 py-1 flex flex-col items-start gap-1">
+                          <div className="w-20 h-20 rounded-2xl bg-[#2A2A30] flex items-center justify-center text-5xl">
+                            {m.statusReply.stickerEmoji || m.content}
+                          </div>
+                          <span className="text-[11px] font-semibold text-[#A855F7]">
+                            Sticker{m.statusReply.stickerLabel ? ` · ${m.statusReply.stickerLabel}` : ''}
+                          </span>
+                        </div>
+                      ) : m.statusReply?.replyKind === 'emoji' ? (
+                        <p className="text-4xl leading-none py-1">{m.content}</p>
                       ) : (
                         m.content && <p className="whitespace-pre-wrap leading-snug">{m.content}</p>
                       )}

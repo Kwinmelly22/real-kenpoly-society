@@ -790,7 +790,7 @@ export function DepartmentGroupChatPage({
         <button
           type="button"
           onClick={() => void callEngine.joinOngoingGroupCall(ongoingGroupCall)}
-          className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-between gap-3 text-left transition-colors shrink-0 cursor-pointer"
+          className="px-4 py-2.5 bg-[#7C3AED] hover:bg-[#6D28D9] text-white flex items-center justify-between gap-3 text-left transition-colors shrink-0 cursor-pointer"
         >
           <div className="flex items-center gap-2 min-w-0">
             {ongoingGroupCall.callType === 'video' ? (
@@ -803,7 +803,7 @@ export function DepartmentGroupChatPage({
               {ongoingGroupCall.startedBy.fullName}
             </span>
           </div>
-          <span className="px-2.5 py-1 rounded-lg bg-white text-emerald-700 text-[11px] font-bold shrink-0">
+          <span className="px-2.5 py-1 rounded-lg bg-white text-[#7C3AED] text-[11px] font-bold shrink-0">
             Join
           </span>
         </button>
@@ -1089,7 +1089,7 @@ export function DepartmentGroupChatPage({
         canDelete={Boolean(
           actionMessage &&
             !actionMessage.isDeleted &&
-            (actionMessage.senderId === currentUser.id || currentUser.isOwner),
+            actionMessage.senderId === currentUser.id,
         )}
         onClose={() => setActionMessage(null)}
         onReply={() => {

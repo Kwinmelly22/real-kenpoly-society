@@ -211,11 +211,11 @@ export function CallModal({ currentUser }: CallModalProps) {
                 type="button"
                 onClick={() => void callEngine.acceptIncomingCall()}
                 aria-label="Accept call"
-                className="w-16 h-16 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
+                className="w-16 h-16 rounded-full bg-[#7C3AED] hover:bg-[#6D28D9] text-white flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer"
               >
                 {isVideo ? <Video size={26} /> : <Phone size={26} />}
               </button>
-              <span className="text-xs font-semibold text-emerald-300">Accept</span>
+              <span className="text-xs font-semibold text-[#A855F7]">Accept</span>
             </div>
           </div>
         </div>

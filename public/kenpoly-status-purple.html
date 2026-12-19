@@ -1,0 +1,2072 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Real Kenpoly Society — Purple Status & Chat</title>
+  <style>
+    :root {
+      --purple-main: #7C3AED;
+      --purple-light: #A855F7;
+      --purple-soft: rgba(168, 85, 247, 0.16);
+      --ring-viewed: #9CA3AF;
+      --bg-dark: #0B0B0F;
+      --surface: #141419;
+      --bubble: #1F1F23;
+      --preview-bg: #2A2A30;
+      --border: #27272E;
+      --text: #FFFFFF;
+      --text-muted: #A1A1AA;
+      --danger: #EF4444;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg-dark);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      overflow: hidden;
+    }
+
+    button, input, textarea {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      border: 0;
+      background: transparent;
+    }
+
+    .app-shell {
+      position: relative;
+      width: 100%;
+      max-width: 480px;
+      height: 100%;
+      margin: 0 auto;
+      background: var(--bg-dark);
+      display: flex;
+      flex-direction: column;
+      border-left: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    @media (max-width: 480px) {
+      .app-shell {
+        border-left: none;
+        border-right: none;
+      }
+    }
+
+    /* Header */
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      gap: 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--purple-main), var(--purple-light));
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 16px;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-size: 17px;
+      font-weight: 800;
+      margin: 0;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--purple-light);
+      font-weight: 600;
+      margin: 1px 0 0;
+    }
+
+    .icon-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--preview-bg);
+      color: var(--text);
+      font-size: 18px;
+      flex-shrink: 0;
+      transition: transform 0.12s ease, background 0.15s ease;
+    }
+
+    .icon-btn:active {
+      transform: scale(0.92);
+    }
+
+    /* Status Strip */
+    .status-strip {
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+      padding: 14px 16px 12px;
+      overflow-x: auto;
+      background: var(--bg-dark);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      scrollbar-width: none;
+    }
+
+    .status-strip::-webkit-scrollbar {
+      display: none;
+    }
+
+    .status-tile {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      min-width: 68px;
+      flex-shrink: 0;
+      padding: 0;
+    }
+
+    .status-tile-name {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      max-width: 68px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Avatar + exact purple status ring + purple online dot */
+    .avatar-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .avatar-wrap.ring-unviewed {
+      border: 3px solid var(--purple-light);
+      padding: 2px;
+      border-radius: 50%;
+    }
+
+    .avatar-wrap.ring-viewed {
+      border: 3px solid var(--ring-viewed);
+      padding: 2px;
+      border-radius: 50%;
+    }
+
+    .avatar-img {
+      width: 50px;
+      height: 50px;
+      border-radius: 50%;
+      object-fit: cover;
+      display: block;
+      background: var(--preview-bg);
+    }
+
+    .avatar-img.sm {
+      width: 38px;
+      height: 38px;
+    }
+
+    .avatar-img.md {
+      width: 48px;
+      height: 48px;
+    }
+
+    .avatar-img.lg {
+      width: 56px;
+      height: 56px;
+    }
+
+    .online-dot {
+      position: absolute;
+      right: 1px;
+      bottom: 1px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #A855F7;
+      border: 2px solid #FFFFFF;
+    }
+
+    .my-status-badge {
+      position: absolute;
+      right: -2px;
+      bottom: -2px;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: var(--purple-main);
+      border: 2px solid var(--bg-dark);
+      color: #FFFFFF;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1;
+    }
+
+    /* Chat List */
+    .section-label {
+      padding: 12px 16px 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--purple-light);
+      flex-shrink: 0;
+    }
+
+    .chat-list {
+      flex: 1;
+      overflow-y: auto;
+      padding-bottom: 24px;
+    }
+
+    .chat-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 11px 16px;
+      text-align: left;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+      transition: background 0.14s ease;
+    }
+
+    .chat-row:active, .chat-row:hover {
+      background: var(--surface);
+    }
+
+    .chat-row-body {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .chat-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
+    }
+
+    .chat-name {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .chat-time {
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .chat-preview {
+      font-size: 13px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .chat-preview.typing {
+      color: var(--purple-main);
+      font-weight: 600;
+    }
+
+    .unread-badge {
+      min-width: 20px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--purple-main);
+      color: #FFFFFF;
+      font-size: 11px;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    /* DM View */
+    .dm-view {
+      position: absolute;
+      inset: 0;
+      background: var(--bg-dark);
+      display: none;
+      flex-direction: column;
+      z-index: 20;
+    }
+
+    .dm-view.open {
+      display: flex;
+    }
+
+    .dm-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .dm-header-meta {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .dm-header-name {
+      font-size: 15px;
+      font-weight: 800;
+      margin: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dm-header-status {
+      font-size: 12px;
+      font-weight: 600;
+      margin: 1px 0 0;
+      color: var(--text-muted);
+    }
+
+    .dm-header-status.online {
+      color: var(--purple-light);
+    }
+
+    .dm-header-status.typing {
+      color: var(--purple-main);
+    }
+
+    .dm-messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .msg-row {
+      display: flex;
+      flex-direction: column;
+      max-width: 84%;
+    }
+
+    .msg-row.mine {
+      align-self: flex-end;
+      align-items: flex-end;
+    }
+
+    .msg-row.theirs {
+      align-self: flex-start;
+      align-items: flex-start;
+    }
+
+    .msg-bubble {
+      background: var(--bubble);
+      color: var(--text);
+      padding: 9px 12px;
+      border-radius: 14px;
+      font-size: 14px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+
+    .msg-row.mine .msg-bubble {
+      background: var(--purple-main);
+      border-bottom-right-radius: 4px;
+    }
+
+    .msg-row.theirs .msg-bubble {
+      background: var(--bubble);
+      border-bottom-left-radius: 4px;
+    }
+
+    /* EXACT WhatsApp-style Status Reply Bubble Spec */
+    .status-reply-bubble {
+      background: #1F1F23 !important;
+      border-left: 3px solid #A855F7;
+      border-radius: 12px;
+      padding: 8px;
+      color: #FFFFFF;
+      min-width: 210px;
+      max-width: 100%;
+    }
+
+    .sr-preview-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #2A2A30;
+      border-radius: 8px;
+      padding: 6px;
+      margin-bottom: 6px;
+      cursor: pointer;
+    }
+
+    .sr-thumb {
+      width: 40px;
+      height: 40px;
+      border-radius: 8px;
+      object-fit: cover;
+      flex-shrink: 0;
+      display: block;
+    }
+
+    .sr-meta {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .sr-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: #A855F7;
+      margin: 0 0 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sr-caption {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sr-sticker-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      padding: 2px 2px 0;
+    }
+
+    .sr-sticker-img {
+      width: 86px;
+      height: 86px;
+      border-radius: 12px;
+      object-fit: contain;
+      background: var(--bg-dark);
+      display: block;
+    }
+
+    .sr-sticker-tag {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-muted);
+      letter-spacing: 0.02em;
+    }
+
+    .sr-emoji {
+      font-size: 38px;
+      line-height: 1.15;
+      padding: 2px 4px;
+    }
+
+    .sr-photo {
+      width: 100%;
+      max-width: 240px;
+      max-height: 220px;
+      border-radius: 8px;
+      object-fit: cover;
+      display: block;
+      margin-bottom: 4px;
+    }
+
+    .sr-text {
+      font-size: 14px;
+      line-height: 1.4;
+      padding: 0 2px;
+      word-break: break-word;
+    }
+
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+      font-size: 10px;
+      color: var(--text-muted);
+      margin-top: 3px;
+      padding: 0 2px;
+    }
+
+    .dm-composer {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .dm-input {
+      flex: 1;
+      height: 44px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-dark);
+      padding: 0 16px;
+      font-size: 14px;
+      outline: none;
+    }
+
+    .dm-input:focus {
+      border-color: var(--purple-light);
+    }
+
+    .send-btn {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      background: var(--purple-main);
+      color: #FFFFFF;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+
+    .send-btn:active {
+      transform: scale(0.93);
+      background: var(--purple-light);
+    }
+
+    /* Fullscreen Status Viewer */
+    .status-viewer {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: #0B0B0F;
+      display: none;
+      flex-direction: column;
+      user-select: none;
+    }
+
+    .status-viewer.open {
+      display: flex;
+    }
+
+    .sv-progress-row {
+      display: flex;
+      gap: 4px;
+      padding: 10px 12px 6px;
+      z-index: 3;
+    }
+
+    .sv-bar {
+      flex: 1;
+      height: 3px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.25);
+      overflow: hidden;
+    }
+
+    .sv-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: #A855F7;
+      transition: width 0.08s linear;
+    }
+
+    .sv-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 4px 12px 10px;
+      z-index: 3;
+    }
+
+    .sv-author {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .sv-name-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sv-name {
+      font-size: 14px;
+      font-weight: 800;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sv-reshared-tag {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--purple-light);
+      background: var(--purple-soft);
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+
+    .sv-time {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .sv-stage {
+      position: relative;
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 12px;
+    }
+
+    .sv-media-img {
+      width: 100%;
+      height: 100%;
+      max-height: 70vh;
+      object-fit: contain;
+      border-radius: 16px;
+    }
+
+    .sv-caption {
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      bottom: 14px;
+      background: rgba(11, 11, 15, 0.78);
+      border: 1px solid rgba(168, 85, 247, 0.35);
+      border-radius: 12px;
+      padding: 10px 14px;
+      text-align: center;
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.35;
+      pointer-events: none;
+    }
+
+    .sv-tap-zone {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 40%;
+      z-index: 2;
+    }
+
+    .sv-tap-left { left: 0; }
+    .sv-tap-right { right: 0; }
+
+    /* Status Viewer Bottom Dock */
+    .sv-bottom {
+      padding: 8px 12px calc(12px + env(safe-area-inset-bottom));
+      background: linear-gradient(180deg, rgba(11, 11, 15, 0) 0%, #0B0B0F 30%);
+      z-index: 4;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .sv-quick-actions {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+    }
+
+    .sv-action-btn {
+      min-height: 36px;
+      padding: 0 14px;
+      border-radius: 999px;
+      background: var(--bubble);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text);
+    }
+
+    .sv-action-btn.liked {
+      border-color: var(--purple-light);
+      background: var(--purple-soft);
+      color: var(--purple-light);
+    }
+
+    .sv-reply-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sv-reply-input {
+      flex: 1;
+      height: 44px;
+      border-radius: 999px;
+      border: 1px solid #3A3A44;
+      background: var(--bubble);
+      padding: 0 14px;
+      font-size: 14px;
+      outline: none;
+    }
+
+    .sv-reply-input:focus {
+      border-color: var(--purple-light);
+    }
+
+    .sv-picker-drawer {
+      background: var(--bubble);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 10px;
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .sv-picker-drawer.open {
+      display: flex;
+    }
+
+    .emoji-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .emoji-btn {
+      flex: 1;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--preview-bg);
+      font-size: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .sticker-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+
+    .sticker-card {
+      background: var(--preview-bg);
+      border-radius: 12px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      border: 1px solid transparent;
+    }
+
+    .sticker-card:active {
+      border-color: var(--purple-light);
+      transform: scale(0.95);
+    }
+
+    .sticker-card img {
+      width: 52px;
+      height: 52px;
+      object-fit: contain;
+    }
+
+    .sticker-card span {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    /* Bottom Sheet (Reshare / Forward / New Status) */
+    .sheet-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 150;
+      background: rgba(0, 0, 0, 0.72);
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+    }
+
+    .sheet-backdrop.open {
+      display: flex;
+    }
+
+    .sheet-panel {
+      width: 100%;
+      max-width: 480px;
+      background: var(--bubble);
+      border-top-left-radius: 20px;
+      border-top-right-radius: 20px;
+      border-top: 1px solid #3A3A44;
+      padding: 16px 16px calc(20px + env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 80vh;
+      overflow-y: auto;
+    }
+
+    .sheet-handle {
+      width: 40px;
+      height: 4px;
+      border-radius: 999px;
+      background: #4B4B55;
+      margin: 0 auto 4px;
+    }
+
+    .sheet-title {
+      font-size: 16px;
+      font-weight: 800;
+      margin: 0 0 4px;
+      text-align: center;
+    }
+
+    .sheet-btn {
+      width: 100%;
+      min-height: 50px;
+      padding: 0 16px;
+      border-radius: 14px;
+      background: var(--preview-bg);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+    }
+
+    .sheet-btn.primary {
+      background: var(--purple-main);
+    }
+
+    .forward-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--preview-bg);
+      width: 100%;
+      text-align: left;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      top: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 250;
+      background: var(--purple-main);
+      color: #FFFFFF;
+      padding: 10px 18px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 700;
+      box-shadow: 0 8px 24px rgba(124, 58, 237, 0.45);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+      max-width: calc(100vw - 32px);
+      text-align: center;
+    }
+
+    .toast.show {
+      opacity: 1;
+    }
+
+    .hint-bar {
+      padding: 6px 16px;
+      background: rgba(124, 58, 237, 0.14);
+      color: var(--purple-light);
+      font-size: 11px;
+      font-weight: 600;
+      text-align: center;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .hidden-input {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Main Header -->
+    <header class="top-bar">
+      <div class="brand">
+        <div class="brand-mark">K</div>
+        <div style="min-width:0">
+          <h1 class="brand-title">Real Kenpoly Society</h1>
+          <p class="brand-sub">Purple Status &amp; Messages</p>
+        </div>
+      </div>
+      <button type="button" class="icon-btn" id="openNewStatusBtn" aria-label="Post new status">+</button>
+    </header>
+
+    <div class="hint-bar">Tap any purple ring to view Status · Long-press inside viewer to Reshare</div>
+
+    <!-- WhatsApp-style Status Strip -->
+    <section class="status-strip" id="statusStrip" aria-label="Status updates"></section>
+
+    <div class="section-label">Chats</div>
+
+    <!-- Chat List -->
+    <main class="chat-list" id="chatList"></main>
+
+    <!-- DM View -->
+    <section class="dm-view" id="dmView" aria-label="Direct message">
+      <header class="dm-header">
+        <button type="button" class="icon-btn" id="dmBackBtn" aria-label="Back to chats">←</button>
+        <button type="button" id="dmAvatarBtn" style="padding:0;flex-shrink:0;" aria-label="View status"></button>
+        <div class="dm-header-meta">
+          <p class="dm-header-name" id="dmName"></p>
+          <p class="dm-header-status" id="dmStatus"></p>
+        </div>
+        <button type="button" class="icon-btn" id="dmToggleTypingBtn" title="Preview Typing..." aria-label="Preview typing">⋯</button>
+      </header>
+      <div class="dm-messages" id="dmMessages"></div>
+      <form class="dm-composer" id="dmComposer">
+        <input type="text" class="dm-input" id="dmInput" placeholder="Message..." autocomplete="off" />
+        <button type="submit" class="send-btn" aria-label="Send message">➤</button>
+      </form>
+    </section>
+  </div>
+
+  <!-- Fullscreen Status Viewer -->
+  <div class="status-viewer" id="statusViewer" role="dialog" aria-modal="true" aria-label="Status viewer">
+    <div class="sv-progress-row" id="svProgressRow"></div>
+    <div class="sv-top">
+      <div class="sv-author">
+        <div class="avatar-wrap ring-unviewed">
+          <img class="avatar-img sm" id="svAvatar" alt="" />
+        </div>
+        <div style="min-width:0">
+          <div class="sv-name-row">
+            <span class="sv-name" id="svName"></span>
+            <span class="sv-reshared-tag" id="svResharedTag" style="display:none">Reshared</span>
+          </div>
+          <div class="sv-time" id="svTime"></div>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+        <button type="button" class="icon-btn" id="svTopViewersBtn" style="display:none;width:auto;padding:0 10px;border-radius:999px;font-size:12px;font-weight:700;gap:5px;" aria-label="Viewed by count">
+          <span>👁</span><span id="svTopViewersCount">0</span>
+        </button>
+        <button type="button" class="icon-btn" id="svTopDeleteBtn" style="display:none;" aria-label="Delete status">🗑</button>
+        <button type="button" class="icon-btn" id="svCloseBtn" aria-label="Close status">✕</button>
+      </div>
+    </div>
+
+    <div class="sv-stage" id="svStage">
+      <img class="sv-media-img" id="svMediaImg" alt="Status media" />
+      <div class="sv-caption" id="svCaption"></div>
+      <div class="sv-tap-zone sv-tap-left" id="svTapLeft"></div>
+      <div class="sv-tap-zone sv-tap-right" id="svTapRight"></div>
+    </div>
+
+    <div class="sv-bottom">
+      <!-- Own Status Controls ONLY: Viewed by count + Delete (NO Reshare) -->
+      <div class="sv-quick-actions" id="svOwnActions" style="display:none;justify-content:space-between;width:100%;">
+        <button type="button" class="sv-action-btn" id="svOwnViewersBtn">
+          <span>👁</span>
+          <span id="svOwnViewersLabel">Viewed by 0</span>
+        </button>
+        <button type="button" class="sv-action-btn" id="svOwnDeleteBtn" style="color:#FCA5A5;">
+          <span>🗑</span>
+          <span>Delete</span>
+        </button>
+      </div>
+
+      <!-- Other People's Status Controls: Like + Sticker + Photo + Reshare + Reply -->
+      <div class="sv-quick-actions" id="svOtherActions">
+        <button type="button" class="sv-action-btn" id="svLikeBtn">
+          <span id="svLikeIcon">♡</span>
+          <span id="svLikeLabel">Like</span>
+        </button>
+        <button type="button" class="sv-action-btn" id="svPickerToggleBtn">😊 Sticker</button>
+        <button type="button" class="sv-action-btn" id="svPhotoReplyBtn">📷 Photo</button>
+        <button type="button" class="sv-action-btn" id="svReshareBtn">↻ Reshare</button>
+      </div>
+
+      <div class="sv-picker-drawer" id="svPickerDrawer">
+        <div class="emoji-row" id="svEmojiRow"></div>
+        <div class="sticker-grid" id="svStickerGrid"></div>
+      </div>
+
+      <form class="sv-reply-row" id="svReplyForm">
+        <input type="text" class="sv-reply-input" id="svReplyInput" placeholder="Reply..." autocomplete="off" />
+        <button type="submit" class="send-btn" aria-label="Send reply">➤</button>
+      </form>
+      <input type="file" accept="image/*" class="hidden-input" id="svPhotoInput" />
+    </div>
+  </div>
+
+  <!-- Reshare Bottom Sheet -->
+  <div class="sheet-backdrop" id="reshareSheet">
+    <div class="sheet-panel">
+      <div class="sheet-handle"></div>
+      <h2 class="sheet-title">Share Status</h2>
+      <button type="button" class="sheet-btn primary" id="reshareToMyStatusBtn">↻ Reshare to My Status</button>
+      <button type="button" class="sheet-btn" id="forwardToChatBtn">➤ Forward to Chat</button>
+      <button type="button" class="sheet-btn" id="closeReshareSheetBtn">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Forward Picker Sheet -->
+  <div class="sheet-backdrop" id="forwardSheet">
+    <div class="sheet-panel">
+      <div class="sheet-handle"></div>
+      <h2 class="sheet-title">Forward to Chat</h2>
+      <div id="forwardList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      <button type="button" class="sheet-btn" id="closeForwardSheetBtn">Cancel</button>
+    </div>
+  </div>
+
+  <!-- New My Status Sheet -->
+  <div class="sheet-backdrop" id="newStatusSheet">
+    <div class="sheet-panel">
+      <div class="sheet-handle"></div>
+      <h2 class="sheet-title">Add to My Status</h2>
+      <input type="text" class="dm-input" id="newStatusCaption" placeholder="Write a status update..." style="width:100%;" />
+      <button type="button" class="sheet-btn primary" id="postTextStatusBtn">Post Purple Status</button>
+      <button type="button" class="sheet-btn" id="pickStatusPhotoBtn">📷 Upload Photo Status</button>
+      <input type="file" accept="image/*" class="hidden-input" id="newStatusFileInput" />
+      <button type="button" class="sheet-btn" id="closeNewStatusBtn">Cancel</button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // Pure SVG Data URL generator so the single HTML file loads instantly with zero external dependencies & zero green
+      function svgDataUrl(svg) {
+        return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+      }
+
+      function makeAvatar(initials, c1, c2) {
+        return svgDataUrl(
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">' +
+          '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">' +
+          '<stop offset="0%" stop-color="' + c1 + '"/>' +
+          '<stop offset="100%" stop-color="' + c2 + '"/>' +
+          '</linearGradient></defs>' +
+          '<rect width="120" height="120" fill="url(#g)"/>' +
+          '<text x="60" y="72" text-anchor="middle" font-family="Arial,sans-serif" font-weight="800" font-size="44" fill="#FFFFFF">' + initials + '</text>' +
+          '</svg>'
+        );
+      }
+
+      function makeStatusCard(title, subtitle, c1, c2, badge) {
+        return svgDataUrl(
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 900">' +
+          '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">' +
+          '<stop offset="0%" stop-color="' + c1 + '"/>' +
+          '<stop offset="100%" stop-color="' + c2 + '"/>' +
+          '</linearGradient></defs>' +
+          '<rect width="540" height="900" fill="url(#bg)"/>' +
+          '<circle cx="440" cy="140" r="160" fill="rgba(255,255,255,0.08)"/>' +
+          '<circle cx="90" cy="760" r="200" fill="rgba(168,85,247,0.18)"/>' +
+          '<rect x="170" y="210" width="200" height="44" rx="22" fill="rgba(255,255,255,0.16)"/>' +
+          '<text x="270" y="239" text-anchor="middle" font-family="Arial,sans-serif" font-weight="800" font-size="18" fill="#FFFFFF">' + badge + '</text>' +
+          '<text x="270" y="420" text-anchor="middle" font-family="Arial,sans-serif" font-weight="800" font-size="44" fill="#FFFFFF">' + title + '</text>' +
+          '<text x="270" y="480" text-anchor="middle" font-family="Arial,sans-serif" font-weight="600" font-size="24" fill="rgba(255,255,255,0.88)">' + subtitle + '</text>' +
+          '<text x="270" y="820" text-anchor="middle" font-family="Arial,sans-serif" font-weight="700" font-size="18" fill="rgba(255,255,255,0.72)">REAL KENPOLY SOCIETY</text>' +
+          '</svg>'
+        );
+      }
+
+      function makeSticker(emoji, label, c1, c2) {
+        return svgDataUrl(
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160">' +
+          '<defs><linearGradient id="s" x1="0" y1="0" x2="1" y2="1">' +
+          '<stop offset="0%" stop-color="' + c1 + '"/>' +
+          '<stop offset="100%" stop-color="' + c2 + '"/>' +
+          '</linearGradient></defs>' +
+          '<rect x="8" y="8" width="144" height="144" rx="34" fill="url(#s)" stroke="#A855F7" stroke-width="5"/>' +
+          '<text x="80" y="92" text-anchor="middle" font-size="64">' + emoji + '</text>' +
+          '<text x="80" y="132" text-anchor="middle" font-family="Arial,sans-serif" font-weight="800" font-size="18" fill="#FFFFFF">' + label + '</text>' +
+          '</svg>'
+        );
+      }
+
+      var STICKERS = [
+        { id: 'fire', label: 'Pure Fire', emoji: '🔥', url: makeSticker('🔥', 'PURE FIRE', '#4C1D95', '#7C3AED') },
+        { id: 'crown', label: 'Campus King', emoji: '👑', url: makeSticker('👑', 'KENPOLY', '#5B21B6', '#A855F7') },
+        { id: 'heart', label: 'Big Love', emoji: '💜', url: makeSticker('💜', 'BIG LOVE', '#3B0764', '#9333EA') },
+        { id: 'laugh', label: 'No Cap', emoji: '😂', url: makeSticker('😂', 'NO CAP', '#6D28D9', '#C084FC') }
+      ];
+
+      var EMOJIS = ['💜', '🔥', '😂', '👏', '😍', '🙌'];
+
+      var ME = {
+        id: 'me',
+        name: 'My Status',
+        avatar: makeAvatar('ME', '#7C3AED', '#A855F7')
+      };
+
+      var state = {
+        contacts: [
+          {
+            id: 'chidi',
+            name: 'Chidi Okafor',
+            avatar: makeAvatar('CO', '#6D28D9', '#A855F7'),
+            online: true,
+            typing: false,
+            lastSeen: 'Online',
+            unread: 2,
+            hasViewedStatus: false,
+            statuses: [
+              {
+                id: 'st-chidi-1',
+                image: makeStatusCard('HND1 Exam Vibes', 'Engineering Library · Bori', '#2E1065', '#7C3AED', 'CAMPUS LIVE'),
+                caption: 'Late night reading at Engineering Library! Who else is awake?',
+                time: '12m ago',
+                liked: false,
+                reshared: false
+              },
+              {
+                id: 'st-chidi-2',
+                image: makeStatusCard('Studio Session', 'Artist Meet Tonight 8PM', '#1E1B4B', '#9333EA', 'MUSIC DROP'),
+                caption: 'New hook loading for Artist Meet 💜',
+                time: '5m ago',
+                liked: false,
+                reshared: false
+              }
+            ]
+          },
+          {
+            id: 'amaka',
+            name: 'Amaka Nwosu',
+            avatar: makeAvatar('AN', '#5B21B6', '#C084FC'),
+            online: true,
+            typing: true,
+            lastSeen: 'Online',
+            unread: 0,
+            hasViewedStatus: false,
+            statuses: [
+              {
+                id: 'st-amaka-1',
+                image: makeStatusCard('Bori Sunset', 'Opposite Management Campus', '#3B0764', '#A855F7', 'EVENING'),
+                caption: 'Engineering Gate looking calm this evening.',
+                time: '28m ago',
+                liked: true,
+                reshared: false
+              }
+            ]
+          },
+          {
+            id: 'tunde',
+            name: 'Tunde Bello',
+            avatar: makeAvatar('TB', '#4C1D95', '#7C3AED'),
+            online: false,
+            typing: false,
+            lastSeen: 'Last seen 18m ago',
+            unread: 0,
+            hasViewedStatus: true,
+            statuses: [
+              {
+                id: 'st-tunde-1',
+                image: makeStatusCard('Convocation Arena', 'Dept Football Training', '#1F1F23', '#6D28D9', 'SPORTS'),
+                caption: 'Big match tomorrow by 4pm sharp!',
+                time: '1h ago',
+                liked: false,
+                reshared: false
+              }
+            ]
+          },
+          {
+            id: 'grace',
+            name: 'Grace Baridakara',
+            avatar: makeAvatar('GB', '#312E81', '#7C3AED'),
+            online: true,
+            typing: false,
+            lastSeen: 'Online',
+            unread: 1,
+            hasViewedStatus: false,
+            statuses: []
+          }
+        ],
+        myStatuses: [],
+        messagesByContact: {
+          chidi: [
+            {
+              id: 'm1',
+              mine: false,
+              text: 'Guy check my latest status for the study group spot.',
+              time: '10:14 AM',
+              ticks: 2,
+              statusReply: null
+            },
+            {
+              id: 'm2',
+              mine: false,
+              time: '10:16 AM',
+              ticks: 2,
+              statusReply: {
+                kind: 'sticker',
+                label: 'Replied to your status',
+                statusTime: '10:12 AM',
+                caption: 'Kenpoly Purple Theme is live!',
+                thumb: makeStatusCard('Purple Mode', 'Real Kenpoly Society', '#2E1065', '#A855F7', 'NEW'),
+                stickerUrl: STICKERS[0].url,
+                stickerLabel: 'Sticker'
+              }
+            },
+            {
+              id: 'm3',
+              mine: true,
+              time: '10:17 AM',
+              ticks: 2,
+              statusReply: {
+                kind: 'text',
+                label: "Replied to Chidi's status",
+                statusTime: '12m ago',
+                caption: 'Late night reading at Engineering Library!',
+                thumb: makeStatusCard('HND1 Exam Vibes', 'Engineering Library · Bori', '#2E1065', '#7C3AED', 'CAMPUS LIVE'),
+                text: 'On my way in 15 mins! Save me a seat.'
+              }
+            }
+          ],
+          amaka: [
+            {
+              id: 'ma1',
+              mine: false,
+              text: 'Are you coming for the Artist Meet meetup?',
+              time: '9:42 AM',
+              ticks: 2,
+              statusReply: null
+            }
+          ],
+          tunde: [
+            {
+              id: 'mt1',
+              mine: true,
+              text: 'See you at Convocation Arena tomorrow!',
+              time: 'Yesterday',
+              ticks: 1,
+              statusReply: null
+            }
+          ],
+          grace: [
+            {
+              id: 'mg1',
+              mine: false,
+              text: 'Please send the Public Admin HND1 handout note.',
+              time: '8:11 AM',
+              ticks: 2,
+              statusReply: null
+            }
+          ]
+        },
+        activeDmId: null,
+        viewerOwnerId: null,
+        viewerIndex: 0,
+        viewerTimer: null,
+        viewerProgress: 0,
+        longPressTimer: null
+      };
+
+      var els = {
+        statusStrip: document.getElementById('statusStrip'),
+        chatList: document.getElementById('chatList'),
+        dmView: document.getElementById('dmView'),
+        dmBackBtn: document.getElementById('dmBackBtn'),
+        dmAvatarBtn: document.getElementById('dmAvatarBtn'),
+        dmName: document.getElementById('dmName'),
+        dmStatus: document.getElementById('dmStatus'),
+        dmToggleTypingBtn: document.getElementById('dmToggleTypingBtn'),
+        dmMessages: document.getElementById('dmMessages'),
+        dmComposer: document.getElementById('dmComposer'),
+        dmInput: document.getElementById('dmInput'),
+        statusViewer: document.getElementById('statusViewer'),
+        svProgressRow: document.getElementById('svProgressRow'),
+        svAvatar: document.getElementById('svAvatar'),
+        svName: document.getElementById('svName'),
+        svResharedTag: document.getElementById('svResharedTag'),
+        svTime: document.getElementById('svTime'),
+        svTopViewersBtn: document.getElementById('svTopViewersBtn'),
+        svTopViewersCount: document.getElementById('svTopViewersCount'),
+        svTopDeleteBtn: document.getElementById('svTopDeleteBtn'),
+        svOwnActions: document.getElementById('svOwnActions'),
+        svOwnViewersBtn: document.getElementById('svOwnViewersBtn'),
+        svOwnViewersLabel: document.getElementById('svOwnViewersLabel'),
+        svOwnDeleteBtn: document.getElementById('svOwnDeleteBtn'),
+        svOtherActions: document.getElementById('svOtherActions'),
+        svCloseBtn: document.getElementById('svCloseBtn'),
+        svStage: document.getElementById('svStage'),
+        svMediaImg: document.getElementById('svMediaImg'),
+        svCaption: document.getElementById('svCaption'),
+        svTapLeft: document.getElementById('svTapLeft'),
+        svTapRight: document.getElementById('svTapRight'),
+        svLikeBtn: document.getElementById('svLikeBtn'),
+        svLikeIcon: document.getElementById('svLikeIcon'),
+        svLikeLabel: document.getElementById('svLikeLabel'),
+        svPickerToggleBtn: document.getElementById('svPickerToggleBtn'),
+        svPickerDrawer: document.getElementById('svPickerDrawer'),
+        svEmojiRow: document.getElementById('svEmojiRow'),
+        svStickerGrid: document.getElementById('svStickerGrid'),
+        svPhotoReplyBtn: document.getElementById('svPhotoReplyBtn'),
+        svPhotoInput: document.getElementById('svPhotoInput'),
+        svReshareBtn: document.getElementById('svReshareBtn'),
+        svReplyForm: document.getElementById('svReplyForm'),
+        svReplyInput: document.getElementById('svReplyInput'),
+        reshareSheet: document.getElementById('reshareSheet'),
+        reshareToMyStatusBtn: document.getElementById('reshareToMyStatusBtn'),
+        forwardToChatBtn: document.getElementById('forwardToChatBtn'),
+        closeReshareSheetBtn: document.getElementById('closeReshareSheetBtn'),
+        forwardSheet: document.getElementById('forwardSheet'),
+        forwardList: document.getElementById('forwardList'),
+        closeForwardSheetBtn: document.getElementById('closeForwardSheetBtn'),
+        newStatusSheet: document.getElementById('newStatusSheet'),
+        openNewStatusBtn: document.getElementById('openNewStatusBtn'),
+        newStatusCaption: document.getElementById('newStatusCaption'),
+        postTextStatusBtn: document.getElementById('postTextStatusBtn'),
+        pickStatusPhotoBtn: document.getElementById('pickStatusPhotoBtn'),
+        newStatusFileInput: document.getElementById('newStatusFileInput'),
+        closeNewStatusBtn: document.getElementById('closeNewStatusBtn'),
+        toast: document.getElementById('toast')
+      };
+
+      var toastTimer = null;
+      function showToast(msg) {
+        els.toast.textContent = msg;
+        els.toast.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          els.toast.classList.remove('show');
+        }, 2400);
+      }
+
+      function nowLabel() {
+        var d = new Date();
+        return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      }
+
+      function getContact(id) {
+        for (var i = 0; i < state.contacts.length; i++) {
+          if (state.contacts[i].id === id) return state.contacts[i];
+        }
+        return null;
+      }
+
+      function ringClassForContact(c) {
+        if (!c || !c.statuses || c.statuses.length === 0) return '';
+        return c.hasViewedStatus ? 'ring-viewed' : 'ring-unviewed';
+      }
+
+      function getViewerOwner() {
+        if (state.viewerOwnerId === 'me') {
+          return { id: 'me', name: 'My Status', avatar: ME.avatar, statuses: state.myStatuses };
+        }
+        return getContact(state.viewerOwnerId);
+      }
+
+      function getCurrentStatus() {
+        var owner = getViewerOwner();
+        if (!owner || !owner.statuses || !owner.statuses.length) return null;
+        return owner.statuses[state.viewerIndex] || owner.statuses[0];
+      }
+
+      function renderStatusStrip() {
+        var html = '';
+        var myRing = state.myStatuses.length ? 'ring-unviewed' : '';
+        var myBadge = state.myStatuses.length ? '◷' : '+';
+        html +=
+          '<button type="button" class="status-tile" data-open-status="me">' +
+            '<span class="avatar-wrap ' + myRing + '">' +
+              '<img class="avatar-img" src="' + ME.avatar + '" alt="My Status" />' +
+              '<span class="my-status-badge" aria-hidden="true">' + myBadge + '</span>' +
+            '</span>' +
+            '<span class="status-tile-name">My Status</span>' +
+          '</button>';
+
+        state.contacts.forEach(function (c) {
+          if (!c.statuses.length) return;
+          var ring = ringClassForContact(c);
+          html +=
+            '<button type="button" class="status-tile" data-open-status="' + c.id + '">' +
+              '<span class="avatar-wrap ' + ring + '">' +
+                '<img class="avatar-img" src="' + c.avatar + '" alt="' + c.name + '" />' +
+                (c.online ? '<span class="online-dot"></span>' : '') +
+              '</span>' +
+              '<span class="status-tile-name">' + c.name.split(' ')[0] + '</span>' +
+            '</button>';
+        });
+
+        els.statusStrip.innerHTML = html;
+
+        Array.prototype.forEach.call(els.statusStrip.querySelectorAll('[data-open-status]'), function (btn) {
+          btn.addEventListener('click', function () {
+            var id = btn.getAttribute('data-open-status');
+            if (id === 'me' && state.myStatuses.length === 0) {
+              openNewStatusSheet();
+              return;
+            }
+            openStatusViewer(id, 0);
+          });
+        });
+      }
+
+      function lastMessageSummary(contact) {
+        if (contact.typing) return { text: 'Typing...', typing: true, time: 'now' };
+        var msgs = state.messagesByContact[contact.id] || [];
+        if (!msgs.length) return { text: 'Tap to start chatting', typing: false, time: '' };
+        var last = msgs[msgs.length - 1];
+        if (last.statusReply) {
+          if (last.statusReply.kind === 'sticker') return { text: 'Status reply · Sticker', typing: false, time: last.time };
+          if (last.statusReply.kind === 'photo') return { text: 'Status reply · Photo', typing: false, time: last.time };
+          if (last.statusReply.kind === 'emoji') return { text: 'Status reply · ' + last.statusReply.emoji, typing: false, time: last.time };
+          return { text: 'Status reply · ' + last.statusReply.text, typing: false, time: last.time };
+        }
+        return { text: last.text || '', typing: false, time: last.time };
+      }
+
+      function renderChatList() {
+        var html = '';
+        state.contacts.forEach(function (c) {
+          var ring = ringClassForContact(c);
+          var summary = lastMessageSummary(c);
+          html +=
+            '<button type="button" class="chat-row" data-open-dm="' + c.id + '">' +
+              '<span class="avatar-wrap ' + ring + '">' +
+                '<img class="avatar-img md" src="' + c.avatar + '" alt="' + c.name + '" />' +
+                (c.online ? '<span class="online-dot"></span>' : '') +
+              '</span>' +
+              '<span class="chat-row-body">' +
+                '<span class="chat-row-top">' +
+                  '<span class="chat-name">' + c.name + '</span>' +
+                  '<span class="chat-time">' + summary.time + '</span>' +
+                '</span>' +
+                '<span class="chat-preview ' + (summary.typing ? 'typing' : '') + '">' +
+                  '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeText(summary.text) + '</span>' +
+                  (c.unread > 0 ? '<span class="unread-badge">' + c.unread + '</span>' : '') +
+                '</span>' +
+              '</span>' +
+            '</button>';
+        });
+        els.chatList.innerHTML = html;
+
+        Array.prototype.forEach.call(els.chatList.querySelectorAll('[data-open-dm]'), function (btn) {
+          btn.addEventListener('click', function () {
+            openDm(btn.getAttribute('data-open-dm'));
+          });
+        });
+      }
+
+      function escapeText(str) {
+        return String(str || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function renderDmHeader(c) {
+        var ring = ringClassForContact(c);
+        els.dmAvatarBtn.innerHTML =
+          '<span class="avatar-wrap ' + ring + '">' +
+            '<img class="avatar-img sm" src="' + c.avatar + '" alt="' + c.name + '" />' +
+            (c.online ? '<span class="online-dot"></span>' : '') +
+          '</span>';
+        els.dmName.textContent = c.name;
+        if (c.typing) {
+          els.dmStatus.textContent = 'Typing...';
+          els.dmStatus.className = 'dm-header-status typing';
+        } else if (c.online) {
+          els.dmStatus.textContent = 'Online';
+          els.dmStatus.className = 'dm-header-status online';
+        } else {
+          els.dmStatus.textContent = c.lastSeen;
+          els.dmStatus.className = 'dm-header-status';
+        }
+      }
+
+      function renderDmMessages(contactId) {
+        var msgs = state.messagesByContact[contactId] || [];
+        var html = '';
+        msgs.forEach(function (m) {
+          var rowCls = m.mine ? 'mine' : 'theirs';
+          var ticksHtml = m.mine ? (m.ticks === 2 ? ' ✓✓' : ' ✓') : '';
+
+          if (m.statusReply) {
+            var sr = m.statusReply;
+            var bodyHtml = '';
+            if (sr.kind === 'sticker') {
+              bodyHtml =
+                '<div class="sr-sticker-wrap">' +
+                  '<img class="sr-sticker-img" src="' + sr.stickerUrl + '" alt="Sticker" />' +
+                  '<span class="sr-sticker-tag">' + escapeText(sr.stickerLabel || 'Sticker') + '</span>' +
+                '</div>';
+            } else if (sr.kind === 'emoji') {
+              bodyHtml = '<div class="sr-emoji">' + escapeText(sr.emoji) + '</div>';
+            } else if (sr.kind === 'photo') {
+              bodyHtml =
+                '<img class="sr-photo" src="' + sr.photoUrl + '" alt="Photo reply" />' +
+                (sr.text ? '<div class="sr-text">' + escapeText(sr.text) + '</div>' : '');
+            } else {
+              bodyHtml = '<div class="sr-text">' + escapeText(sr.text) + '</div>';
+            }
+
+            html +=
+              '<div class="msg-row ' + rowCls + '">' +
+                '<div class="status-reply-bubble">' +
+                  '<div class="sr-preview-box">' +
+                    '<img class="sr-thumb" src="' + sr.thumb + '" alt="Status preview" />' +
+                    '<div class="sr-meta">' +
+                      '<p class="sr-label">' + escapeText(sr.label) + ' · ' + escapeText(sr.statusTime || '') + '</p>' +
+                      '<p class="sr-caption">' + escapeText(sr.caption || 'Status') + '</p>' +
+                    '</div>' +
+                  '</div>' +
+                  bodyHtml +
+                '</div>' +
+                '<div class="msg-meta">' + escapeText(m.time) + ticksHtml + '</div>' +
+              '</div>';
+          } else {
+            html +=
+              '<div class="msg-row ' + rowCls + '">' +
+                '<div class="msg-bubble">' + escapeText(m.text) + '</div>' +
+                '<div class="msg-meta">' + escapeText(m.time) + ticksHtml + '</div>' +
+              '</div>';
+          }
+        });
+
+        els.dmMessages.innerHTML = html;
+        els.dmMessages.scrollTop = els.dmMessages.scrollHeight;
+      }
+
+      function openDm(contactId) {
+        var c = getContact(contactId);
+        if (!c) return;
+        c.unread = 0;
+        state.activeDmId = contactId;
+        renderDmHeader(c);
+        renderDmMessages(contactId);
+        els.dmView.classList.add('open');
+        renderChatList();
+      }
+
+      function closeDm() {
+        state.activeDmId = null;
+        els.dmView.classList.remove('open');
+        renderChatList();
+      }
+
+      function startViewerProgress() {
+        stopViewerProgress();
+        state.viewerProgress = 0;
+        state.viewerTimer = setInterval(function () {
+          if (els.reshareSheet.classList.contains('open') ||
+              els.forwardSheet.classList.contains('open') ||
+              els.svPickerDrawer.classList.contains('open') ||
+              document.activeElement === els.svReplyInput) {
+            return;
+          }
+          state.viewerProgress += 1.6;
+          var activeFill = document.getElementById('svFill-' + state.viewerIndex);
+          if (activeFill) activeFill.style.width = Math.min(100, state.viewerProgress) + '%';
+          if (state.viewerProgress >= 100) {
+            nextStatusSlide();
+          }
+        }, 80);
+      }
+
+      function stopViewerProgress() {
+        if (state.viewerTimer) {
+          clearInterval(state.viewerTimer);
+          state.viewerTimer = null;
+        }
+      }
+
+      function renderViewer() {
+        var owner = getViewerOwner();
+        var item = getCurrentStatus();
+        if (!owner || !item) {
+          closeStatusViewer();
+          return;
+        }
+
+        if (owner.id !== 'me') {
+          owner.hasViewedStatus = true;
+          renderStatusStrip();
+          renderChatList();
+        }
+
+        var barsHtml = '';
+        owner.statuses.forEach(function (_, idx) {
+          var width = idx < state.viewerIndex ? '100%' : '0%';
+          barsHtml += '<div class="sv-bar"><div class="sv-bar-fill" id="svFill-' + idx + '" style="width:' + width + '"></div></div>';
+        });
+        els.svProgressRow.innerHTML = barsHtml;
+
+        els.svAvatar.src = owner.avatar;
+        els.svName.textContent = owner.name;
+        els.svTime.textContent = item.time;
+        els.svResharedTag.style.display = item.reshared ? 'inline-block' : 'none';
+        els.svMediaImg.src = item.image;
+        els.svCaption.textContent = item.caption || '';
+        els.svCaption.style.display = item.caption ? 'block' : 'none';
+        var isOwnStatus = owner.id === 'me';
+        var views = typeof item.views === 'number' ? item.views : 0;
+
+        els.svTopViewersBtn.style.display = isOwnStatus ? 'inline-flex' : 'none';
+        els.svTopDeleteBtn.style.display = isOwnStatus ? 'inline-flex' : 'none';
+        els.svTopViewersCount.textContent = String(views);
+
+        els.svOwnActions.style.display = isOwnStatus ? 'flex' : 'none';
+        els.svOwnViewersLabel.textContent = 'Viewed by ' + views;
+
+        els.svOtherActions.style.display = isOwnStatus ? 'none' : 'flex';
+        els.svReplyForm.style.display = isOwnStatus ? 'none' : 'flex';
+        if (isOwnStatus) els.svPickerDrawer.classList.remove('open');
+
+        els.svReplyInput.placeholder = isOwnStatus ? '' : 'Reply to ' + owner.name.split(' ')[0] + '...';
+
+        els.svLikeIcon.textContent = item.liked ? '♥' : '♡';
+        els.svLikeLabel.textContent = item.liked ? 'Liked' : 'Like';
+        els.svLikeBtn.className = 'sv-action-btn' + (item.liked ? ' liked' : '');
+
+        startViewerProgress();
+      }
+
+      function openStatusViewer(ownerId, index) {
+        state.viewerOwnerId = ownerId;
+        state.viewerIndex = index || 0;
+        els.svPickerDrawer.classList.remove('open');
+        els.statusViewer.classList.add('open');
+        renderViewer();
+      }
+
+      function closeStatusViewer() {
+        stopViewerProgress();
+        els.statusViewer.classList.remove('open');
+        els.svPickerDrawer.classList.remove('open');
+      }
+
+      function nextStatusSlide() {
+        var owner = getViewerOwner();
+        if (!owner) return closeStatusViewer();
+        if (state.viewerIndex + 1 < owner.statuses.length) {
+          state.viewerIndex += 1;
+          renderViewer();
+        } else {
+          closeStatusViewer();
+        }
+      }
+
+      function prevStatusSlide() {
+        if (state.viewerIndex > 0) {
+          state.viewerIndex -= 1;
+          renderViewer();
+        } else {
+          state.viewerProgress = 0;
+        }
+      }
+
+      function sendStatusReplyToDm(payload) {
+        var owner = getViewerOwner();
+        var item = getCurrentStatus();
+        if (!owner || !item) return;
+
+        var targetId = owner.id === 'me' ? state.contacts[0].id : owner.id;
+        var target = getContact(targetId);
+        if (!target) return;
+
+        if (!state.messagesByContact[targetId]) state.messagesByContact[targetId] = [];
+
+        var statusReply = {
+          kind: payload.kind,
+          label: owner.id === 'me' ? 'Replied to your status' : "Replied to " + target.name.split(' ')[0] + "'s status",
+          statusTime: item.time,
+          caption: item.caption || 'Status',
+          thumb: item.image,
+          text: payload.text || '',
+          emoji: payload.emoji || '',
+          stickerUrl: payload.stickerUrl || '',
+          stickerLabel: payload.stickerLabel || 'Sticker',
+          photoUrl: payload.photoUrl || ''
+        };
+
+        state.messagesByContact[targetId].push({
+          id: 'sr-' + Date.now(),
+          mine: true,
+          time: nowLabel(),
+          ticks: 1,
+          statusReply: statusReply
+        });
+
+        els.svReplyInput.value = '';
+        closeStatusViewer();
+        openDm(targetId);
+        showToast('Sent reply to ' + target.name.split(' ')[0]);
+      }
+
+      function buildPickers() {
+        els.svEmojiRow.innerHTML = EMOJIS.map(function (em) {
+          return '<button type="button" class="emoji-btn" data-emoji="' + em + '">' + em + '</button>';
+        }).join('');
+
+        Array.prototype.forEach.call(els.svEmojiRow.querySelectorAll('[data-emoji]'), function (btn) {
+          btn.addEventListener('click', function () {
+            sendStatusReplyToDm({ kind: 'emoji', emoji: btn.getAttribute('data-emoji') });
+          });
+        });
+
+        els.svStickerGrid.innerHTML = STICKERS.map(function (st) {
+          return (
+            '<button type="button" class="sticker-card" data-sticker="' + st.id + '">' +
+              '<img src="' + st.url + '" alt="' + st.label + '" />' +
+              '<span>' + st.label + '</span>' +
+            '</button>'
+          );
+        }).join('');
+
+        Array.prototype.forEach.call(els.svStickerGrid.querySelectorAll('[data-sticker]'), function (btn) {
+          btn.addEventListener('click', function () {
+            var id = btn.getAttribute('data-sticker');
+            var found = STICKERS.find(function (s) { return s.id === id; });
+            if (found) {
+              sendStatusReplyToDm({ kind: 'sticker', stickerUrl: found.url, stickerLabel: 'Sticker' });
+            }
+          });
+        });
+      }
+
+      function openReshareSheet() {
+        var owner = getViewerOwner();
+        if (!owner || owner.id === 'me') return;
+        els.reshareSheet.classList.add('open');
+      }
+
+      function closeReshareSheet() {
+        els.reshareSheet.classList.remove('open');
+      }
+
+      function openForwardSheet() {
+        closeReshareSheet();
+        var item = getCurrentStatus();
+        if (!item) return;
+
+        els.forwardList.innerHTML = state.contacts.map(function (c) {
+          return (
+            '<button type="button" class="forward-row" data-forward-to="' + c.id + '">' +
+              '<span class="avatar-wrap ' + ringClassForContact(c) + '">' +
+                '<img class="avatar-img sm" src="' + c.avatar + '" alt="' + c.name + '" />' +
+                (c.online ? '<span class="online-dot"></span>' : '') +
+              '</span>' +
+              '<span style="font-size:14px;font-weight:700;flex:1;">' + c.name + '</span>' +
+              '<span style="font-size:12px;font-weight:700;color:#A855F7;">Send</span>' +
+            '</button>'
+          );
+        }).join('');
+
+        Array.prototype.forEach.call(els.forwardList.querySelectorAll('[data-forward-to]'), function (btn) {
+          btn.addEventListener('click', function () {
+            var targetId = btn.getAttribute('data-forward-to');
+            var target = getContact(targetId);
+            if (!target) return;
+            if (!state.messagesByContact[targetId]) state.messagesByContact[targetId] = [];
+            state.messagesByContact[targetId].push({
+              id: 'fw-' + Date.now(),
+              mine: true,
+              time: nowLabel(),
+              ticks: 1,
+              statusReply: {
+                kind: 'text',
+                label: 'Forwarded status',
+                statusTime: item.time,
+                caption: item.caption || 'Status',
+                thumb: item.image,
+                text: item.caption || 'Check out this status!'
+              }
+            });
+            els.forwardSheet.classList.remove('open');
+            closeStatusViewer();
+            openDm(targetId);
+            showToast('Forwarded to ' + target.name.split(' ')[0]);
+          });
+        });
+
+        els.forwardSheet.classList.add('open');
+      }
+
+      function openNewStatusSheet() {
+        els.newStatusSheet.classList.add('open');
+      }
+
+      function closeNewStatusSheet() {
+        els.newStatusSheet.classList.remove('open');
+      }
+
+      // Wire events
+      els.dmBackBtn.addEventListener('click', closeDm);
+      els.dmAvatarBtn.addEventListener('click', function () {
+        var c = getContact(state.activeDmId);
+        if (c && c.statuses.length) openStatusViewer(c.id, 0);
+      });
+      els.dmToggleTypingBtn.addEventListener('click', function () {
+        var c = getContact(state.activeDmId);
+        if (!c) return;
+        c.typing = !c.typing;
+        renderDmHeader(c);
+        renderChatList();
+        showToast(c.typing ? 'Showing purple Typing...' : 'Typing preview off');
+      });
+      els.dmComposer.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var text = els.dmInput.value.trim();
+        if (!text || !state.activeDmId) return;
+        if (!state.messagesByContact[state.activeDmId]) state.messagesByContact[state.activeDmId] = [];
+        state.messagesByContact[state.activeDmId].push({
+          id: 'msg-' + Date.now(),
+          mine: true,
+          text: text,
+          time: nowLabel(),
+          ticks: 1,
+          statusReply: null
+        });
+        els.dmInput.value = '';
+        renderDmMessages(state.activeDmId);
+        renderChatList();
+      });
+
+      els.svCloseBtn.addEventListener('click', closeStatusViewer);
+      els.svTapLeft.addEventListener('click', prevStatusSlide);
+      els.svTapRight.addEventListener('click', nextStatusSlide);
+
+      function deleteCurrentOwnStatus() {
+        if (state.viewerOwnerId !== 'me') return;
+        state.myStatuses.splice(state.viewerIndex, 1);
+        renderStatusStrip();
+        if (state.myStatuses.length === 0) {
+          closeStatusViewer();
+        } else {
+          state.viewerIndex = Math.min(state.viewerIndex, state.myStatuses.length - 1);
+          renderViewer();
+        }
+        showToast('Status deleted');
+      }
+
+      function showOwnViewsToast() {
+        var item = getCurrentStatus();
+        var views = item && typeof item.views === 'number' ? item.views : 0;
+        showToast('Viewed by ' + views + (views === 1 ? ' person' : ' people'));
+      }
+
+      els.svTopViewersBtn.addEventListener('click', showOwnViewsToast);
+      els.svOwnViewersBtn.addEventListener('click', showOwnViewsToast);
+      els.svTopDeleteBtn.addEventListener('click', deleteCurrentOwnStatus);
+      els.svOwnDeleteBtn.addEventListener('click', deleteCurrentOwnStatus);
+
+      // Long-press on status stage opens Reshare sheet (ONLY for other people's statuses)
+      function startLongPress() {
+        clearTimeout(state.longPressTimer);
+        if (state.viewerOwnerId === 'me') return;
+        state.longPressTimer = setTimeout(openReshareSheet, 550);
+      }
+      function cancelLongPress() {
+        clearTimeout(state.longPressTimer);
+      }
+      els.svStage.addEventListener('touchstart', startLongPress, { passive: true });
+      els.svStage.addEventListener('touchend', cancelLongPress);
+      els.svStage.addEventListener('touchmove', cancelLongPress);
+      els.svStage.addEventListener('mousedown', startLongPress);
+      els.svStage.addEventListener('mouseup', cancelLongPress);
+      els.svStage.addEventListener('mouseleave', cancelLongPress);
+      els.svStage.addEventListener('contextmenu', function (e) {
+        e.preventDefault();
+        if (state.viewerOwnerId !== 'me') openReshareSheet();
+      });
+
+      els.svLikeBtn.addEventListener('click', function () {
+        var item = getCurrentStatus();
+        if (!item) return;
+        item.liked = !item.liked;
+        els.svLikeIcon.textContent = item.liked ? '♥' : '♡';
+        els.svLikeLabel.textContent = item.liked ? 'Liked' : 'Like';
+        els.svLikeBtn.className = 'sv-action-btn' + (item.liked ? ' liked' : '');
+        showToast(item.liked ? 'Liked status 💜' : 'Like removed');
+      });
+
+      els.svPickerToggleBtn.addEventListener('click', function () {
+        els.svPickerDrawer.classList.toggle('open');
+      });
+
+      els.svPhotoReplyBtn.addEventListener('click', function () {
+        els.svPhotoInput.click();
+      });
+      els.svPhotoInput.addEventListener('change', function () {
+        var file = els.svPhotoInput.files && els.svPhotoInput.files[0];
+        if (!file) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          sendStatusReplyToDm({
+            kind: 'photo',
+            photoUrl: reader.result,
+            text: els.svReplyInput.value.trim()
+          });
+          els.svPhotoInput.value = '';
+        };
+        reader.readAsDataURL(file);
+      });
+
+      els.svReplyForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var text = els.svReplyInput.value.trim();
+        if (!text) return;
+        sendStatusReplyToDm({ kind: 'text', text: text });
+      });
+
+      els.svReshareBtn.addEventListener('click', openReshareSheet);
+      els.closeReshareSheetBtn.addEventListener('click', closeReshareSheet);
+      els.reshareSheet.addEventListener('click', function (e) {
+        if (e.target === els.reshareSheet) closeReshareSheet();
+      });
+      els.reshareToMyStatusBtn.addEventListener('click', function () {
+        var item = getCurrentStatus();
+        if (!item) return;
+        state.myStatuses.unshift({
+          id: 'my-rs-' + Date.now(),
+          image: item.image,
+          caption: item.caption,
+          time: 'Just now',
+          liked: false,
+          reshared: true
+        });
+        closeReshareSheet();
+        renderStatusStrip();
+        showToast('Reshared to My Status!');
+      });
+      els.forwardToChatBtn.addEventListener('click', openForwardSheet);
+      els.closeForwardSheetBtn.addEventListener('click', function () {
+        els.forwardSheet.classList.remove('open');
+      });
+      els.forwardSheet.addEventListener('click', function (e) {
+        if (e.target === els.forwardSheet) els.forwardSheet.classList.remove('open');
+      });
+
+      els.openNewStatusBtn.addEventListener('click', openNewStatusSheet);
+      els.closeNewStatusBtn.addEventListener('click', closeNewStatusSheet);
+      els.newStatusSheet.addEventListener('click', function (e) {
+        if (e.target === els.newStatusSheet) closeNewStatusSheet();
+      });
+      els.postTextStatusBtn.addEventListener('click', function () {
+        var caption = els.newStatusCaption.value.trim() || 'Purple vibes at Kenpoly Bori!';
+        state.myStatuses.unshift({
+          id: 'my-' + Date.now(),
+          image: makeStatusCard('My Update', caption.slice(0, 32), '#3B0764', '#A855F7', 'MY STATUS'),
+          caption: caption,
+          time: 'Just now',
+          liked: false,
+          reshared: false
+        });
+        els.newStatusCaption.value = '';
+        closeNewStatusSheet();
+        renderStatusStrip();
+        showToast('Posted to My Status!');
+      });
+      els.pickStatusPhotoBtn.addEventListener('click', function () {
+        els.newStatusFileInput.click();
+      });
+      els.newStatusFileInput.addEventListener('change', function () {
+        var file = els.newStatusFileInput.files && els.newStatusFileInput.files[0];
+        if (!file) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          state.myStatuses.unshift({
+            id: 'my-img-' + Date.now(),
+            image: reader.result,
+            caption: els.newStatusCaption.value.trim(),
+            time: 'Just now',
+            liked: false,
+            reshared: false
+          });
+          els.newStatusCaption.value = '';
+          els.newStatusFileInput.value = '';
+          closeNewStatusSheet();
+          renderStatusStrip();
+          showToast('Photo added to My Status!');
+        };
+        reader.readAsDataURL(file);
+      });
+
+      // Init
+      buildPickers();
+      renderStatusStrip();
+      renderChatList();
+    })();
+  </script>
+</body>
+</html>

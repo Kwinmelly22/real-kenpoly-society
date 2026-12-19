@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   BadgeCheck,
+  Bookmark,
   Copy,
-  CornerUpLeft,
   Edit3,
   Flag,
   Heart,
@@ -28,6 +28,11 @@ import { formatDuration, formatRelativeTime } from '../utils/time';
 import { formatVideoDuration, inspectVideoFile } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
 import { VoiceNotePlayer } from './ChatMedia';
+import {
+  CommentActionRow,
+  CommentInlineEditor,
+  buildThreadedComments,
+} from './CommentControls';
 import { FullscreenMediaModal, PostVideoPlayer, SwipeablePhotoGallery } from './MediaViewer';
 
 const MAX_COMMENT_PHOTOS = 5;
@@ -37,8 +42,13 @@ interface PostCardProps {
   token: string;
   currentUserId: string;
   currentUserIsOwner: boolean;
+  statusRing?: 'none' | 'unviewed' | 'viewed';
+  onOpenStatus?: (userId: string) => void;
   onLikeUpdated: (postId: string, liked: boolean, likesCount: number) => void;
   onCommentAdded: (postId: string, comment: PostComment, commentsCount: number) => void;
+  onCommentMutated?: (postId: string, comments: PostComment[], commentsCount: number) => void;
+  onShareUpdated?: (postId: string, sharesCount: number) => void;
+  onBookmarkUpdated?: (postId: string, bookmarked: boolean, bookmarksCount: number) => void;
   onPostUpdated: (updatedPost: Post) => void;
   onPostDeleted: (postId: string) => void;
   onPostPinned?: (postId: string, isPinned: boolean) => void;
@@ -52,8 +62,13 @@ export function PostCard({
   token,
   currentUserId,
   currentUserIsOwner,
+  statusRing = 'none',
+  onOpenStatus,
   onLikeUpdated,
   onCommentAdded,
+  onCommentMutated,
+  onShareUpdated,
+  onBookmarkUpdated,
   onPostUpdated,
   onPostDeleted,
   onPostPinned,
@@ -69,6 +84,13 @@ export function PostCard({
   const [commentVideoPreview, setCommentVideoPreview] = useState<string | null>(null);
   const [commentVideoDuration, setCommentVideoDuration] = useState<number | null>(null);
   const [replyingTo, setReplyingTo] = useState<PostComment | null>(null);
+  const [localComments, setLocalComments] = useState<PostComment[]>(post.comments);
+  const [localCommentsCount, setLocalCommentsCount] = useState<number>(post.commentsCount);
+  const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
+  const [savingCommentId, setSavingCommentId] = useState<string | null>(null);
+  const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
+  const [likingCommentIds, setLikingCommentIds] = useState<Record<string, boolean>>({});
+  const [commentHeartPopId, setCommentHeartPopId] = useState<string | null>(null);
   const [liking, setLiking] = useState(false);
   const [commenting, setCommenting] = useState(false);
   const [commentError, setCommentError] = useState('');
@@ -101,6 +123,8 @@ export function PostCard({
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [pinBusy, setPinBusy] = useState(false);
   const [reportBusy, setReportBusy] = useState(false);
+  const [bookmarkBusy, setBookmarkBusy] = useState(false);
+  const [heartBursts, setHeartBursts] = useState<Array<{ id: number; x: number; y: number }>>([]);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const commentPhotoInputRef = useRef<HTMLInputElement | null>(null);
@@ -108,13 +132,23 @@ export function PostCard({
   const commentUrlsRef = useRef<string[]>([]);
   const likeBusyRef = useRef(false);
   const commentBusyRef = useRef(false);
+  const lastTapRef = useRef<number>(0);
+  const burstIdRef = useRef<number>(0);
+  const mediaContainerRef = useRef<HTMLDivElement | null>(null);
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
+  const commentLastTapRef = useRef<{ id: string; time: number }>({ id: '', time: 0 });
 
   const isPostOwner = post.userId === currentUserId;
-  const canEditOrDelete = isPostOwner || currentUserIsOwner;
+  const canEditOrDelete = isPostOwner;
 
   useEffect(() => {
     setEditCaption(post.caption);
   }, [post.caption]);
+
+  useEffect(() => {
+    setLocalComments(post.comments);
+    setLocalCommentsCount(post.commentsCount);
+  }, [post.comments, post.commentsCount]);
 
   useEffect(() => {
     const urls = [...commentPhotoPreviews];
@@ -462,12 +496,178 @@ export function PostCard({
       setCommentText('');
       setReplyingTo(null);
       clearCommentAttachments();
-      onCommentAdded(post.id, data.comment as PostComment, data.commentsCount as number);
+      const added = data.comment as PostComment;
+      const nextCount = typeof data.commentsCount === 'number' ? data.commentsCount : localCommentsCount + 1;
+      setLocalComments((prev) => [...prev, added]);
+      setLocalCommentsCount(nextCount);
+      onCommentAdded(post.id, added, nextCount);
     } catch {
       setCommentError('Network error. Please try again.');
     } finally {
       commentBusyRef.current = false;
       setCommenting(false);
+    }
+  }
+
+  function startReplyToComment(comment: PostComment) {
+    setEditingCommentId(null);
+    setReplyingTo(comment);
+    const mention = comment.author.nickname ? `@${comment.author.nickname} ` : '';
+    setCommentText((prev) => {
+      if (mention && !prev.startsWith(mention)) {
+        return mention;
+      }
+      return prev || mention;
+    });
+    window.setTimeout(() => {
+      commentInputRef.current?.focus();
+    }, 30);
+  }
+
+  function syncCommentsChange(nextComments: PostComment[], nextCount: number) {
+    setLocalComments(nextComments);
+    setLocalCommentsCount(nextCount);
+    onCommentMutated?.(post.id, nextComments, nextCount);
+  }
+
+  async function handleToggleCommentLike(comment: PostComment, forceLikeOnly = false) {
+    if (likingCommentIds[comment.id]) return;
+    const prevLiked = Boolean(comment.likedByMe);
+    const prevCount = comment.likesCount ?? 0;
+    if (forceLikeOnly && prevLiked) {
+      setCommentHeartPopId(comment.id);
+      window.setTimeout(() => setCommentHeartPopId((cur) => (cur === comment.id ? null : cur)), 500);
+      return;
+    }
+
+    const nextLiked = !prevLiked;
+    const nextCount = nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
+    if (forceLikeOnly) {
+      setCommentHeartPopId(comment.id);
+      window.setTimeout(() => setCommentHeartPopId((cur) => (cur === comment.id ? null : cur)), 500);
+    }
+
+    const optimistic = localComments.map((c) =>
+      c.id === comment.id ? { ...c, likedByMe: nextLiked, likesCount: nextCount } : c,
+    );
+    syncCommentsChange(optimistic, localCommentsCount);
+    setLikingCommentIds((prev) => ({ ...prev, [comment.id]: true }));
+
+    try {
+      const res = await fetchWithTimeout(
+        `/api/posts/${encodeURIComponent(post.id)}/comments/${encodeURIComponent(comment.id)}/like`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.liked === 'boolean' && typeof data.likesCount === 'number') {
+        const reconciled = optimistic.map((c) =>
+          c.id === comment.id
+            ? { ...c, likedByMe: data.liked as boolean, likesCount: data.likesCount as number }
+            : c,
+        );
+        syncCommentsChange(reconciled, localCommentsCount);
+      } else {
+        const reverted = localComments.map((c) =>
+          c.id === comment.id ? { ...c, likedByMe: prevLiked, likesCount: prevCount } : c,
+        );
+        syncCommentsChange(reverted, localCommentsCount);
+      }
+    } catch {
+      const reverted = localComments.map((c) =>
+        c.id === comment.id ? { ...c, likedByMe: prevLiked, likesCount: prevCount } : c,
+      );
+      syncCommentsChange(reverted, localCommentsCount);
+    } finally {
+      setLikingCommentIds((prev) => {
+        const next = { ...prev };
+        delete next[comment.id];
+        return next;
+      });
+    }
+  }
+
+  function handleCommentTouchEnd(comment: PostComment) {
+    const now = Date.now();
+    if (
+      commentLastTapRef.current.id === comment.id &&
+      now - commentLastTapRef.current.time < 280
+    ) {
+      commentLastTapRef.current = { id: '', time: 0 };
+      void handleToggleCommentLike(comment, true);
+      return;
+    }
+    commentLastTapRef.current = { id: comment.id, time: now };
+  }
+
+  async function handleSaveCommentEdit(commentId: string, nextContent: string) {
+    if (savingCommentId) return;
+    setSavingCommentId(commentId);
+    setCommentError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/posts/${encodeURIComponent(post.id)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ content: nextContent }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCommentError(typeof data.error === 'string' ? data.error : 'Could not update comment.');
+        return;
+      }
+      const nextEditedAt = typeof data.editedAt === 'number' ? data.editedAt : Date.now();
+      const updatedList = localComments.map((c) =>
+        c.id === commentId ? { ...c, content: nextContent, editedAt: nextEditedAt } : c,
+      );
+      syncCommentsChange(updatedList, localCommentsCount);
+      setEditingCommentId(null);
+      onShareToast('Comment updated.');
+    } catch {
+      setCommentError('Network error. Could not update comment.');
+    } finally {
+      setSavingCommentId(null);
+    }
+  }
+
+  async function handleDeleteComment(commentId: string) {
+    if (deletingCommentId) return;
+    setDeletingCommentId(commentId);
+    setCommentError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/posts/${encodeURIComponent(post.id)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCommentError(typeof data.error === 'string' ? data.error : 'Could not delete comment.');
+        return;
+      }
+      const nextList = localComments.filter((c) => c.id !== commentId);
+      const nextCount =
+        typeof data.commentsCount === 'number' ? data.commentsCount : Math.max(0, localCommentsCount - 1);
+      syncCommentsChange(nextList, nextCount);
+      if (replyingTo?.id === commentId) setReplyingTo(null);
+      if (editingCommentId === commentId) setEditingCommentId(null);
+      onShareToast('Comment deleted.');
+    } catch {
+      setCommentError('Network error. Could not delete comment.');
+    } finally {
+      setDeletingCommentId(null);
     }
   }
 
@@ -536,7 +736,7 @@ export function PostCard({
   }
 
   async function handleTogglePin() {
-    if (!currentUserIsOwner || pinBusy) return;
+    if (!isPostOwner || pinBusy) return;
     setMenuOpen(false);
     setPinBusy(true);
     try {
@@ -595,11 +795,90 @@ export function PostCard({
     onShareToast(link);
   }
 
+  function triggerHeartBurst(clientX: number, clientY: number) {
+    const rect = mediaContainerRef.current?.getBoundingClientRect();
+    const x = rect ? Math.max(20, Math.min(rect.width - 20, clientX - rect.left)) : 160;
+    const y = rect ? Math.max(20, Math.min(rect.height - 20, clientY - rect.top)) : 160;
+    const id = ++burstIdRef.current;
+    setHeartBursts((prev) => [...prev.slice(-4), { id, x, y }]);
+    window.setTimeout(() => {
+      setHeartBursts((prev) => prev.filter((item) => item.id !== id));
+    }, 880);
+  }
+
+  function handleDoubleTapLike(clientX: number, clientY: number) {
+    triggerHeartBurst(clientX, clientY);
+    if (!post.likedByMe) {
+      void handleToggleLike();
+    }
+  }
+
+  function handleMediaPointerTap(clientX: number, clientY: number) {
+    const now = Date.now();
+    if (now - lastTapRef.current < 280) {
+      lastTapRef.current = 0;
+      handleDoubleTapLike(clientX, clientY);
+      return;
+    }
+    lastTapRef.current = now;
+  }
+
+  async function handleToggleBookmark() {
+    if (bookmarkBusy) return;
+    const prevSaved = Boolean(post.bookmarkedByMe);
+    const prevCount = post.bookmarksCount ?? 0;
+    const nextSaved = !prevSaved;
+    const nextCount = nextSaved ? prevCount + 1 : Math.max(0, prevCount - 1);
+    onBookmarkUpdated?.(post.id, nextSaved, nextCount);
+    setBookmarkBusy(true);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/posts/${encodeURIComponent(post.id)}/bookmark`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.bookmarked === 'boolean') {
+        onBookmarkUpdated?.(
+          post.id,
+          data.bookmarked,
+          typeof data.bookmarksCount === 'number' ? data.bookmarksCount : nextCount,
+        );
+        onShareToast(data.bookmarked ? 'Saved to bookmarks.' : 'Removed from bookmarks.');
+      } else {
+        onBookmarkUpdated?.(post.id, prevSaved, prevCount);
+      }
+    } catch {
+      onBookmarkUpdated?.(post.id, prevSaved, prevCount);
+    } finally {
+      setBookmarkBusy(false);
+    }
+  }
+
   async function handleShare() {
     const shareText = `${post.author.fullName} (@${post.author.nickname}) on Real Kenpoly Society${
       post.caption ? `: "${post.caption}"` : ''
     }`;
     const link = `${window.location.origin}/?post=${encodeURIComponent(post.id)}`;
+    void fetchWithTimeout(
+      `/api/posts/${encodeURIComponent(post.id)}/share`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      },
+      DEFAULT_FETCH_TIMEOUT_MS,
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && typeof data.sharesCount === 'number') {
+          onShareUpdated?.(post.id, data.sharesCount);
+        }
+      })
+      .catch(() => {});
+
     try {
       if (navigator.share) {
         await navigator.share({
@@ -611,7 +890,7 @@ export function PostCard({
       }
       if (navigator.clipboard) {
         await navigator.clipboard.writeText(`${shareText} ${link}`);
-        onShareToast('Post copied to clipboard.');
+        onShareToast('Post link copied to share.');
         return;
       }
       onShareToast('Ready to share.');
@@ -639,13 +918,20 @@ export function PostCard({
       )}
 
       {/* Post Header */}
-      <div className="flex items-center justify-between gap-3 px-4 py-3">
-        <div className="flex items-center gap-3 min-w-0">
+      <div className="flex items-center justify-between gap-3 px-3.5 py-3">
+        <div className="flex items-center gap-2.5 min-w-0">
           <Avatar
             src={post.author.profilePhoto}
             alt={post.author.fullName}
             size="md"
-            onClick={() => onOpenProfile(post.author.id)}
+            statusRing={statusRing}
+            onClick={() => {
+              if (statusRing !== 'none' && onOpenStatus) {
+                onOpenStatus(post.author.id);
+              } else {
+                onOpenProfile(post.author.id);
+              }
+            }}
           />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -691,6 +977,14 @@ export function PostCard({
                   <span aria-hidden="true">·</span>
                   <span className="text-[11px] font-medium text-[#6D28D9] dark:text-[#C4B5FD] shrink-0">
                     Edited
+                  </span>
+                </>
+              )}
+              {post.isSponsored && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#7C3AED] text-white text-[10px] font-bold tracking-wide shrink-0">
+                    Sponsored
                   </span>
                 </>
               )}
@@ -750,7 +1044,7 @@ export function PostCard({
                 </>
               )}
 
-              {currentUserIsOwner && (
+              {isPostOwner && (
                 <button
                   type="button"
                   role="menuitem"
@@ -837,56 +1131,99 @@ export function PostCard({
         </form>
       )}
 
-      {/* Post Media / Text Body */}
-      {photoUrls.length > 0 && (
-        <div className="border-y border-zinc-100 dark:border-[#221F2D]">
-          <SwipeablePhotoGallery
-            images={photoUrls}
-            altPrefix={post.caption || `Post by ${post.author.fullName}`}
-            onOpenFullscreen={(idx) => {
-              setViewerImages(photoUrls);
-              setViewerIndex(idx);
-            }}
-          />
-        </div>
-      )}
+      {/* Post Media / Text Body (Instagram 4:5 Ratio + Double-Tap Purple Heart) */}
+      {(photoUrls.length > 0 || (post.type === 'video' && post.mediaUrl)) && (
+        <div
+          ref={mediaContainerRef}
+          onDoubleClick={(e) => handleDoubleTapLike(e.clientX, e.clientY)}
+          onTouchEnd={(e) => {
+            const touch = e.changedTouches?.[0];
+            if (touch) handleMediaPointerTap(touch.clientX, touch.clientY);
+          }}
+          className="relative border-y border-zinc-100 dark:border-[#221F2D] bg-black overflow-hidden"
+        >
+          {photoUrls.length > 0 ? (
+            <SwipeablePhotoGallery
+              images={photoUrls}
+              altPrefix={post.caption || `Post by ${post.author.fullName}`}
+              aspectClass="aspect-[4/5] max-h-[580px]"
+              onOpenFullscreen={(idx) => {
+                setViewerImages(photoUrls);
+                setViewerIndex(idx);
+              }}
+            />
+          ) : (
+            post.type === 'video' &&
+            post.mediaUrl && (
+              <PostVideoPlayer
+                src={post.mediaUrl}
+                aspectClass="aspect-[4/5] w-full max-h-[580px]"
+              />
+            )
+          )}
 
-      {post.type === 'video' && post.mediaUrl && (
-        <div className="border-y border-zinc-100 dark:border-[#221F2D]">
-          <PostVideoPlayer src={post.mediaUrl} />
+          {/* Animated Double-Tap Purple Heart Burst */}
+          {heartBursts.map((burst) => (
+            <span
+              key={burst.id}
+              aria-hidden="true"
+              style={{ left: burst.x, top: burst.y }}
+              className="fyp-heart-burst pointer-events-none absolute z-30"
+            >
+              <Heart
+                size={96}
+                className="fill-[#A855F7] text-[#A855F7] drop-shadow-[0_6px_24px_rgba(168,85,247,0.65)]"
+              />
+            </span>
+          ))}
         </div>
       )}
 
       {post.type === 'text' && !editingInline && (
-        <div className="px-4 py-3.5 bg-[#FAFAFC] dark:bg-[#191622] border-y border-zinc-100 dark:border-[#221F2D]">
-          <p className="text-[15px] leading-relaxed text-zinc-900 dark:text-[#F4F4F7] whitespace-pre-wrap break-words">
+        <div
+          ref={mediaContainerRef}
+          onDoubleClick={(e) => handleDoubleTapLike(e.clientX, e.clientY)}
+          className="relative px-5 py-7 bg-gradient-to-br from-[#FAF8FF] via-white to-[#F3EFFA] dark:from-[#1B152A] dark:via-[#14121B] dark:to-[#1F1733] border-y border-zinc-100 dark:border-[#221F2D]"
+        >
+          <p className="text-[16px] leading-relaxed text-zinc-900 dark:text-[#F4F4F7] whitespace-pre-wrap break-words">
             {post.caption}
           </p>
+          {heartBursts.map((burst) => (
+            <span
+              key={burst.id}
+              aria-hidden="true"
+              style={{ left: burst.x, top: burst.y }}
+              className="fyp-heart-burst pointer-events-none absolute z-30"
+            >
+              <Heart
+                size={84}
+                className="fill-[#A855F7] text-[#A855F7] drop-shadow-[0_6px_20px_rgba(168,85,247,0.55)]"
+              />
+            </span>
+          ))}
         </div>
       )}
 
-      {/* Action Bar */}
-      <div className="px-2 pt-1.5 pb-1 flex items-center justify-between">
-        <div className="flex items-center gap-1">
+      {/* Instagram Horizontal Action Bar: Like, Comment, Share ... Bookmark on right */}
+      <div className="px-2.5 pt-1.5 pb-0.5 flex items-center justify-between">
+        <div className="flex items-center gap-0.5">
           <button
             type="button"
             onClick={handleToggleLike}
             disabled={liking}
             aria-label={post.likedByMe ? 'Unlike post' : 'Like post'}
             aria-pressed={post.likedByMe}
-            className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
+            className="min-w-[42px] min-h-[42px] px-2 flex items-center justify-center rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-[#F5F3FF] dark:hover:bg-[#211C30] transition-transform active:scale-90 cursor-pointer"
           >
             <Heart
-              size={20}
+              size={24}
+              strokeWidth={post.likedByMe ? 0 : 2}
               className={
                 post.likedByMe
-                  ? 'fill-[#5B21B6] text-[#5B21B6] dark:fill-[#A78BFA] dark:text-[#A78BFA]'
+                  ? 'fill-[#A855F7] text-[#A855F7]'
                   : 'text-zinc-800 dark:text-zinc-200'
               }
             />
-            <span className="text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-              {post.likesCount}
-            </span>
           </button>
 
           <button
@@ -894,33 +1231,60 @@ export function PostCard({
             onClick={() => setCommentsOpen((prev) => !prev)}
             aria-label="Open comments"
             aria-expanded={commentsOpen}
-            className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
+            className="min-w-[42px] min-h-[42px] px-2 flex items-center justify-center rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-[#F5F3FF] dark:hover:bg-[#211C30] transition-colors cursor-pointer"
           >
-            <MessageCircle size={20} />
-            <span className="text-xs font-semibold">Comment</span>
-            <span className="text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-              {post.commentsCount}
-            </span>
+            <MessageCircle size={23} strokeWidth={2} />
           </button>
 
           <button
             type="button"
             onClick={handleShare}
             aria-label="Share post"
-            className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30] transition-colors cursor-pointer"
+            className="min-w-[42px] min-h-[42px] px-2 flex items-center justify-center rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-[#F5F3FF] dark:hover:bg-[#211C30] transition-colors cursor-pointer"
           >
-            <Share2 size={19} />
+            <Share2 size={22} strokeWidth={2} />
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={() => void handleToggleBookmark()}
+          disabled={bookmarkBusy}
+          aria-label={post.bookmarkedByMe ? 'Remove bookmark' : 'Save post'}
+          aria-pressed={Boolean(post.bookmarkedByMe)}
+          className="ml-auto min-w-[42px] min-h-[42px] px-2 flex items-center justify-center rounded-xl text-zinc-800 dark:text-zinc-200 hover:bg-[#F5F3FF] dark:hover:bg-[#211C30] transition-transform active:scale-90 cursor-pointer"
+        >
+          <Bookmark
+            size={23}
+            strokeWidth={post.bookmarkedByMe ? 0 : 2}
+            className={
+              post.bookmarkedByMe
+                ? 'fill-[#A855F7] text-[#A855F7]'
+                : 'text-zinc-800 dark:text-zinc-200'
+            }
+          />
+        </button>
       </div>
 
-      {/* Caption for photo/video posts */}
+      {/* Likes Count */}
+      <div className="px-4 pb-1 flex items-center gap-3 text-sm font-bold text-zinc-900 dark:text-white tabular-nums">
+        <span>
+          {post.likesCount.toLocaleString()} {post.likesCount === 1 ? 'like' : 'likes'}
+        </span>
+        {(post.sharesCount ?? 0) > 0 && (
+          <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+            · {post.sharesCount} {post.sharesCount === 1 ? 'share' : 'shares'}
+          </span>
+        )}
+      </div>
+
+      {/* Caption for photo/video posts: bold username + caption */}
       {post.type !== 'text' && post.caption && !editingInline && (
-        <div className="px-4 pb-2.5 text-sm text-zinc-900 dark:text-zinc-100 leading-relaxed">
+        <div className="px-4 pb-1.5 text-sm text-zinc-900 dark:text-zinc-100 leading-relaxed">
           <button
             type="button"
             onClick={() => onOpenProfile(post.author.id)}
-            className="font-semibold text-[#4C1D95] dark:text-[#C4B5FD] hover:underline mr-1.5 cursor-pointer"
+            className="font-bold text-zinc-900 dark:text-white hover:text-[#7C3AED] hover:underline mr-1.5 cursor-pointer"
           >
             @{post.author.nickname}
           </button>
@@ -928,58 +1292,119 @@ export function PostCard({
         </div>
       )}
 
-      {/* Quick preview / trigger for comments */}
-      {!commentsOpen && post.commentsCount > 0 && (
+      {/* View all comments trigger */}
+      {!commentsOpen && localCommentsCount > 0 && (
         <button
           type="button"
           onClick={() => setCommentsOpen(true)}
-          className="px-4 pb-3 text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-[#4C1D95] dark:hover:text-white cursor-pointer block"
+          className="px-4 pb-2 text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-[#7C3AED] dark:hover:text-[#A855F7] cursor-pointer block"
         >
-          View {post.commentsCount === 1 ? '1 comment' : `all ${post.commentsCount} comments`}
+          View {localCommentsCount === 1 ? '1 comment' : `all ${localCommentsCount} comments`}
         </button>
+      )}
+
+      {/* Inline always-visible Add comment box when comments drawer is closed */}
+      {!commentsOpen && (
+        <form
+          onSubmit={(e) => {
+            void handleAddComment(e);
+            setCommentsOpen(true);
+          }}
+          className="px-3.5 pb-3 pt-1 flex items-center gap-2 border-t border-zinc-100 dark:border-[#221F2D]"
+        >
+          <input
+            type="text"
+            maxLength={500}
+            value={commentText}
+            onChange={(e) => {
+              setCommentText(e.target.value);
+              setCommentError('');
+            }}
+            placeholder="Add a comment..."
+            className="flex-1 min-w-0 min-h-[38px] bg-transparent text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={commenting || !commentText.trim()}
+            className="text-xs font-bold text-[#7C3AED] dark:text-[#A855F7] hover:text-[#6D28D9] disabled:opacity-40 px-2 py-1 cursor-pointer shrink-0"
+          >
+            {commenting ? 'Posting...' : 'Post'}
+          </button>
+        </form>
       )}
 
       {/* Expandable Comments Section */}
       {commentsOpen && (
         <div className="border-t border-zinc-100 dark:border-[#221F2D] px-4 py-3 bg-zinc-50/70 dark:bg-[#110F18] space-y-3">
-          {post.comments.length === 0 ? (
+          {localComments.length === 0 ? (
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
               No comments yet. Start the conversation.
             </p>
           ) : (
             <ul className="space-y-3">
-              {post.comments.map((comment) => {
+              {buildThreadedComments(localComments, (c) => c.replyTo?.id).map(({ comment, depth }) => {
                 const cMedia = comment.mediaUrls ?? [];
                 const isVoice = comment.mediaType === 'voice';
                 const isVideo = comment.mediaType === 'video';
+                const isMyComment = comment.userId === currentUserId;
+                const isEditingThis = editingCommentId === comment.id;
+                const showPop = commentHeartPopId === comment.id;
                 return (
-                  <li key={comment.id} className="flex items-start gap-2.5">
+                  <li
+                    key={comment.id}
+                    className={`flex items-start gap-2.5 ${
+                      depth === 1 ? 'ml-7 pl-2.5 border-l-2 border-[#DDD6FE] dark:border-[#34294D]' : ''
+                    }`}
+                  >
                     <Avatar
                       src={comment.author.profilePhoto}
                       alt={comment.author.fullName}
                       size="xs"
                       onClick={() => onOpenProfile(comment.author.id)}
                     />
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      {comment.replyTo && (
-                        <div className="pl-2.5 border-l-2 border-[#6D28D9] dark:border-[#A78BFA] text-[11px] text-zinc-600 dark:text-zinc-300 bg-white/80 dark:bg-[#1C162B] rounded-r-lg py-1 pr-2">
-                          <span className="font-bold text-[#5B21B6] dark:text-[#C4B5FD]">
+                    <div
+                      className="relative min-w-0 flex-1 space-y-1.5"
+                      onDoubleClick={() => void handleToggleCommentLike(comment, true)}
+                      onTouchEnd={() => handleCommentTouchEnd(comment)}
+                    >
+                      {showPop && (
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute right-2 top-0 z-10 animate-bounce"
+                        >
+                          <Heart size={18} className="fill-[#A855F7] text-[#A855F7]" />
+                        </span>
+                      )}
+
+                      {comment.replyTo && depth === 0 && (
+                        <div className="pl-2.5 border-l-2 border-[#7C3AED] dark:border-[#A855F7] text-[11px] text-zinc-600 dark:text-zinc-300 bg-white/80 dark:bg-[#1C162B] rounded-r-lg py-1 pr-2">
+                          <span className="font-bold text-[#7C3AED] dark:text-[#A855F7]">
                             @{comment.replyTo.authorNickname}
                           </span>{' '}
                           <span className="line-clamp-1">{comment.replyTo.content}</span>
                         </div>
                       )}
 
-                      <p className="text-xs text-zinc-900 dark:text-zinc-100 leading-snug break-words">
-                        <button
-                          type="button"
-                          onClick={() => onOpenProfile(comment.author.id)}
-                          className="font-semibold text-[#4C1D95] dark:text-[#C4B5FD] hover:underline mr-1.5 cursor-pointer"
-                        >
-                          {comment.author.fullName} (@{comment.author.nickname})
-                        </button>
-                        {comment.content}
-                      </p>
+                      {isEditingThis && isMyComment ? (
+                        <CommentInlineEditor
+                          initialValue={comment.content}
+                          maxLength={500}
+                          saving={savingCommentId === comment.id}
+                          onSave={(next) => void handleSaveCommentEdit(comment.id, next)}
+                          onCancel={() => setEditingCommentId(null)}
+                        />
+                      ) : (
+                        <p className="text-xs text-zinc-900 dark:text-zinc-100 leading-snug break-words select-text">
+                          <button
+                            type="button"
+                            onClick={() => onOpenProfile(comment.author.id)}
+                            className="font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:underline mr-1.5 cursor-pointer"
+                          >
+                            {comment.author.fullName} (@{comment.author.nickname})
+                          </button>
+                          {comment.content}
+                        </p>
+                      )}
 
                       {isVoice && cMedia[0] && (
                         <div className="max-w-xs rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#181326] px-2.5 py-1.5">
@@ -1011,19 +1436,22 @@ export function PostCard({
                         </div>
                       )}
 
-                      <div className="flex items-center gap-3">
-                        <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                          {formatRelativeTime(comment.createdAt)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setReplyingTo(comment)}
-                          className="text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:underline inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <CornerUpLeft size={11} />
-                          <span>Reply</span>
-                        </button>
-                      </div>
+                      <CommentActionRow
+                        createdAt={comment.createdAt}
+                        editedAt={comment.editedAt}
+                        likesCount={comment.likesCount ?? 0}
+                        likedByMe={Boolean(comment.likedByMe)}
+                        isMine={isMyComment}
+                        likeBusy={Boolean(likingCommentIds[comment.id])}
+                        deleteBusy={deletingCommentId === comment.id}
+                        onToggleLike={() => void handleToggleCommentLike(comment)}
+                        onReply={() => startReplyToComment(comment)}
+                        onEdit={() => {
+                          setReplyingTo(null);
+                          setEditingCommentId(comment.id);
+                        }}
+                        onDelete={() => void handleDeleteComment(comment.id)}
+                      />
                     </div>
                   </li>
                 );
@@ -1213,6 +1641,7 @@ export function PostCard({
                 </button>
               )}
               <input
+                ref={commentInputRef}
                 type="text"
                 maxLength={500}
                 placeholder={replyingTo ? `Reply to @${replyingTo.author.nickname}...` : 'Write a comment...'}
@@ -1221,7 +1650,7 @@ export function PostCard({
                   setCommentText(e.target.value);
                   setCommentError('');
                 }}
-                className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#181522] px-3 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6]"
+                className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#181522] px-3 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#7C3AED]"
               />
               <button
                 type="submit"

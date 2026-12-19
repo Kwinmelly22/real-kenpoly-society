@@ -1,0 +1,2057 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Bori Map - 2 Campuses | KENPOLY</title>
+  <meta name="description" content="Campus Navigation Map for Kenule Beeson Saro-Wiwa Polytechnic (KENPOLY), Bori - Engineering & Management Campuses (27 locations)." />
+  <meta name="theme-color" content="#7C3AED" />
+
+  <!-- Leaflet 1.9.4 CSS -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
+  <!-- Leaflet Routing Machine 3.2.12 CSS -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.css"
+    crossorigin=""
+  />
+
+  <style>
+    :root {
+      --kp-purple: #7C3AED;
+      --kp-purple-dark: #5B21B6;
+      --kp-purple-light: #A855F7;
+      --kp-purple-soft: #EDE9FE;
+      --kp-gold: #B45309;
+      --kp-gold-soft: #FEF3C7;
+      --bg: #FFFFFF;
+      --surface: #FFFFFF;
+      --border: #DDD6FE;
+      --text: #111111;
+      --muted: #4B4458;
+      --danger: #B91C1C;
+      --danger-soft: #FEE2E2;
+      --shadow-sm: 0 2px 8px rgba(91, 33, 182, 0.08);
+      --shadow-md: 0 8px 24px rgba(91, 33, 182, 0.16);
+      --radius: 16px;
+      --radius-sm: 12px;
+      --header-h: 62px;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      touch-action: manipulation;
+    }
+
+    button,
+    input {
+      font: inherit;
+    }
+
+    button:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--kp-purple);
+      outline-offset: 2px;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      height: 100dvh;
+      width: 100%;
+      position: relative;
+      overflow: hidden;
+      background: #FFFFFF;
+    }
+
+    /* Top Purple Header */
+    .top-header {
+      min-height: var(--header-h);
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px 8px 14px;
+      flex-shrink: 0;
+      z-index: 600;
+      box-shadow: 0 2px 10px rgba(91, 33, 182, 0.22);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.2);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      flex-shrink: 0;
+    }
+
+    .brand-text {
+      min-width: 0;
+    }
+
+    .brand-title {
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin: 0;
+      color: #FFFFFF;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: #F3E8FF;
+      margin: 1px 0 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .hdr-btn {
+      min-height: 38px;
+      padding: 0 11px;
+      border-radius: 10px;
+      border: 1.5px solid rgba(255, 255, 255, 0.45);
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 160ms ease, transform 120ms ease;
+    }
+
+    .hdr-btn:active {
+      transform: scale(0.96);
+    }
+
+    .hdr-btn.active {
+      background: var(--kp-purple-dark);
+      color: #FFFFFF;
+      border-color: #FFFFFF;
+    }
+
+    /* Campus Switcher Bar */
+    .campus-bar {
+      background: #FFFFFF;
+      border-bottom: 1px solid var(--border);
+      padding: 8px 12px;
+      flex-shrink: 0;
+      z-index: 595;
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .campus-tab {
+      flex: 1;
+      min-height: 40px;
+      padding: 0 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #FFFFFF;
+      color: var(--kp-purple-dark);
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: background 150ms ease, color 150ms ease;
+    }
+
+    .campus-tab.active {
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      border-color: var(--kp-purple);
+    }
+
+    /* Active Navigation Top Bar */
+    .nav-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--kp-purple-dark);
+      color: #FFFFFF;
+      z-index: 590;
+      flex-shrink: 0;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .nav-banner.visible {
+      display: flex;
+    }
+
+    .nav-info {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .nav-dest {
+      font-size: 14px;
+      font-weight: 800;
+      margin: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .nav-meta {
+      font-size: 12px;
+      color: #EDE9FE;
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .btn-stop {
+      min-height: 42px;
+      padding: 0 16px;
+      border-radius: 11px;
+      border: 0;
+      background: #DC2626;
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 800;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .btn-stop:active {
+      transform: scale(0.96);
+    }
+
+    /* Admin Banner */
+    .admin-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 14px;
+      background: var(--kp-gold-soft);
+      color: #78350F;
+      border-bottom: 1px solid #FCD34D;
+      font-size: 12px;
+      font-weight: 600;
+      z-index: 580;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+
+    .admin-bar.visible {
+      display: flex;
+    }
+
+    .admin-bar-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .admin-chip-btn {
+      min-height: 34px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid #D97706;
+      background: #FFFFFF;
+      color: #92400E;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    /* Main Workspace Layout */
+    .workspace {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      min-height: 0;
+      overflow: hidden;
+      background: #FFFFFF;
+    }
+
+    /* Map Container */
+    .map-pane {
+      position: relative;
+      flex: 1;
+      min-height: 45%;
+      width: 100%;
+      background: #F5F3FF;
+    }
+
+    #map {
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+    }
+
+    .leaflet-routing-container {
+      display: none !important;
+    }
+
+    /* Search Bar floating inside top of map */
+    .search-dock {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      z-index: 420;
+      max-width: 440px;
+    }
+
+    .search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+      background: rgba(255, 255, 255, 0.98);
+      backdrop-filter: blur(8px);
+      border: 1.5px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-md);
+      min-height: 48px;
+      padding: 0 8px 0 40px;
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 13px;
+      top: 50%;
+      transform: translateY(-50%);
+      font-size: 16px;
+      pointer-events: none;
+    }
+
+    .search-input {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      font-size: 16px;
+      color: var(--text);
+      min-height: 44px;
+      outline: none;
+      padding: 6px 4px;
+    }
+
+    .search-input::placeholder {
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .search-clear {
+      display: none;
+      min-width: 40px;
+      min-height: 40px;
+      border: 0;
+      background: transparent;
+      color: var(--kp-purple);
+      font-size: 18px;
+      font-weight: 700;
+      cursor: pointer;
+      border-radius: 10px;
+      flex-shrink: 0;
+    }
+
+    .search-clear.visible {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* Notice strip on map */
+    .status-banner {
+      display: none;
+      position: absolute;
+      top: 68px;
+      left: 12px;
+      right: 12px;
+      max-width: 440px;
+      z-index: 410;
+      background: rgba(255, 255, 255, 0.98);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      box-shadow: var(--shadow-sm);
+      font-size: 12px;
+      color: var(--text);
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .status-banner.visible {
+      display: flex;
+    }
+
+    .status-banner.error {
+      background: var(--danger-soft);
+      border-color: #FCA5A5;
+      color: var(--danger);
+    }
+
+    .status-retry {
+      min-height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 0;
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Map Floating Controls */
+    .map-controls {
+      position: absolute;
+      right: 12px;
+      bottom: 16px;
+      z-index: 410;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .fab {
+      width: 46px;
+      height: 46px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: #FFFFFF;
+      color: var(--kp-purple);
+      box-shadow: var(--shadow-md);
+      font-size: 19px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: transform 120ms ease, background 150ms ease;
+    }
+
+    .fab:active {
+      transform: scale(0.94);
+    }
+
+    .fab.primary {
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      border-color: var(--kp-purple);
+    }
+
+    /* Bottom Sheet / Side Panel Department List */
+    .directory-pane {
+      background: #FFFFFF;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      height: 44%;
+      min-height: 220px;
+      max-height: 75%;
+      z-index: 450;
+      box-shadow: 0 -6px 24px rgba(91, 33, 182, 0.12);
+      border-radius: 20px 20px 0 0;
+      transition: height 200ms cubic-bezier(0.16, 1, 0.3, 1);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+
+    .directory-pane.expanded {
+      height: 68%;
+    }
+
+    .sheet-handle-btn {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      padding: 8px 16px 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .sheet-bar {
+      width: 40px;
+      height: 4px;
+      border-radius: 999px;
+      background: #DDD6FE;
+    }
+
+    .sheet-head-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 2px;
+    }
+
+    .sheet-title {
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--text);
+      margin: 0;
+    }
+
+    .sheet-count {
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    /* Filter Tabs */
+    .filter-row {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding: 4px 14px 10px;
+      flex-shrink: 0;
+      scrollbar-width: none;
+    }
+
+    .filter-row::-webkit-scrollbar {
+      display: none;
+    }
+
+    .filter-btn {
+      min-height: 36px;
+      padding: 0 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #FFFFFF;
+      color: var(--kp-purple-dark);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .filter-btn.active {
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      border-color: var(--kp-purple);
+    }
+
+    /* Scrollable List */
+    .dept-scroll {
+      flex: 1;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: 0 14px 20px;
+    }
+
+    .group-heading {
+      position: sticky;
+      top: 0;
+      background: #FFFFFF;
+      padding: 10px 0 6px;
+      margin: 0;
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--kp-purple);
+      border-bottom: 1px solid var(--border);
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .dept-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 11px 0;
+      border-bottom: 1px solid #F3E8FF;
+    }
+
+    .dept-row-main {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      background: transparent;
+      text-align: left;
+      padding: 2px 0;
+      cursor: pointer;
+      min-height: 44px;
+    }
+
+    .dept-emoji {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: var(--kp-purple-soft);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 19px;
+      flex-shrink: 0;
+    }
+
+    .dept-text {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .dept-name {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+      margin: 0;
+      line-height: 1.25;
+    }
+
+    .dept-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .dept-sub .corrected-text {
+      color: var(--kp-purple);
+      font-weight: 700;
+    }
+
+    .row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn-go {
+      min-height: 40px;
+      padding: 0 14px;
+      border-radius: 10px;
+      border: 0;
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn-go:active {
+      background: var(--kp-purple-dark);
+    }
+
+    .btn-correct {
+      min-height: 40px;
+      padding: 0 10px;
+      border-radius: 10px;
+      border: 1px solid #D97706;
+      background: var(--kp-gold-soft);
+      color: #92400E;
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 28px 16px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .note-foot {
+      font-size: 11px;
+      color: var(--muted);
+      padding: 12px 0 4px;
+      line-height: 1.45;
+    }
+
+    /* Purple Marker Icon Styles */
+    .campus-pin {
+      width: 36px;
+      height: 36px;
+      border-radius: 999px;
+      background: #FFFFFF;
+      border: 2.5px solid var(--kp-purple);
+      box-shadow: 0 3px 10px rgba(124, 58, 237, 0.34);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 17px;
+      transition: transform 160ms ease;
+    }
+
+    .campus-pin.selected {
+      background: var(--kp-purple);
+      transform: scale(1.16);
+      border-color: #FFFFFF;
+    }
+
+    .campus-pin.corrected {
+      border-color: #D97706;
+    }
+
+    .user-blue-dot {
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: #2563EB;
+      border: 3px solid #FFFFFF;
+      box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.28), 0 2px 6px rgba(0, 0, 0, 0.26);
+    }
+
+    /* Leaflet Popup Styling */
+    .leaflet-popup-content-wrapper {
+      border-radius: 14px;
+      padding: 0;
+      overflow: hidden;
+      box-shadow: var(--shadow-md);
+    }
+
+    .leaflet-popup-content {
+      margin: 0;
+      min-width: 220px;
+      max-width: 270px;
+    }
+
+    .popup-card {
+      padding: 13px 14px;
+      color: var(--text);
+      background: #FFFFFF;
+    }
+
+    .popup-title {
+      font-size: 15px;
+      font-weight: 800;
+      margin: 0 0 3px;
+      line-height: 1.25;
+      color: #111111;
+    }
+
+    .popup-meta {
+      font-size: 12px;
+      color: var(--kp-purple);
+      font-weight: 700;
+      margin: 0 0 6px;
+    }
+
+    .popup-desc {
+      font-size: 12px;
+      color: #2D2638;
+      margin: 0 0 10px;
+      line-height: 1.4;
+    }
+
+    .popup-coords {
+      font-size: 11px;
+      color: var(--muted);
+      margin: 0 0 10px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .popup-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .popup-btn {
+      flex: 1;
+      min-height: 40px;
+      padding: 0 12px;
+      border-radius: 10px;
+      border: 0;
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .popup-btn.secondary {
+      background: var(--kp-gold-soft);
+      color: #92400E;
+      border: 1px solid #D97706;
+    }
+
+    /* Arrival Modal */
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(24, 10, 48, 0.58);
+      backdrop-filter: blur(4px);
+      z-index: 900;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .modal-backdrop.visible {
+      display: flex;
+    }
+
+    .arrival-card {
+      width: 100%;
+      max-width: 360px;
+      background: #FFFFFF;
+      border-radius: 22px;
+      padding: 28px 22px 22px;
+      text-align: center;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.25);
+    }
+
+    .arrival-icon {
+      width: 68px;
+      height: 68px;
+      border-radius: 999px;
+      background: var(--kp-purple-soft);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 34px;
+      margin: 0 auto 14px;
+    }
+
+    .arrival-title {
+      font-size: 20px;
+      font-weight: 800;
+      color: var(--kp-purple-dark);
+      margin: 0 0 8px;
+      line-height: 1.25;
+    }
+
+    .arrival-sub {
+      font-size: 14px;
+      color: var(--muted);
+      margin: 0 0 20px;
+      line-height: 1.45;
+    }
+
+    .btn-done {
+      width: 100%;
+      min-height: 48px;
+      border-radius: 14px;
+      border: 0;
+      background: var(--kp-purple);
+      color: #FFFFFF;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      transform: translateX(-50%) translateY(20px);
+      background: var(--kp-purple-dark);
+      color: #FFFFFF;
+      padding: 11px 18px;
+      border-radius: 12px;
+      font-size: 13px;
+      font-weight: 700;
+      z-index: 950;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms ease, transform 180ms ease;
+      max-width: calc(100vw - 32px);
+      text-align: center;
+      box-shadow: var(--shadow-md);
+    }
+
+    .toast.visible {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    @media (min-width: 960px) {
+      .workspace {
+        flex-direction: row-reverse;
+      }
+
+      .directory-pane {
+        width: 400px;
+        height: 100% !important;
+        max-height: none;
+        border-top: 0;
+        border-right: 1px solid var(--border);
+        border-radius: 0;
+        box-shadow: 4px 0 18px rgba(91, 33, 182, 0.06);
+      }
+
+      .sheet-handle-btn {
+        cursor: default;
+        padding-top: 14px;
+      }
+
+      .sheet-bar {
+        display: none;
+      }
+
+      .map-pane {
+        height: 100%;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Purple Header -->
+    <header class="top-header">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">🧭</div>
+        <div class="brand-text">
+          <h1 class="brand-title">Bori Map - 2 Campuses</h1>
+          <p class="brand-sub">Kenpoly Bori - Engineering + Management - 27 locations</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button type="button" id="testModeBtn" class="hdr-btn" aria-pressed="false">Test From Gate</button>
+        <button type="button" id="adminToggleBtn" class="hdr-btn" aria-pressed="false">Admin</button>
+      </div>
+    </header>
+
+    <!-- 2-Campus Switcher -->
+    <nav class="campus-bar" role="tablist" aria-label="Switch Kenpoly Bori Campus">
+      <button type="button" class="campus-tab active" data-campus="engineering" role="tab" aria-selected="true">
+        Engineering Campus (17)
+      </button>
+      <button type="button" class="campus-tab" data-campus="management" role="tab" aria-selected="false">
+        Management Campus (10)
+      </button>
+    </nav>
+
+    <!-- Active Walking Navigation Bar -->
+    <div id="navBanner" class="nav-banner" role="region" aria-label="Live Navigation">
+      <div class="nav-info">
+        <p id="navDestTitle" class="nav-dest">Going to...</p>
+        <div class="nav-meta">
+          <span id="navDistance">Calculating...</span>
+          <span aria-hidden="true">·</span>
+          <span id="navModeLabel">Walking route</span>
+        </div>
+      </div>
+      <button type="button" id="stopNavBtn" class="btn-stop">Stop</button>
+    </div>
+
+    <!-- Admin Correction Mode Strip -->
+    <div id="adminBar" class="admin-bar" role="region" aria-label="Admin Pin Correction Mode">
+      <span>Admin Mode: Stand at a building &amp; tap Correct Pin.</span>
+      <div class="admin-bar-actions">
+        <button type="button" id="exportPinsBtn" class="admin-chip-btn">Export JSON</button>
+        <button type="button" id="resetPinsBtn" class="admin-chip-btn">Reset Pins</button>
+      </div>
+    </div>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <section class="map-pane" aria-label="Interactive Campus Map">
+        <div id="map"></div>
+
+        <div class="search-dock">
+          <div class="search-box">
+            <span class="search-icon" aria-hidden="true">🔍</span>
+            <input
+              id="searchInput"
+              type="search"
+              class="search-input"
+              placeholder="Search Engineering Campus..."
+              autocomplete="off"
+              aria-label="Search department or campus place"
+            />
+            <button type="button" id="searchClearBtn" class="search-clear" aria-label="Clear search">×</button>
+          </div>
+        </div>
+
+        <div id="statusBanner" class="status-banner" role="status">
+          <span id="statusText"></span>
+          <button type="button" id="statusRetryBtn" class="status-retry" style="display:none;">Allow GPS</button>
+        </div>
+
+        <div class="map-controls">
+          <button type="button" id="followBtn" class="fab" title="Follow my location" aria-label="Follow my location">🎯</button>
+          <button type="button" id="centerCampusBtn" class="fab primary" title="Center on active campus" aria-label="Center on active campus">🏫</button>
+        </div>
+      </section>
+
+      <aside id="directoryPane" class="directory-pane" aria-label="Departments and Campus Places">
+        <button type="button" id="sheetToggleBtn" class="sheet-handle-btn" aria-expanded="false" aria-label="Toggle department list size">
+          <span class="sheet-bar" aria-hidden="true"></span>
+          <div class="sheet-head-row">
+            <h2 id="sheetTitle" class="sheet-title">Engineering Campus Places</h2>
+            <span id="deptCountLabel" class="sheet-count">17 locations</span>
+          </div>
+        </button>
+
+        <div id="filterRow" class="filter-row" role="tablist" aria-label="Filter by School"></div>
+
+        <div id="deptList" class="dept-scroll"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Arrival Celebration Modal -->
+  <div id="arrivalModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="arrivalTitle">
+    <div class="arrival-card">
+      <div class="arrival-icon" aria-hidden="true">🎉</div>
+      <h2 id="arrivalTitle" class="arrival-title">You have arrived!</h2>
+      <p id="arrivalSub" class="arrival-sub">Live tracking stopped automatically because you are within 15 meters of this location.</p>
+      <button type="button" id="arrivalDoneBtn" class="btn-done">Done</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Leaflet 1.9.4 JS -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <!-- Leaflet Routing Machine 3.2.12 JS -->
+  <script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.min.js" crossorigin=""></script>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var STORAGE_KEY = 'kenpoly_eng_campus_pins_v1';
+      var ARRIVAL_METERS = 15;
+      var TEST_GATE_COORDS = [4.6685, 7.3715];
+      var ROUTE_REFRESH_METERS = 10;
+      var ROUTE_REFRESH_MS = 6000;
+
+      var CAMPUS_META = {
+        engineering: {
+          label: 'Engineering Campus',
+          center: [4.6695, 7.3715],
+          zoom: 17,
+          schools: ['Engineering', 'Applied Sciences', 'Environmental Tech', 'General'],
+          gateId: 'campus-gate',
+          note: 'Engineering Campus (formerly Government Technical College Bori), opposite Management Campus. Initial pins are estimated within 30–80m; Admin mode saves your real GPS on this device.'
+        },
+        management: {
+          label: 'Management Campus',
+          center: [4.6685, 7.3690],
+          zoom: 17,
+          schools: ['Management Sciences', 'Management General'],
+          gateId: 'mgmt-gate',
+          note: 'Management Campus (formerly Teachers Training College), directly opposite Engineering Campus in Bori. Initial pins are estimated within 30–80m; Admin mode saves your real GPS on this device.'
+        }
+      };
+
+      var SCHOOL_LABELS = {
+        'Engineering': 'School of Engineering',
+        'Applied Sciences': 'School of Applied Sciences',
+        'Environmental Tech': 'School of Environmental Technology',
+        'General': 'General Places',
+        'Management Sciences': 'School of Management Sciences',
+        'Management General': 'General Places'
+      };
+
+      var DEFAULT_PLACES = [
+        // Engineering Campus (17 locations)
+        { id: 'civil-eng', campus: 'engineering', name: 'Civil Engineering', school: 'Engineering', emoji: '🏗️', lat: 4.6702, lng: 7.3722, info: 'ND & HND' },
+        { id: 'electrical-eng', campus: 'engineering', name: 'Electrical / Electronic Engineering', school: 'Engineering', emoji: '⚡', lat: 4.6700, lng: 7.3712, info: 'Power & Machine / Telecom' },
+        { id: 'mechanical-eng', campus: 'engineering', name: 'Mechanical Engineering', school: 'Engineering', emoji: '⚙️', lat: 4.6698, lng: 7.3720, info: 'Manufacturing / Power Plant + Workshop' },
+        { id: 'chemical-eng', campus: 'engineering', name: 'Chemical Engineering', school: 'Engineering', emoji: '🧪', lat: 4.6696, lng: 7.3718, info: 'Department & Process Lab' },
+        { id: 'welding-fab', campus: 'engineering', name: 'Welding & Fabrication', school: 'Engineering', emoji: '🔥', lat: 4.6694, lng: 7.3723, info: 'Workshop Area' },
+        { id: 'industrial-safety', campus: 'engineering', name: 'Industrial Safety & Environmental Engineering', school: 'Engineering', emoji: '🦺', lat: 4.6697, lng: 7.3708, info: 'Safety & Environmental Engineering' },
+
+        { id: 'computer-science', campus: 'engineering', name: 'Computer Science', school: 'Applied Sciences', emoji: '💻', lat: 4.6704, lng: 7.3709, info: 'ND & HND · Most Popular' },
+        { id: 'slt', campus: 'engineering', name: 'Science Laboratory Technology (SLT)', school: 'Applied Sciences', emoji: '🔬', lat: 4.6705, lng: 7.3716, info: 'Bio / Chem / Physics' },
+        { id: 'statistics', campus: 'engineering', name: 'Statistics', school: 'Applied Sciences', emoji: '📊', lat: 4.6701, lng: 7.3706, info: 'Applied Sciences' },
+
+        { id: 'architecture', campus: 'engineering', name: 'Architecture', school: 'Environmental Tech', emoji: '🏛️', lat: 4.6692, lng: 7.3710, info: 'Design Studio & Department' },
+        { id: 'estate-mgmt', campus: 'engineering', name: 'Estate Management', school: 'Environmental Tech', emoji: '🏢', lat: 4.6690, lng: 7.3714, info: 'Environmental Technology' },
+        { id: 'surveying-gis', campus: 'engineering', name: 'Surveying & Geo-Informatics', school: 'Environmental Tech', emoji: '📐', lat: 4.6691, lng: 7.3720, info: 'Field Survey & GIS' },
+        { id: 'urban-planning', campus: 'engineering', name: 'Urban & Regional Planning', school: 'Environmental Tech', emoji: '🗺️', lat: 4.6689, lng: 7.3707, info: 'Environmental Technology' },
+
+        { id: 'campus-gate', campus: 'engineering', name: 'Engineering Campus Gate', school: 'General', emoji: '🚪', lat: 4.6685, lng: 7.3715, info: 'Main Entrance · Opposite Management Campus' },
+        { id: 'admin-block', campus: 'engineering', name: 'Engineering Admin Block', school: 'General', emoji: '🏫', lat: 4.6700, lng: 7.3715, info: 'Campus Administration' },
+        { id: 'eng-library', campus: 'engineering', name: 'Engineering Library', school: 'General', emoji: '📚', lat: 4.6699, lng: 7.3705, info: 'Study & Reference Library' },
+        { id: 'convocation-arena', campus: 'engineering', name: 'Convocation Arena', school: 'General', emoji: '🎓', lat: 4.6706, lng: 7.3725, info: 'Events & Convocation Venue' },
+
+        // Management Campus (10 locations)
+        { id: 'mgmt-accountancy', campus: 'management', name: 'Accountancy', school: 'Management Sciences', emoji: '💰', lat: 4.6688, lng: 7.3695, info: 'ND & HND' },
+        { id: 'mgmt-banking-finance', campus: 'management', name: 'Banking and Finance', school: 'Management Sciences', emoji: '🏦', lat: 4.6686, lng: 7.3692, info: 'ND & HND' },
+        { id: 'mgmt-bus-admin', campus: 'management', name: 'Business Administration & Management', school: 'Management Sciences', emoji: '💼', lat: 4.6690, lng: 7.3690, info: 'ND & HND' },
+        { id: 'mgmt-marketing', campus: 'management', name: 'Marketing', school: 'Management Sciences', emoji: '📢', lat: 4.6684, lng: 7.3694, info: 'ND & HND' },
+        { id: 'mgmt-mass-comm', campus: 'management', name: 'Mass Communication', school: 'Management Sciences', emoji: '🎙️', lat: 4.6689, lng: 7.3688, info: 'ND & HND' },
+        { id: 'mgmt-otm', campus: 'management', name: 'Office Technology & Management (OTM)', school: 'Management Sciences', emoji: '⌨️', lat: 4.6685, lng: 7.3689, info: 'ND & HND' },
+        { id: 'mgmt-insurance', campus: 'management', name: 'Insurance', school: 'Management Sciences', emoji: '🛡️', lat: 4.6683, lng: 7.3691, info: 'ND & HND' },
+        { id: 'mgmt-pub-admin', campus: 'management', name: 'Public Administration', school: 'Management Sciences', emoji: '🏛️', lat: 4.6687, lng: 7.3686, info: 'ND & HND' },
+
+        { id: 'mgmt-gate', campus: 'management', name: 'Management Campus Gate', school: 'Management General', emoji: '🚪', lat: 4.6680, lng: 7.3690, info: 'Main Entrance · Opposite Engineering Campus' },
+        { id: 'mgmt-admin-block', campus: 'management', name: 'Management Admin Block', school: 'Management General', emoji: '🏢', lat: 4.6691, lng: 7.3693, info: 'Campus Administration' }
+      ];
+
+      // DOM elements
+      var adminToggleBtn = document.getElementById('adminToggleBtn');
+      var testModeBtn = document.getElementById('testModeBtn');
+      var adminBar = document.getElementById('adminBar');
+      var exportPinsBtn = document.getElementById('exportPinsBtn');
+      var resetPinsBtn = document.getElementById('resetPinsBtn');
+      var navBanner = document.getElementById('navBanner');
+      var navDestTitle = document.getElementById('navDestTitle');
+      var navDistance = document.getElementById('navDistance');
+      var navModeLabel = document.getElementById('navModeLabel');
+      var stopNavBtn = document.getElementById('stopNavBtn');
+      var searchInput = document.getElementById('searchInput');
+      var searchClearBtn = document.getElementById('searchClearBtn');
+      var statusBanner = document.getElementById('statusBanner');
+      var statusText = document.getElementById('statusText');
+      var statusRetryBtn = document.getElementById('statusRetryBtn');
+      var followBtn = document.getElementById('followBtn');
+      var centerCampusBtn = document.getElementById('centerCampusBtn');
+      var directoryPane = document.getElementById('directoryPane');
+      var sheetToggleBtn = document.getElementById('sheetToggleBtn');
+      var sheetTitle = document.getElementById('sheetTitle');
+      var filterRow = document.getElementById('filterRow');
+      var deptCountLabel = document.getElementById('deptCountLabel');
+      var deptListEl = document.getElementById('deptList');
+      var arrivalModal = document.getElementById('arrivalModal');
+      var arrivalTitle = document.getElementById('arrivalTitle');
+      var arrivalSub = document.getElementById('arrivalSub');
+      var arrivalDoneBtn = document.getElementById('arrivalDoneBtn');
+      var toastEl = document.getElementById('toast');
+
+      var state = {
+        activeCampus: 'engineering',
+        adminMode: false,
+        testMode: false,
+        activeSchool: 'All',
+        query: '',
+        sheetExpanded: false,
+        followUser: true,
+        selectedPlaceId: null,
+        navigatingTo: null,
+        userCoords: null,
+        userAccuracy: null,
+        watchId: null,
+        testTimerId: null,
+        lastRouteCoords: null,
+        lastRouteTime: 0,
+        overrides: loadOverrides()
+      };
+
+      var toastTimer = null;
+      var markersById = {};
+      var map = null;
+      var userMarker = null;
+      var userAccuracyCircle = null;
+      var routingControl = null;
+      var fallbackLine = null;
+
+      function loadOverrides() {
+        try {
+          var raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return {};
+          var parsed = JSON.parse(raw);
+          return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (err) {
+          return {};
+        }
+      }
+
+      function saveOverrides(nextOverrides) {
+        state.overrides = nextOverrides;
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(nextOverrides));
+        } catch (err) {
+          showToast('Could not save to device storage.');
+        }
+      }
+
+      function getAllPlaces() {
+        return DEFAULT_PLACES.map(function (p) {
+          var ov = state.overrides[p.id];
+          if (ov && typeof ov.lat === 'number' && typeof ov.lng === 'number') {
+            return Object.assign({}, p, {
+              lat: ov.lat,
+              lng: ov.lng,
+              corrected: true,
+              accuracy: ov.accuracy || null
+            });
+          }
+          return Object.assign({}, p, { corrected: false, accuracy: null });
+        });
+      }
+
+      function getCampusPlaces() {
+        return getAllPlaces().filter(function (p) {
+          return p.campus === state.activeCampus;
+        });
+      }
+
+      function findPlaceById(id) {
+        var list = getAllPlaces();
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].id === id) return list[i];
+        }
+        return null;
+      }
+
+      function haversineMeters(lat1, lng1, lat2, lng2) {
+        var toRad = function (deg) { return deg * Math.PI / 180; };
+        var R = 6371000;
+        var dLat = toRad(lat2 - lat1);
+        var dLng = toRad(lng2 - lng1);
+        var a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+          Math.sin(dLng / 2) * Math.sin(dLng / 2);
+        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      }
+
+      function formatDistance(meters) {
+        if (!isFinite(meters) || meters < 0) return 'Calculating...';
+        if (meters < 1000) return Math.round(meters) + 'm remaining';
+        return (meters / 1000).toFixed(2) + 'km remaining';
+      }
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('visible');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toastEl.classList.remove('visible');
+        }, 3200);
+      }
+
+      function setStatus(text, isError, showRetry) {
+        if (!text) {
+          statusBanner.classList.remove('visible', 'error');
+          statusRetryBtn.style.display = 'none';
+          return;
+        }
+        statusText.textContent = text;
+        statusBanner.classList.add('visible');
+        statusBanner.classList.toggle('error', Boolean(isError));
+        statusRetryBtn.style.display = showRetry ? 'inline-block' : 'none';
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function createPinIcon(place) {
+        var classes = 'campus-pin';
+        if (state.selectedPlaceId === place.id || (state.navigatingTo && state.navigatingTo.id === place.id)) {
+          classes += ' selected';
+        }
+        if (place.corrected) classes += ' corrected';
+        return L.divIcon({
+          className: '',
+          iconSize: [36, 36],
+          iconAnchor: [18, 18],
+          popupAnchor: [0, -18],
+          html: '<div class="' + classes + '">' + place.emoji + '</div>'
+        });
+      }
+
+      function buildPopupHtml(place) {
+        var pinNote = place.corrected
+          ? 'GPS corrected pin' + (place.accuracy ? ' (±' + Math.round(place.accuracy) + 'm)' : '')
+          : 'Estimated satellite pin';
+        return (
+          '<div class="popup-card">' +
+            '<h3 class="popup-title">' + escapeHtml(place.emoji + ' ' + place.name) + '</h3>' +
+            '<p class="popup-meta">' + escapeHtml(SCHOOL_LABELS[place.school] || place.school) + '</p>' +
+            '<p class="popup-desc">' + escapeHtml(place.info) + '</p>' +
+            '<p class="popup-coords">' + pinNote + ' · ' + place.lat.toFixed(5) + ', ' + place.lng.toFixed(5) + '</p>' +
+            '<div class="popup-actions">' +
+              '<button type="button" class="popup-btn" data-action="navigate" data-id="' + place.id + '">Navigate Here</button>' +
+              (state.adminMode
+                ? '<button type="button" class="popup-btn secondary" data-action="correct" data-id="' + place.id + '">Correct Pin</button>'
+                : '') +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      function renderFilterButtons() {
+        var meta = CAMPUS_META[state.activeCampus];
+        var buttons = ['All'].concat(meta.schools);
+        filterRow.innerHTML = buttons.map(function (school) {
+          var active = state.activeSchool === school;
+          var label = school === 'Management General' ? 'General' : school;
+          return '<button type="button" class="filter-btn' + (active ? ' active' : '') + '" data-school="' + escapeHtml(school) + '">' + escapeHtml(label) + '</button>';
+        }).join('');
+
+        Array.prototype.forEach.call(filterRow.querySelectorAll('.filter-btn'), function (btn) {
+          btn.addEventListener('click', function () {
+            state.activeSchool = btn.getAttribute('data-school') || 'All';
+            renderFilterButtons();
+            renderList();
+          });
+        });
+      }
+
+      function initMap() {
+        if (typeof L === 'undefined') {
+          setStatus('Map library failed to load. Check your internet connection and reload.', true, false);
+          return;
+        }
+
+        var meta = CAMPUS_META[state.activeCampus];
+        map = L.map('map', {
+          center: meta.center,
+          zoom: meta.zoom,
+          zoomControl: false,
+          maxZoom: 20,
+          minZoom: 13
+        });
+
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          attribution: '&copy; OpenStreetMap contributors',
+          maxZoom: 20,
+          crossOrigin: true
+        }).addTo(map);
+
+        map.on('dragstart', function () {
+          if (state.navigatingTo && state.followUser) {
+            state.followUser = false;
+            followBtn.classList.remove('primary');
+          }
+        });
+
+        map.on('popupopen', function (e) {
+          var node = e.popup.getElement();
+          if (!node) return;
+          var navBtn = node.querySelector('[data-action="navigate"]');
+          var fixBtn = node.querySelector('[data-action="correct"]');
+          if (navBtn) {
+            navBtn.addEventListener('click', function () {
+              var id = navBtn.getAttribute('data-id');
+              var p = findPlaceById(id);
+              if (p) {
+                map.closePopup();
+                startNavigation(p);
+              }
+            });
+          }
+          if (fixBtn) {
+            fixBtn.addEventListener('click', function () {
+              var id = fixBtn.getAttribute('data-id');
+              var p = findPlaceById(id);
+              if (p) {
+                map.closePopup();
+                correctPinToCurrentGps(p);
+              }
+            });
+          }
+        });
+
+        renderFilterButtons();
+        renderMarkers();
+        renderList();
+        warmLocationStatus();
+      }
+
+      function renderMarkers() {
+        if (!map) return;
+        var places = getCampusPlaces();
+        var visibleIds = {};
+        places.forEach(function (p) { visibleIds[p.id] = true; });
+
+        Object.keys(markersById).forEach(function (id) {
+          if (!visibleIds[id]) {
+            map.removeLayer(markersById[id]);
+            delete markersById[id];
+          }
+        });
+
+        places.forEach(function (place) {
+          var existing = markersById[place.id];
+          if (existing) {
+            existing.setLatLng([place.lat, place.lng]);
+            existing.setIcon(createPinIcon(place));
+            existing.setPopupContent(buildPopupHtml(place));
+          } else {
+            var marker = L.marker([place.lat, place.lng], {
+              icon: createPinIcon(place),
+              title: place.name
+            }).addTo(map);
+            marker.bindPopup(buildPopupHtml(place));
+            marker.on('click', function () {
+              state.selectedPlaceId = place.id;
+              updateMarkerIcons();
+            });
+            markersById[place.id] = marker;
+          }
+        });
+      }
+
+      function updateMarkerIcons() {
+        getCampusPlaces().forEach(function (p) {
+          if (markersById[p.id]) {
+            markersById[p.id].setIcon(createPinIcon(p));
+          }
+        });
+      }
+
+      function updateUserDot(lat, lng, accuracy) {
+        if (!map) return;
+        if (!userMarker) {
+          userMarker = L.marker([lat, lng], {
+            icon: L.divIcon({
+              className: '',
+              iconSize: [18, 18],
+              iconAnchor: [9, 9],
+              html: '<div class="user-blue-dot"></div>'
+            }),
+            zIndexOffset: 1000,
+            title: 'Your Location'
+          }).addTo(map);
+        } else {
+          userMarker.setLatLng([lat, lng]);
+        }
+
+        if (accuracy && accuracy > 0) {
+          if (!userAccuracyCircle) {
+            userAccuracyCircle = L.circle([lat, lng], {
+              radius: Math.min(accuracy, 150),
+              color: '#2563EB',
+              fillColor: '#2563EB',
+              fillOpacity: 0.14,
+              weight: 1.4
+            }).addTo(map);
+          } else {
+            userAccuracyCircle.setLatLng([lat, lng]);
+            userAccuracyCircle.setRadius(Math.min(accuracy, 150));
+          }
+        }
+      }
+
+      function clearRouteLayers() {
+        if (routingControl && map) {
+          try {
+            map.removeControl(routingControl);
+          } catch (err) {
+            // ignore
+          }
+          routingControl = null;
+        }
+        if (fallbackLine && map) {
+          map.removeLayer(fallbackLine);
+          fallbackLine = null;
+        }
+      }
+
+      function drawFallbackRoute(fromLat, fromLng, dest) {
+        if (!map) return;
+        if (fallbackLine) map.removeLayer(fallbackLine);
+        fallbackLine = L.polyline([[fromLat, fromLng], [dest.lat, dest.lng]], {
+          color: '#7C3AED',
+          weight: 5,
+          opacity: 0.88,
+          dashArray: '8, 8'
+        }).addTo(map);
+        navModeLabel.textContent = state.testMode ? 'Test Mode direct walk' : 'Direct guide (low network)';
+      }
+
+      function drawWalkingRoute(fromLat, fromLng, dest) {
+        if (!map) return;
+        state.lastRouteCoords = [fromLat, fromLng];
+        state.lastRouteTime = Date.now();
+
+        if (!L.Routing || typeof L.Routing.control !== 'function') {
+          drawFallbackRoute(fromLat, fromLng, dest);
+          return;
+        }
+
+        if (routingControl) {
+          routingControl.setWaypoints([
+            L.latLng(fromLat, fromLng),
+            L.latLng(dest.lat, dest.lng)
+          ]);
+          return;
+        }
+
+        try {
+          var router = L.Routing.osrmv1({
+            serviceUrl: 'https://router.project-osrm.org/route/v1',
+            profile: 'walking',
+            timeout: 8000
+          });
+
+          routingControl = L.Routing.control({
+            waypoints: [
+              L.latLng(fromLat, fromLng),
+              L.latLng(dest.lat, dest.lng)
+            ],
+            router: router,
+            routeWhileDragging: false,
+            addWaypoints: false,
+            draggableWaypoints: false,
+            fitSelectedRoutes: false,
+            showAlternatives: false,
+            show: false,
+            createMarker: function () { return null; },
+            lineOptions: {
+              styles: [
+                { color: '#FFFFFF', opacity: 0.92, weight: 9 },
+                { color: '#7C3AED', opacity: 0.95, weight: 5 }
+              ]
+            }
+          }).addTo(map);
+
+          routingControl.on('routesfound', function (e) {
+            if (fallbackLine && map) {
+              map.removeLayer(fallbackLine);
+              fallbackLine = null;
+            }
+            var route = e.routes && e.routes[0];
+            if (route && route.summary && typeof route.summary.totalDistance === 'number') {
+              navDistance.textContent = formatDistance(route.summary.totalDistance);
+              navModeLabel.textContent = state.testMode ? 'Test Mode route' : 'OSRM walking route';
+            }
+          });
+
+          routingControl.on('routingerror', function () {
+            if (state.navigatingTo) {
+              drawFallbackRoute(fromLat, fromLng, state.navigatingTo);
+            }
+          });
+        } catch (err) {
+          drawFallbackRoute(fromLat, fromLng, dest);
+        }
+      }
+
+      function processCoords(lat, lng, acc) {
+        state.userCoords = [lat, lng];
+        state.userAccuracy = acc;
+        setStatus('', false, false);
+        updateUserDot(lat, lng, acc);
+
+        if (!state.navigatingTo) return;
+        var dest = findPlaceById(state.navigatingTo.id) || state.navigatingTo;
+        var distMeters = haversineMeters(lat, lng, dest.lat, dest.lng);
+        navDistance.textContent = formatDistance(distMeters);
+
+        if (distMeters < ARRIVAL_METERS) {
+          triggerArrival(dest);
+          return;
+        }
+
+        if (state.followUser && map) {
+          map.panTo([lat, lng], { animate: true, duration: 0.6 });
+        }
+
+        var moved = state.lastRouteCoords
+          ? haversineMeters(state.lastRouteCoords[0], state.lastRouteCoords[1], lat, lng)
+          : Infinity;
+        var elapsed = Date.now() - state.lastRouteTime;
+
+        if (!state.lastRouteCoords || moved >= ROUTE_REFRESH_METERS || elapsed >= ROUTE_REFRESH_MS) {
+          drawWalkingRoute(lat, lng, dest);
+        }
+      }
+
+      function handlePositionUpdate(pos) {
+        processCoords(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+      }
+
+      function handlePositionError(err) {
+        var msg = 'Location access is needed for live walking directions.';
+        if (err && err.code === 1) {
+          msg = 'Location permission denied. Tap Allow GPS or turn on Test Mode.';
+        } else if (err && err.code === 2) {
+          msg = 'GPS signal unavailable. Move outdoors or use Test Mode.';
+        } else if (err && err.code === 3) {
+          msg = 'GPS timed out on low signal. Tap Allow GPS to retry.';
+        }
+        setStatus(msg, true, true);
+      }
+
+      function warmLocationStatus() {
+        if (!navigator.geolocation) {
+          setStatus('Your browser does not support GPS location. Turn on Test Mode to preview.', true, false);
+          return;
+        }
+        if (navigator.permissions && navigator.permissions.query) {
+          navigator.permissions.query({ name: 'geolocation' }).then(function (result) {
+            if (result.state === 'denied') {
+              setStatus('Location permission is blocked. Enable it or turn on Test Mode.', true, true);
+            }
+          }).catch(function () {});
+        }
+      }
+
+      function stopTestWalk() {
+        if (state.testTimerId !== null) {
+          clearInterval(state.testTimerId);
+          state.testTimerId = null;
+        }
+      }
+
+      function stopWatch() {
+        stopTestWalk();
+        if (state.watchId !== null && navigator.geolocation) {
+          navigator.geolocation.clearWatch(state.watchId);
+          state.watchId = null;
+        }
+      }
+
+      function startNavigation(place, forceTestFromGate) {
+        stopWatch();
+        clearRouteLayers();
+
+        var useTestGate = Boolean(forceTestFromGate || state.testMode);
+        if (forceTestFromGate) {
+          state.testMode = true;
+          testModeBtn.classList.add('active');
+          testModeBtn.setAttribute('aria-pressed', 'true');
+          testModeBtn.textContent = 'Stop Test';
+        }
+
+        state.navigatingTo = place;
+        state.selectedPlaceId = place.id;
+        state.followUser = true;
+        state.lastRouteCoords = null;
+        state.lastRouteTime = 0;
+
+        state.sheetExpanded = false;
+        directoryPane.classList.remove('expanded');
+        sheetToggleBtn.setAttribute('aria-expanded', 'false');
+
+        navDestTitle.textContent = 'Going to ' + place.name;
+        navDistance.textContent = 'Getting GPS...';
+        navModeLabel.textContent = useTestGate ? 'Test From Gate (4.6685, 7.3715)' : 'Walking route';
+        navBanner.classList.add('visible');
+        followBtn.classList.add('primary');
+        updateMarkerIcons();
+
+        if (useTestGate) {
+          var startLat = TEST_GATE_COORDS[0];
+          var startLng = TEST_GATE_COORDS[1];
+          var step = 0;
+          var totalSteps = 12;
+
+          processCoords(startLat, startLng, 10);
+          drawWalkingRoute(startLat, startLng, place);
+          map.fitBounds(
+            L.latLngBounds([[startLat, startLng], [place.lat, place.lng]]),
+            { padding: [64, 64], maxZoom: 18 }
+          );
+
+          state.testTimerId = setInterval(function () {
+            step += 1;
+            var t = Math.min(1, step / totalSteps);
+            var lat = startLat + (place.lat - startLat) * t;
+            var lng = startLng + (place.lng - startLng) * t;
+            processCoords(lat, lng, 8);
+            if (t >= 1) stopTestWalk();
+          }, 1100);
+          return;
+        }
+
+        if (!navigator.geolocation) {
+          setStatus('GPS is not supported in this browser. Turn on Test Mode to preview.', true, false);
+          map.setView([place.lat, place.lng], 18);
+          return;
+        }
+
+        if (state.userCoords) {
+          var dist = haversineMeters(state.userCoords[0], state.userCoords[1], place.lat, place.lng);
+          navDistance.textContent = formatDistance(dist);
+          if (dist < ARRIVAL_METERS) {
+            triggerArrival(place);
+            return;
+          }
+          drawWalkingRoute(state.userCoords[0], state.userCoords[1], place);
+          map.fitBounds(
+            L.latLngBounds([state.userCoords, [place.lat, place.lng]]),
+            { padding: [64, 64], maxZoom: 18 }
+          );
+        } else {
+          map.setView([place.lat, place.lng], 18);
+        }
+
+        state.watchId = navigator.geolocation.watchPosition(
+          handlePositionUpdate,
+          handlePositionError,
+          { enableHighAccuracy: true, maximumAge: 2000, timeout: 15000 }
+        );
+      }
+
+      function stopNavigation() {
+        stopWatch();
+        clearRouteLayers();
+        state.navigatingTo = null;
+        state.followUser = true;
+        state.lastRouteCoords = null;
+        navBanner.classList.remove('visible');
+        followBtn.classList.remove('primary');
+        updateMarkerIcons();
+        setStatus('', false, false);
+      }
+
+      function triggerArrival(place) {
+        stopWatch();
+        clearRouteLayers();
+        if (navigator.vibrate) {
+          try { navigator.vibrate(200); } catch (err) {}
+        }
+        arrivalTitle.textContent = 'You have arrived at ' + place.name + ' 🎉';
+        arrivalSub.textContent = 'Navigation stopped automatically because you are within 15 meters of this location.';
+        arrivalModal.classList.add('visible');
+      }
+
+      function correctPinToCurrentGps(place) {
+        if (!navigator.geolocation) {
+          showToast('GPS is not supported on this device.');
+          return;
+        }
+        showToast('Reading high-accuracy GPS for ' + place.name + '...');
+        navigator.geolocation.getCurrentPosition(
+          function (pos) {
+            var next = Object.assign({}, state.overrides);
+            next[place.id] = {
+              lat: Number(pos.coords.latitude.toFixed(6)),
+              lng: Number(pos.coords.longitude.toFixed(6)),
+              accuracy: pos.coords.accuracy,
+              updatedAt: Date.now()
+            };
+            saveOverrides(next);
+            updateUserDot(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+            renderMarkers();
+            renderList();
+            map.setView([pos.coords.latitude, pos.coords.longitude], 19);
+            showToast('Saved real GPS pin for ' + place.name + '!');
+          },
+          function (err) {
+            var msg = 'Could not capture GPS.';
+            if (err && err.code === 1) msg = 'Location permission denied. Allow GPS first.';
+            showToast(msg);
+          },
+          { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+        );
+      }
+
+      function renderList() {
+        var meta = CAMPUS_META[state.activeCampus];
+        var q = state.query.trim().toLowerCase();
+        var campusPlaces = getCampusPlaces();
+        var filtered = campusPlaces.filter(function (p) {
+          if (state.activeSchool !== 'All' && p.school !== state.activeSchool) return false;
+          if (!q) return true;
+          var hay = (p.name + ' ' + p.info + ' ' + p.school + ' ' + (SCHOOL_LABELS[p.school] || '')).toLowerCase();
+          return hay.indexOf(q) !== -1;
+        });
+
+        sheetTitle.textContent = meta.label + ' Places';
+        searchInput.placeholder = 'Search ' + meta.label + '...';
+        deptCountLabel.textContent = filtered.length + (filtered.length === 1 ? ' location' : ' locations');
+
+        if (filtered.length === 0) {
+          deptListEl.innerHTML = '<div class="empty-state">No department matches "' + escapeHtml(state.query) + '".</div>';
+          return;
+        }
+
+        var html = '';
+        meta.schools.forEach(function (schoolKey) {
+          var group = filtered.filter(function (p) { return p.school === schoolKey; });
+          if (group.length === 0) return;
+
+          html += '<h3 class="group-heading"><span>' + escapeHtml(SCHOOL_LABELS[schoolKey]) + '</span><span>' + group.length + '</span></h3>';
+
+          group.forEach(function (place) {
+            var distHtml = '';
+            if (state.userCoords) {
+              var m = haversineMeters(state.userCoords[0], state.userCoords[1], place.lat, place.lng);
+              distHtml = ' · ' + (m < 1000 ? Math.round(m) + 'm away' : (m / 1000).toFixed(2) + 'km away');
+            }
+            var pinTag = place.corrected
+              ? ' · <span class="corrected-text">GPS Fixed</span>'
+              : ' · Estimated';
+
+            html +=
+              '<div class="dept-row">' +
+                '<button type="button" class="dept-row-main" data-action="focus-nav" data-id="' + place.id + '">' +
+                  '<span class="dept-emoji" aria-hidden="true">' + place.emoji + '</span>' +
+                  '<span class="dept-text">' +
+                    '<div class="dept-name">' + escapeHtml(place.name) + '</div>' +
+                    '<div class="dept-sub">' + escapeHtml(place.info) + distHtml + pinTag + '</div>' +
+                  '</span>' +
+                '</button>' +
+                '<div class="row-actions">' +
+                  (state.adminMode
+                    ? '<button type="button" class="btn-correct" data-action="correct" data-id="' + place.id + '">Correct Pin</button>'
+                    : '<button type="button" class="btn-go" data-action="focus-nav" data-id="' + place.id + '">Go</button>') +
+                '</div>' +
+              '</div>';
+          });
+        });
+
+        html += '<p class="note-foot">' + escapeHtml(meta.note) + '</p>';
+        deptListEl.innerHTML = html;
+      }
+
+      function switchCampus(nextCampus) {
+        if (nextCampus === state.activeCampus || !CAMPUS_META[nextCampus]) return;
+        stopNavigation();
+        state.activeCampus = nextCampus;
+        state.activeSchool = 'All';
+        state.selectedPlaceId = null;
+        state.query = '';
+        searchInput.value = '';
+        searchClearBtn.classList.remove('visible');
+
+        Array.prototype.forEach.call(document.querySelectorAll('.campus-tab'), function (tab) {
+          var active = tab.getAttribute('data-campus') === nextCampus;
+          tab.classList.toggle('active', active);
+          tab.setAttribute('aria-selected', String(active));
+        });
+
+        renderFilterButtons();
+        renderMarkers();
+        renderList();
+        var meta = CAMPUS_META[nextCampus];
+        if (map) map.setView(meta.center, meta.zoom, { animate: true });
+        showToast('Switched to ' + meta.label);
+      }
+
+      // Event bindings
+      Array.prototype.forEach.call(document.querySelectorAll('.campus-tab'), function (tab) {
+        tab.addEventListener('click', function () {
+          switchCampus(tab.getAttribute('data-campus'));
+        });
+      });
+
+      deptListEl.addEventListener('click', function (e) {
+        var btn = e.target.closest('button[data-action]');
+        if (!btn) return;
+        var action = btn.getAttribute('data-action');
+        var id = btn.getAttribute('data-id');
+        var place = findPlaceById(id);
+        if (!place) return;
+        if (action === 'correct') {
+          correctPinToCurrentGps(place);
+        } else if (action === 'focus-nav') {
+          startNavigation(place);
+        }
+      });
+
+      searchInput.addEventListener('input', function () {
+        state.query = searchInput.value;
+        searchClearBtn.classList.toggle('visible', state.query.length > 0);
+        renderList();
+      });
+
+      searchClearBtn.addEventListener('click', function () {
+        searchInput.value = '';
+        state.query = '';
+        searchClearBtn.classList.remove('visible');
+        renderList();
+        searchInput.focus();
+      });
+
+      sheetToggleBtn.addEventListener('click', function () {
+        if (window.innerWidth >= 960) return;
+        state.sheetExpanded = !state.sheetExpanded;
+        directoryPane.classList.toggle('expanded', state.sheetExpanded);
+        sheetToggleBtn.setAttribute('aria-expanded', String(state.sheetExpanded));
+        setTimeout(function () { if (map) map.invalidateSize(); }, 220);
+      });
+
+      testModeBtn.addEventListener('click', function () {
+        if (state.testMode && state.navigatingTo) {
+          stopNavigation();
+          state.testMode = false;
+          testModeBtn.classList.remove('active');
+          testModeBtn.setAttribute('aria-pressed', 'false');
+          testModeBtn.textContent = 'Test From Gate';
+          showToast('Test From Gate stopped. Using real GPS.');
+          return;
+        }
+        var places = getCampusPlaces();
+        var target = state.navigatingTo || findPlaceById('computer-science') || findPlaceById('mgmt-accountancy') || places[0];
+        if (target) {
+          startNavigation(target, true);
+          showToast('Testing from Gate (4.6685, 7.3715) to ' + target.name);
+        }
+      });
+
+      adminToggleBtn.addEventListener('click', function () {
+        state.adminMode = !state.adminMode;
+        adminToggleBtn.classList.toggle('active', state.adminMode);
+        adminToggleBtn.setAttribute('aria-pressed', String(state.adminMode));
+        adminBar.classList.toggle('visible', state.adminMode);
+        renderMarkers();
+        renderList();
+        showToast(state.adminMode ? 'Admin Correction Mode ON' : 'Admin Correction Mode OFF');
+      });
+
+      exportPinsBtn.addEventListener('click', function () {
+        var json = JSON.stringify(getAllPlaces().map(function (p) {
+          return { id: p.id, campus: p.campus, name: p.name, school: p.school, lat: p.lat, lng: p.lng, corrected: p.corrected };
+        }), null, 2);
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(json).then(function () {
+            showToast('Updated coordinates copied to clipboard!');
+          }).catch(function () {
+            downloadTextFile('kenpoly-2-campuses-pins.json', json);
+          });
+        } else {
+          downloadTextFile('kenpoly-2-campuses-pins.json', json);
+        }
+      });
+
+      function downloadTextFile(filename, content) {
+        var blob = new Blob([content], { type: 'application/json' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        showToast('Downloaded ' + filename);
+      }
+
+      resetPinsBtn.addEventListener('click', function () {
+        if (Object.keys(state.overrides).length === 0) {
+          showToast('No corrected pins to reset.');
+          return;
+        }
+        saveOverrides({});
+        renderMarkers();
+        renderList();
+        showToast('Reset all pins to default estimated coordinates.');
+      });
+
+      stopNavBtn.addEventListener('click', function () {
+        stopNavigation();
+        showToast('Navigation stopped.');
+      });
+
+      arrivalDoneBtn.addEventListener('click', function () {
+        arrivalModal.classList.remove('visible');
+        stopNavigation();
+      });
+
+      arrivalModal.addEventListener('click', function (e) {
+        if (e.target === arrivalModal) {
+          arrivalModal.classList.remove('visible');
+          stopNavigation();
+        }
+      });
+
+      centerCampusBtn.addEventListener('click', function () {
+        var meta = CAMPUS_META[state.activeCampus];
+        if (map) map.setView(meta.center, meta.zoom, { animate: true });
+      });
+
+      followBtn.addEventListener('click', function () {
+        state.followUser = true;
+        followBtn.classList.add('primary');
+        if (state.testMode) {
+          var target = state.navigatingTo || getCampusPlaces()[0];
+          if (target) startNavigation(target);
+          return;
+        }
+        if (!navigator.geolocation) {
+          showToast('GPS not supported.');
+          return;
+        }
+        if (state.userCoords && map) {
+          map.setView(state.userCoords, 18, { animate: true });
+        }
+        navigator.geolocation.getCurrentPosition(
+          function (pos) {
+            handlePositionUpdate(pos);
+            if (map) map.setView([pos.coords.latitude, pos.coords.longitude], 18, { animate: true });
+          },
+          handlePositionError,
+          { enableHighAccuracy: true, timeout: 12000, maximumAge: 3000 }
+        );
+      });
+
+      statusRetryBtn.addEventListener('click', function () {
+        if (!navigator.geolocation) return;
+        navigator.geolocation.getCurrentPosition(
+          function (pos) {
+            handlePositionUpdate(pos);
+            if (state.navigatingTo) startNavigation(state.navigatingTo);
+          },
+          handlePositionError,
+          { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+        );
+      });
+
+      window.addEventListener('offline', function () {
+        setStatus('Low/offline network. Using cached pins and direct walking distance.', false, false);
+      });
+
+      window.addEventListener('online', function () {
+        setStatus('', false, false);
+        showToast('Back online!');
+      });
+
+      initMap();
+    })();
+  </script>
+</body>
+</html>

@@ -1244,8 +1244,8 @@ export function CallMessageBubble({
               : 'bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-400'
             : isAnswered
               ? isMine
-                ? 'bg-emerald-500 text-white'
-                : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400'
+                ? 'bg-[#7C3AED] text-white'
+                : 'bg-[#EDE9FE] dark:bg-[#2A2A30] text-[#7C3AED] dark:text-[#A855F7]'
               : isMine
                 ? 'bg-white/20 text-white'
                 : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#6D28D9] dark:text-[#C4B5FD]'

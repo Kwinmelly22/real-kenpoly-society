@@ -78,6 +78,11 @@ export function PostDetailPage({
     }));
   }
 
+  function handleCommentMutated(_pid: string, comments: PostComment[], commentsCount: number) {
+    setPost((prev) => (prev ? { ...prev, comments, commentsCount } : null));
+    updateCachedPostInFeed(currentUserId, _pid, (p) => ({ ...p, comments, commentsCount }));
+  }
+
   function handlePostUpdated(updatedPost: Post) {
     setPost(updatedPost);
     onPostUpdated?.(updatedPost);
@@ -151,6 +156,7 @@ export function PostDetailPage({
           currentUserIsOwner={currentUserIsOwner}
           onLikeUpdated={handleLikeUpdated}
           onCommentAdded={handleCommentAdded}
+          onCommentMutated={handleCommentMutated}
           onPostUpdated={handlePostUpdated}
           onPostDeleted={handlePostDeleted}
           onRequestEdit={(p) => setEditingPost(p)}

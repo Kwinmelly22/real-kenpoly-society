@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type TouchEvent } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   Compass,
@@ -7,12 +7,11 @@ import {
   MapPin,
   Megaphone,
   MessageCircle,
+  Plus,
   PlusSquare,
   RefreshCw,
-  Search,
   Settings as SettingsIcon,
-  ShoppingBag,
-  Sparkles,
+  Tag,
   User as UserIcon,
   X,
 } from 'lucide-react';
@@ -28,9 +27,7 @@ import type {
 } from '../types';
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
-  dismissAnnouncementForToday,
   fetchWithTimeout,
-  isAnnouncementDismissedToday,
   loadCachedFeed,
   loadCachedStatuses,
   saveCachedFeed,
@@ -56,7 +53,7 @@ import { EventsPage } from './EventsPage';
 import { ExplorePage } from './ExplorePage';
 import { HomePostBox } from './HomePostBox';
 import { MarketplacePage } from './MarketplacePage';
-import { ProgressiveImage, setFeedVideosSuspended } from './MediaViewer';
+import { setFeedVideosSuspended } from './MediaViewer';
 import { NotificationsPage } from './NotificationsPage';
 import { OwnerDashboardPage } from './OwnerDashboardPage';
 import { PhotoViewerModal, type PhotoTarget } from './PhotoViewerModal';
@@ -76,6 +73,7 @@ import {
 import { StatusBar } from './StatusBar';
 import { StatusViewerModal } from './StatusViewerModal';
 
+type FeedTab = 'foryou' | 'following';
 type NavTab = 'home' | 'explore' | 'map' | 'profile';
 
 type SubView =
@@ -123,44 +121,42 @@ export function HomePage({
   const [subViewStack, setSubViewStack] = useState<Exclude<SubView, null>[]>(() =>
     initialLegalPage ? [{ type: 'legal', page: initialLegalPage }] : [],
   );
+  const [fypTab, setFypTab] = useState<FeedTab>('foryou');
   const [posts, setPosts] = useState<Post[]>([]);
   const [hasMorePosts, setHasMorePosts] = useState(false);
   const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [loadingMorePosts, setLoadingMorePosts] = useState(false);
-  const [sponsoredMarkets, setSponsoredMarkets] = useState<MarketplaceItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [showingSavedBanner, setShowingSavedBanner] = useState(false);
   const [feedError, setFeedError] = useState('');
-  const [announcement, setAnnouncement] = useState<HomeAnnouncement | null>(null);
-  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [editingPost, setEditingPost] = useState<Post | null>(null);
   const [toastMessage, setToastMessage] = useState('');
   const [photoTarget, setPhotoTarget] = useState<PhotoTarget | null>(null);
-  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const [profileRefreshKey, setProfileRefreshKey] = useState(0);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [unreadMessages, setUnreadMessages] = useState(0);
 
-  // Home Search Bar state
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<UserSummary[]>([]);
-  const [searching, setSearching] = useState(false);
+  // Following tab state
+  const [followingPosts, setFollowingPosts] = useState<Post[]>([]);
+  const [followingHasMore, setFollowingHasMore] = useState(false);
+  const [followingNextCursor, setFollowingNextCursor] = useState<number | null>(null);
+  const [followingLoading, setFollowingLoading] = useState(false);
+  const [followingLoadedOnce, setFollowingLoadedOnce] = useState(false);
+  const [followingError, setFollowingError] = useState('');
 
-  // Instagram-style 24h Status state
+  // Home announcement banner
+  const [homeAnnouncement, setHomeAnnouncement] = useState<HomeAnnouncement | null>(null);
+  const [bannerDismissedId, setBannerDismissedId] = useState<string | null>(null);
+
+  // 24h Status state
   const [myStatusGroup, setMyStatusGroup] = useState<UserStatusGroup | null>(null);
   const [statusGroups, setStatusGroups] = useState<UserStatusGroup[]>([]);
-  const [statusesLoading, setStatusesLoading] = useState(true);
   const [addStatusOpen, setAddStatusOpen] = useState(false);
   const [statusViewerState, setStatusViewerState] = useState<{
     userId: string;
     nonce: number;
   } | null>(null);
-
-  // Pull-to-refresh state
-  const touchStartYRef = useRef<number | null>(null);
-  const [pullDistance, setPullDistance] = useState(0);
 
   const currentSubView: SubView =
     subViewStack.length > 0 ? subViewStack[subViewStack.length - 1] : null;
@@ -329,10 +325,27 @@ export function HomePage({
       void saveCachedStatuses(user.id, myGrp, grps);
     } catch {
       // Keep existing/cached statuses on transient network issue / timeout
-    } finally {
-      setStatusesLoading(false);
     }
   }, [token, user.id]);
+
+  const fetchAnnouncementBanner = useCallback(async () => {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/announcement',
+        { headers: { Authorization: `Bearer ${token}` } },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      setHomeAnnouncement((data.announcement as HomeAnnouncement | null) ?? null);
+    } catch {
+      // Non-blocking banner
+    }
+  }, [token]);
+
+  useEffect(() => {
+    void fetchAnnouncementBanner();
+  }, [fetchAnnouncementBanner]);
 
   const fetchFeed = useCallback(
     async (isRefresh = false) => {
@@ -345,7 +358,6 @@ export function HomePage({
         if (cachedStatuses) {
           setMyStatusGroup(cachedStatuses.myGroup);
           setStatusGroups(cachedStatuses.groups);
-          setStatusesLoading(false);
         }
         if (cachedFeed && cachedFeed.posts.length > 0) {
           hasCachedData = true;
@@ -353,9 +365,6 @@ export function HomePage({
           setHasMorePosts(cachedFeed.hasMore);
           setNextCursor(cachedFeed.nextCursor);
           setLoading(false);
-          if (cachedFeed.isStale) {
-            setShowingSavedBanner(true);
-          }
         } else {
           setLoading(true);
         }
@@ -364,51 +373,12 @@ export function HomePage({
       }
       setFeedError('');
 
-      // Load statuses, unread counts, announcement, and sponsored markets independently so nothing blocks posts
       void fetchStatuses();
       void fetchUnreadCounts();
-      fetchWithTimeout(
-        '/api/announcement',
-        { headers: { Authorization: `Bearer ${token}` } },
-        DEFAULT_FETCH_TIMEOUT_MS,
-      )
-        .then((annRes) => (annRes.ok ? annRes.json() : null))
-        .then((annData) => {
-          if (annData && annData.announcement) {
-            const ann = annData.announcement as HomeAnnouncement;
-            setAnnouncement(ann);
-            setAnnouncementDismissed(isAnnouncementDismissedToday(ann.id));
-          } else if (annData) {
-            setAnnouncement(null);
-          }
-        })
-        .catch(() => {});
-
-      fetchWithTimeout(
-        '/api/marketplace?sponsoredOnly=1&limit=10',
-        { headers: { Authorization: `Bearer ${token}` } },
-        DEFAULT_FETCH_TIMEOUT_MS,
-      )
-        .then((spRes) => (spRes.ok ? spRes.json() : null))
-        .then((spData) => {
-          if (spData) {
-            setSponsoredMarkets(
-              Array.isArray(spData.items) ? (spData.items as MarketplaceItem[]) : [],
-            );
-          }
-        })
-        .catch(() => {});
-
-      let slowTimer = 0;
-      if (hasCachedData) {
-        slowTimer = window.setTimeout(() => {
-          setShowingSavedBanner(true);
-        }, 4000);
-      }
 
       try {
         const res = await fetchWithTimeout(
-          '/api/posts?limit=10',
+          '/api/posts?limit=10&tab=foryou',
           {
             headers: { Authorization: `Bearer ${token}` },
           },
@@ -416,9 +386,7 @@ export function HomePage({
         );
 
         if (!res.ok) {
-          if (hasCachedData) {
-            setShowingSavedBanner(true);
-          } else {
+          if (!hasCachedData) {
             setFeedError(
               typeof navigator !== 'undefined' && navigator.onLine === false
                 ? 'No internet. Tap to retry when online.'
@@ -435,13 +403,10 @@ export function HomePage({
         setPosts(freshPosts);
         setHasMorePosts(more);
         setNextCursor(cursor);
-        setShowingSavedBanner(false);
         setFeedError('');
         void saveCachedFeed(user.id, freshPosts, more, cursor);
       } catch {
-        if (hasCachedData) {
-          setShowingSavedBanner(true);
-        } else {
+        if (!hasCachedData) {
           setFeedError(
             typeof navigator !== 'undefined' && navigator.onLine === false
               ? 'No internet. Check your connection and tap to retry.'
@@ -449,7 +414,6 @@ export function HomePage({
           );
         }
       } finally {
-        window.clearTimeout(slowTimer);
         setLoading(false);
         setRefreshing(false);
       }
@@ -458,12 +422,72 @@ export function HomePage({
     [token, user.id, fetchStatuses, fetchUnreadCounts],
   );
 
+  const fetchFollowingFeed = useCallback(
+    async (isRefresh = false) => {
+      if (isRefresh) {
+        setRefreshing(true);
+      } else if (!followingLoadedOnce) {
+        setFollowingLoading(true);
+      }
+      setFollowingError('');
+      try {
+        const res = await fetchWithTimeout(
+          '/api/posts?limit=10&tab=following',
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        if (!res.ok) {
+          setFollowingError('Could not load Following feed. Tap to retry.');
+          return;
+        }
+        const data = await res.json().catch(() => ({ posts: [] }));
+        const fresh = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+        setFollowingPosts(fresh);
+        setFollowingHasMore(Boolean(data.hasMore));
+        setFollowingNextCursor(typeof data.nextCursor === 'number' ? data.nextCursor : null);
+        setFollowingLoadedOnce(true);
+      } catch {
+        setFollowingError('Network error. Tap to retry.');
+      } finally {
+        setFollowingLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [token, followingLoadedOnce],
+  );
+
   const loadMoreFeedPosts = useCallback(async () => {
+    if (fypTab === 'following') {
+      if (loadingMorePosts || !followingHasMore || !followingNextCursor) return;
+      setLoadingMorePosts(true);
+      try {
+        const res = await fetchWithTimeout(
+          `/api/posts?limit=10&tab=following&before=${encodeURIComponent(String(followingNextCursor))}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        const older = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+        setFollowingPosts((prev) => {
+          const ids = new Set(prev.map((p) => p.id));
+          return [...prev, ...older.filter((p) => !ids.has(p.id))];
+        });
+        setFollowingHasMore(Boolean(data.hasMore));
+        setFollowingNextCursor(typeof data.nextCursor === 'number' ? data.nextCursor : null);
+      } catch {
+        // Ignore transient pagination error
+      } finally {
+        setLoadingMorePosts(false);
+      }
+      return;
+    }
+
     if (loadingMorePosts || !hasMorePosts || !nextCursor) return;
     setLoadingMorePosts(true);
     try {
       const res = await fetchWithTimeout(
-        `/api/posts?limit=10&before=${encodeURIComponent(String(nextCursor))}`,
+        `/api/posts?limit=10&tab=foryou&before=${encodeURIComponent(String(nextCursor))}`,
         {
           headers: { Authorization: `Bearer ${token}` },
         },
@@ -489,84 +513,43 @@ export function HomePage({
     } finally {
       setLoadingMorePosts(false);
     }
-  }, [loadingMorePosts, hasMorePosts, nextCursor, token, showToast]);
+  }, [
+    fypTab,
+    loadingMorePosts,
+    followingHasMore,
+    followingNextCursor,
+    hasMorePosts,
+    nextCursor,
+    token,
+    showToast,
+  ]);
 
   useEffect(() => {
     void fetchFeed(false);
   }, [fetchFeed]);
 
+  useEffect(() => {
+    if (fypTab === 'following' && !followingLoadedOnce) {
+      void fetchFollowingFeed(false);
+    }
+  }, [fypTab, followingLoadedOnce, fetchFollowingFeed]);
+
   // Automatically recover when internet reconnects
   useEffect(() => {
     const handleOnline = () => {
       void fetchFeed(true);
+      if (fypTab === 'following') {
+        void fetchFollowingFeed(true);
+      }
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [fetchFeed]);
-
-  // Auto-load next 10 posts when scrolling near the bottom of Home Feed
-  useEffect(() => {
-    if (activeTab !== 'home' || currentSubView !== null || !hasMorePosts || loading) return;
-    const el = loadMoreSentinelRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          void loadMoreFeedPosts();
-        }
-      },
-      { rootMargin: '250px' },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [activeTab, currentSubView, hasMorePosts, loading, loadMoreFeedPosts]);
+  }, [fetchFeed, fetchFollowingFeed, fypTab]);
 
   // Pause feed videos immediately when modals open
   useEffect(() => {
     setFeedVideosSuspended(composerOpen || Boolean(photoTarget) || Boolean(statusViewerState));
   }, [composerOpen, photoTarget, statusViewerState]);
-
-  // Real user search by Full Name, Nickname, Department
-  useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      setSearchResults([]);
-      setSearching(false);
-      return;
-    }
-
-    let cancelled = false;
-    setSearching(true);
-
-    const timer = window.setTimeout(async () => {
-      try {
-        const res = await fetchWithTimeout(
-          `/api/users/search?q=${encodeURIComponent(trimmed)}`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          },
-          DEFAULT_FETCH_TIMEOUT_MS,
-        );
-        if (!res.ok) {
-          if (!cancelled) setSearchResults([]);
-          return;
-        }
-        const data = await res.json().catch(() => ({ users: [] }));
-        if (!cancelled) {
-          setSearchResults(Array.isArray(data.users) ? (data.users as UserSummary[]) : []);
-        }
-      } catch {
-        if (!cancelled) setSearchResults([]);
-      } finally {
-        if (!cancelled) setSearching(false);
-      }
-    }, 150);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [searchQuery, token]);
 
   const openLegalPage = useCallback((page: LegalPageType, replace = false) => {
     const targetPath = getPathForLegalPage(page);
@@ -687,46 +670,20 @@ export function HomePage({
     pushSubView({ type: 'profile', userId: targetUserId });
   }
 
-  function handleTouchStart(e: TouchEvent) {
-    if (activeTab !== 'home' || currentSubView !== null) return;
-    if (window.scrollY <= 2) {
-      touchStartYRef.current = e.touches[0].clientY;
-    } else {
-      touchStartYRef.current = null;
-    }
-  }
-
-  function handleTouchMove(e: TouchEvent) {
-    if (touchStartYRef.current === null || refreshing) return;
-    const delta = e.touches[0].clientY - touchStartYRef.current;
-    if (delta > 0 && window.scrollY <= 2) {
-      setPullDistance(Math.min(84, delta * 0.5));
-    } else {
-      setPullDistance(0);
-    }
-  }
-
-  function handleTouchEnd() {
-    if (pullDistance >= 56 && !refreshing) {
-      fetchFeed(true);
-    }
-    touchStartYRef.current = null;
-    setPullDistance(0);
-  }
-
   function handlePostCreated(newPost: Post) {
     setPosts((prev) => {
       const next = [newPost, ...prev];
       void saveCachedFeed(user.id, next, hasMorePosts, nextCursor);
       return next;
     });
+    setFypTab('foryou');
     selectTab('home');
   }
 
   function handleLikeUpdated(postId: string, liked: boolean, likesCount: number) {
-    setPosts((prev) =>
-      prev.map((p) => (p.id === postId ? { ...p, likedByMe: liked, likesCount } : p)),
-    );
+    const updater = (p: Post) => (p.id === postId ? { ...p, likedByMe: liked, likesCount } : p);
+    setPosts((prev) => prev.map(updater));
+    setFollowingPosts((prev) => prev.map(updater));
     void updateCachedPostInFeed(user.id, postId, (p) => ({
       ...p,
       likedByMe: liked,
@@ -735,18 +692,35 @@ export function HomePage({
   }
 
   function handleCommentAdded(postId: string, comment: PostComment, commentsCount: number) {
-    setPosts((prev) =>
-      prev.map((p) =>
-        p.id === postId
-          ? { ...p, commentsCount, comments: [...p.comments, comment] }
-          : p,
-      ),
-    );
+    const updater = (p: Post) =>
+      p.id === postId ? { ...p, commentsCount, comments: [...p.comments, comment] } : p;
+    setPosts((prev) => prev.map(updater));
+    setFollowingPosts((prev) => prev.map(updater));
     void updateCachedPostInFeed(user.id, postId, (p) => ({
       ...p,
       commentsCount,
       comments: [...p.comments, comment],
     }));
+  }
+
+  function handleCommentMutated(postId: string, comments: PostComment[], commentsCount: number) {
+    const updater = (p: Post) => (p.id === postId ? { ...p, comments, commentsCount } : p);
+    setPosts((prev) => prev.map(updater));
+    setFollowingPosts((prev) => prev.map(updater));
+    void updateCachedPostInFeed(user.id, postId, (p) => ({ ...p, comments, commentsCount }));
+  }
+
+  function handleShareUpdated(postId: string, sharesCount: number) {
+    const updater = (p: Post) => (p.id === postId ? { ...p, sharesCount } : p);
+    setPosts((prev) => prev.map(updater));
+    setFollowingPosts((prev) => prev.map(updater));
+  }
+
+  function handleBookmarkUpdated(postId: string, bookmarked: boolean, bookmarksCount: number) {
+    const updater = (p: Post) =>
+      p.id === postId ? { ...p, bookmarkedByMe: bookmarked, bookmarksCount } : p;
+    setPosts((prev) => prev.map(updater));
+    setFollowingPosts((prev) => prev.map(updater));
   }
 
   function handleProfileOrPhotoUpdated(updatedUser: User) {
@@ -756,7 +730,9 @@ export function HomePage({
   }
 
   function handlePostUpdated(updatedPost: Post) {
-    setPosts((prev) => prev.map((p) => (p.id === updatedPost.id ? updatedPost : p)));
+    const updater = (p: Post) => (p.id === updatedPost.id ? updatedPost : p);
+    setPosts((prev) => prev.map(updater));
+    setFollowingPosts((prev) => prev.map(updater));
     void updateCachedPostInFeed(user.id, updatedPost.id, () => updatedPost);
     setProfileRefreshKey((k) => k + 1);
     showToast('Post updated.');
@@ -780,6 +756,7 @@ export function HomePage({
 
   function handlePostDeleted(postId: string) {
     setPosts((prev) => prev.filter((p) => p.id !== postId));
+    setFollowingPosts((prev) => prev.filter((p) => p.id !== postId));
     setProfileRefreshKey((k) => k + 1);
   }
 
@@ -900,6 +877,8 @@ export function HomePage({
             initialPartner={currentSubView.partner}
             initialChatId={currentSubView.chatId ?? null}
             initialMarketItem={currentSubView.marketItem ?? null}
+            statusGroups={viewerGroups}
+            onOpenStatus={(userId) => setStatusViewerState({ userId, nonce: Date.now() })}
             canGoBack
             onBack={popSubView}
             onOpenProfile={openUserProfile}
@@ -1115,156 +1094,68 @@ export function HomePage({
       );
     }
 
-    // Home Tab
-    const hasSearchQuery = searchQuery.trim().length > 0;
+    // Home Tab — Instagram-Style White & Purple Campus Feed
+    const activePosts = fypTab === 'following' ? followingPosts : posts;
+    const activeLoading = fypTab === 'following' ? followingLoading : loading;
+    const activeError = fypTab === 'following' ? followingError : feedError;
+    const activeHasMore = fypTab === 'following' ? followingHasMore : hasMorePosts;
+
+    const statusRingForUser = (authorId: string): 'none' | 'unviewed' | 'viewed' => {
+      if (authorId === user.id) {
+        return myStatusGroup && myStatusGroup.items.length > 0 ? 'unviewed' : 'none';
+      }
+      const grp = statusGroups.find((g) => g.user.id === authorId);
+      if (!grp || grp.items.length === 0) return 'none';
+      return grp.hasUnviewed ? 'unviewed' : 'viewed';
+    };
+
+    const showBanner = Boolean(homeAnnouncement && homeAnnouncement.id !== bannerDismissedId);
 
     return (
-      <div className="space-y-3.5">
-        {/* Pull-to-refresh visual indicator */}
-        {(pullDistance > 8 || refreshing) && (
-          <div
-            className="flex items-center justify-center gap-2 text-xs font-semibold text-[#4C1D95] dark:text-[#C4B5FD] transition-all"
-            style={{ height: refreshing ? 40 : pullDistance }}
+      <div className="space-y-3 sm:space-y-4 pb-6">
+        {/* Top Advert Button -> Direct WhatsApp DM to Admin */}
+        <div className="px-3 sm:px-0 pt-2.5 flex items-center">
+          <a
+            href="https://wa.me/2349135374809?text=Hello%20I%20want%20to%20advertise%20on%20Real%20Kenpoly%20Society"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[40px] px-4 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors"
           >
-            <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} />
-            <span>
-              {refreshing
-                ? 'Refreshing feed...'
-                : pullDistance >= 56
-                  ? 'Release to refresh'
-                  : 'Pull to refresh'}
-            </span>
-          </div>
-        )}
+            <Tag size={14} strokeWidth={2.4} />
+            <span>Advert</span>
+          </a>
+        </div>
 
-        {/* Advertise Here Banner - Top of Homepage */}
-        <a
-          href="https://wa.me/2349135374809?text=I%20want%20to%20advertise%20on%20Real%20Kenpoly%20Society"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="flex items-center justify-between gap-2.5 bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-[#DDD6FE] dark:border-[#2C2342] surface-card px-4 py-2.5 hover:bg-[#FAF8FF] dark:hover:bg-[#1B1628] transition-colors"
-        >
-          <span className="inline-flex items-center gap-2 min-w-0">
-            <span className="w-7 h-7 rounded-lg bg-[#5B21B6] text-white flex items-center justify-center shrink-0">
-              <Megaphone size={14} />
+        {/* Owner Dashboard Announcement Banner (Purple Banner at Top of Feed) */}
+        {showBanner && homeAnnouncement && (
+          <div className="mx-3 sm:mx-0 rounded-2xl bg-[#7C3AED] text-white px-4 py-3 flex items-start gap-2.5 shadow-sm">
+            <span className="w-7 h-7 rounded-lg bg-white/20 text-white flex items-center justify-center shrink-0 mt-0.5">
+              <Megaphone size={15} />
             </span>
-            <span className="text-xs sm:text-sm font-bold text-[#4C1D95] dark:text-[#DDD6FE] leading-snug">
-              Advertise Here - ₦2k per week - Click to DM
-            </span>
-          </span>
-          <span className="px-2.5 py-1 rounded-lg bg-[#5B21B6] text-white text-[11px] font-bold shrink-0">
-            DM
-          </span>
-        </a>
-
-        {/* Owner Home Announcement Banner (dismissible for the day) */}
-        {announcement && !announcementDismissed && (
-          <div
-            role="region"
-            aria-label="Campus Announcement"
-            className="flex items-start justify-between gap-3 bg-[#F5F3FF] dark:bg-[#1E1730] border-y sm:border sm:rounded-2xl border-[#C4B5FD] dark:border-[#3D2E63] px-4 py-3"
-          >
-            <div className="min-w-0 space-y-0.5">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-[#5B21B6] dark:text-[#C4B5FD]">
-                Campus Announcement
+            <div className="flex-1 min-w-0">
+              <p className="text-[10px] font-extrabold text-white/90 uppercase tracking-wider">
+                Announcement
               </p>
-              <p className="text-sm font-semibold text-zinc-900 dark:text-white whitespace-pre-wrap break-words leading-snug">
-                {announcement.message}
+              <p className="text-xs sm:text-sm font-semibold text-white leading-snug break-words">
+                {homeAnnouncement.message}
               </p>
             </div>
             <button
               type="button"
-              onClick={() => {
-                setAnnouncementDismissed(true);
-                dismissAnnouncementForToday(announcement.id);
-              }}
+              onClick={() => setBannerDismissedId(homeAnnouncement.id)}
               aria-label="Dismiss announcement"
-              className="min-w-[36px] min-h-[36px] -mr-1 -mt-1 flex items-center justify-center rounded-full text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-white/70 dark:hover:bg-[#2A2142] cursor-pointer shrink-0"
+              className="w-7 h-7 rounded-full flex items-center justify-center text-white/80 hover:text-white hover:bg-white/15 shrink-0 cursor-pointer"
             >
-              <X size={16} />
+              <X size={15} />
             </button>
           </div>
         )}
 
-        {/* Top Search Bar */}
-        <section
-          aria-label="Search users"
-          className="bg-white dark:bg-[#14121B] border-b sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-4 py-3 space-y-3"
-        >
-          <div className="relative">
-            <Search
-              size={18}
-              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500 dark:text-zinc-400 pointer-events-none"
-            />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search by Full Name, Nickname, or Department..."
-              aria-label="Search Kenpoly users"
-              className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-[#F4F4F6] dark:bg-[#1C1926] pl-10 pr-10 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#5B21B6] focus:bg-white dark:focus:bg-[#181522] transition-colors"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                aria-label="Clear search"
-                className="absolute right-0.5 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 cursor-pointer"
-              >
-                <X size={17} />
-              </button>
-            )}
-          </div>
-
-          {hasSearchQuery && (
-            <div className="border-t border-zinc-100 dark:border-[#221F2D] pt-2">
-              {searching ? (
-                <p className="py-3 text-center text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                  Searching...
-                </p>
-              ) : searchResults.length === 0 ? (
-                <p className="py-3 text-center text-sm font-medium text-zinc-500 dark:text-zinc-400">
-                  No user found.
-                </p>
-              ) : (
-                <div className="divide-y divide-zinc-100 dark:divide-[#221F2D]">
-                  {searchResults.map((result) => (
-                    <div key={result.id} className="flex items-center gap-3 py-2.5">
-                      <Avatar
-                        src={result.profilePhoto}
-                        alt={result.fullName}
-                        size="md"
-                        onClick={() => openUserProfile(result.id)}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => openUserProfile(result.id)}
-                        className="flex-1 min-w-0 text-left cursor-pointer"
-                      >
-                        <p className="text-sm font-semibold text-zinc-900 dark:text-white hover:underline truncate">
-                          {result.fullName}
-                        </p>
-                        <p className="text-xs font-medium text-[#5B21B6] dark:text-[#C4B5FD] truncate">
-                          @{result.nickname}
-                        </p>
-                        <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
-                          {result.department} - {result.level}
-                        </p>
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* Instagram-style Horizontal Status Row directly under Search Bar */}
+        {/* Instagram-Style Status Row (Purple Rings, My Status first with + icon) */}
         <StatusBar
           currentUser={user}
           myGroup={myStatusGroup}
           groups={statusGroups}
-          loading={statusesLoading}
           onAddStatus={() => setAddStatusOpen(true)}
           onOpenGroup={(targetUserId) =>
             setStatusViewerState((prev) => ({
@@ -1274,7 +1165,7 @@ export function HomePage({
           }
         />
 
-        {/* Post Box directly under Status */}
+        {/* Quick Create Post Box */}
         <HomePostBox
           currentUser={user}
           token={token}
@@ -1282,161 +1173,112 @@ export function HomePage({
           onPostCreated={handlePostCreated}
         />
 
-        {/* Actively Sponsored Marketplace Items at TOP of Home Feed */}
-        {sponsoredMarkets.length > 0 && (
-          <section
-            aria-label="Sponsored Markets"
-            className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card p-4 space-y-3"
+        {/* Feed Tabs: For You / Following */}
+        <div className="mx-3 sm:mx-0 flex items-center gap-2 border-b border-zinc-200 dark:border-[#262332]">
+          <button
+            type="button"
+            onClick={() => setFypTab('foryou')}
+            className={`flex-1 py-2.5 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
+              fypTab === 'foryou'
+                ? 'border-[#7C3AED] text-[#7C3AED] dark:text-[#A855F7]'
+                : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
           >
-            <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#4C1D95] dark:text-[#C4B5FD]">
-                <Sparkles size={14} />
-                <span>Sponsored Market</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => pushSubView({ type: 'marketplace', itemId: null })}
-                className="text-xs font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:underline cursor-pointer"
-              >
-                Open Marketplace
-              </button>
-            </div>
-            <div className="flex items-stretch gap-3 overflow-x-auto no-scrollbar pb-0.5">
-              {sponsoredMarkets.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => pushSubView({ type: 'marketplace', itemId: item.id })}
-                  className="w-48 shrink-0 rounded-xl border border-zinc-200 dark:border-[#2C283B] bg-[#FAFAFC] dark:bg-[#1A1724] overflow-hidden text-left cursor-pointer hover:border-[#5B21B6] transition-colors"
-                >
-                  <div className="relative h-28 bg-zinc-900">
-                    {item.mediaType === 'photo' && item.mediaUrls[0] ? (
-                      <ProgressiveImage
-                        src={item.mediaUrls[0]}
-                        alt={item.title}
-                        containerClassName="w-full h-full"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-white">
-                        <ShoppingBag size={24} />
-                      </div>
-                    )}
-                    <span className="absolute top-1.5 left-1.5 px-2 py-0.5 rounded bg-[#4C1D95]/90 backdrop-blur-xs text-white text-[10px] font-semibold">
-                      Sponsored
-                    </span>
-                  </div>
-                  <div className="p-2.5 space-y-0.5">
-                    <p className="text-xs font-semibold text-zinc-900 dark:text-white truncate">
-                      {item.title}
-                    </p>
-                    <p className="text-sm font-bold text-[#4C1D95] dark:text-[#C4B5FD] tabular-nums">
-                      ₦{item.priceNgn.toLocaleString('en-NG')}
-                    </p>
-                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                      {item.location}
-                      {item.boostEndsLabel ? ` · ${item.boostEndsLabel}` : ''}
-                    </p>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
+            For You
+          </button>
+          <button
+            type="button"
+            onClick={() => setFypTab('following')}
+            className={`flex-1 py-2.5 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
+              fypTab === 'following'
+                ? 'border-[#7C3AED] text-[#7C3AED] dark:text-[#A855F7]'
+                : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            Following
+          </button>
+        </div>
 
-        {showingSavedBanner && posts.length > 0 && (
-          <div className="bg-white dark:bg-[#14121B] sm:rounded-2xl border border-[#DDD6FE] dark:border-[#2C2342] px-4 py-2.5 flex items-center justify-between gap-3">
-            <p className="text-xs font-medium text-[#5B21B6] dark:text-[#C4B5FD]">
-              Slow network, showing saved posts...
-            </p>
+        {/* Feed Posts — Vertical Scrolling Instagram Cards */}
+        {activeError && (
+          <div className="mx-3 sm:mx-0 rounded-2xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B152A] p-4 flex items-center justify-between gap-3">
+            <p className="text-xs font-semibold text-[#7C3AED] dark:text-[#C4B5FD]">{activeError}</p>
             <button
               type="button"
-              onClick={() => void fetchFeed(true)}
-              className="text-xs font-bold text-[#4C1D95] dark:text-[#C4B5FD] hover:underline shrink-0 cursor-pointer"
-            >
-              Refresh
-            </button>
-          </div>
-        )}
-
-        {feedError && posts.length === 0 && (
-          <div
-            role="alert"
-            className="bg-white dark:bg-[#14121B] sm:rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-4 flex items-center justify-between gap-3"
-          >
-            <p className="text-sm font-medium text-[#4C1D95] dark:text-[#C4B5FD]">{feedError}</p>
-            <button
-              type="button"
-              onClick={() => fetchFeed(true)}
-              className="min-h-[44px] px-4 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold shrink-0 cursor-pointer"
+              onClick={() => {
+                if (fypTab === 'following') void fetchFollowingFeed(true);
+                else void fetchFeed(true);
+              }}
+              className="min-h-[34px] px-3 rounded-xl bg-[#7C3AED] text-white text-xs font-semibold shrink-0 cursor-pointer"
             >
               Retry
             </button>
           </div>
         )}
 
-        {/* Posts Feed */}
-        {loading && posts.length === 0 ? (
+        {activeLoading && activePosts.length === 0 ? (
           <div className="space-y-4">
-            {[0, 1, 2].map((idx) => (
+            {[0, 1].map((idx) => (
               <div
                 key={idx}
-                className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-4 space-y-3"
+                className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200 dark:border-[#262332] overflow-hidden animate-pulse"
               >
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
-                  <div className="flex-1 space-y-2">
-                    <div className="h-3.5 w-36 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
-                    <div className="h-3 w-24 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="p-3.5 flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35]" />
+                  <div className="space-y-1.5 flex-1">
+                    <div className="h-3.5 w-36 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                    <div className="h-2.5 w-24 rounded bg-zinc-200 dark:bg-[#241D35]" />
                   </div>
                 </div>
-                <div className="space-y-2">
-                  <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
-                  <div className="h-3.5 w-4/5 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="aspect-[4/5] max-h-[420px] w-full bg-zinc-200 dark:bg-[#241D35]" />
+                <div className="p-3.5 space-y-2">
+                  <div className="h-3.5 w-24 rounded bg-zinc-200 dark:bg-[#241D35]" />
+                  <div className="h-3 w-3/4 rounded bg-zinc-200 dark:bg-[#241D35]" />
                 </div>
-                <div className="h-40 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
               </div>
             ))}
           </div>
-        ) : posts.length === 0 && feedError ? (
-          <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-6 py-12 text-center space-y-3">
-            <p className="font-display text-base font-semibold text-zinc-900 dark:text-white">
-              Tap to retry
+        ) : activePosts.length === 0 ? (
+          <div className="mx-3 sm:mx-0 rounded-2xl border border-dashed border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#14121B] p-8 text-center space-y-3">
+            <h2 className="font-display text-sm font-bold text-zinc-900 dark:text-white">
+              {fypTab === 'following'
+                ? 'No posts from people you follow yet'
+                : 'No campus posts yet'}
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              {fypTab === 'following'
+                ? 'Follow fellow Kenpoly students to see their latest posts here.'
+                : 'Share a photo, short video, or update with Real Kenpoly Society.'}
             </p>
             <button
               type="button"
-              onClick={() => fetchFeed(false)}
-              className="min-h-[44px] px-5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
+              onClick={() => (fypTab === 'following' ? setFypTab('foryou') : setComposerOpen(true))}
+              className="min-h-[40px] px-4 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-xs font-semibold cursor-pointer"
             >
-              <RefreshCw size={16} />
-              <span>Retry</span>
-            </button>
-          </div>
-        ) : !loading && !feedError && posts.length === 0 ? (
-          <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card px-6 py-14 text-center">
-            <p className="font-display text-base font-semibold text-zinc-900 dark:text-white">
-              No posts yet. Be the first to post.
-            </p>
-            <button
-              type="button"
-              onClick={() => setComposerOpen(true)}
-              className="mt-4 min-h-[44px] px-5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
-            >
-              <PlusSquare size={17} />
-              <span>Create First Post</span>
+              {fypTab === 'following' ? 'Browse For You' : 'Create First Post'}
             </button>
           </div>
         ) : (
           <div className="space-y-4">
-            {posts.map((post) => (
+            {activePosts.map((post) => (
               <PostCard
                 key={post.id}
                 post={post}
                 token={token}
                 currentUserId={user.id}
                 currentUserIsOwner={user.isOwner}
+                statusRing={statusRingForUser(post.author.id)}
+                onOpenStatus={(targetUserId) =>
+                  setStatusViewerState((prev) => ({
+                    userId: targetUserId,
+                    nonce: (prev?.nonce ?? 0) + 1,
+                  }))
+                }
                 onLikeUpdated={handleLikeUpdated}
                 onCommentAdded={handleCommentAdded}
+                onCommentMutated={handleCommentMutated}
+                onShareUpdated={handleShareUpdated}
+                onBookmarkUpdated={handleBookmarkUpdated}
                 onPostUpdated={handlePostUpdated}
                 onPostDeleted={handlePostDeleted}
                 onPostPinned={handlePostPinned}
@@ -1446,13 +1288,13 @@ export function HomePage({
               />
             ))}
 
-            {hasMorePosts && (
-              <div ref={loadMoreSentinelRef} className="py-2 flex justify-center">
+            {activeHasMore && (
+              <div className="px-3 sm:px-0 pt-1">
                 <button
                   type="button"
                   onClick={() => void loadMoreFeedPosts()}
                   disabled={loadingMorePosts}
-                  className="min-h-[44px] px-5 rounded-xl bg-white dark:bg-[#14121B] border border-[#DDD6FE] dark:border-[#2E2544] text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD] hover:bg-[#FAF8FF] dark:hover:bg-[#1B1628] disabled:opacity-60 cursor-pointer"
+                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] hover:bg-[#F3EFFA] dark:bg-[#1B152A] text-[#7C3AED] dark:text-[#C4B5FD] text-xs font-bold cursor-pointer disabled:opacity-50"
                 >
                   {loadingMorePosts ? 'Loading more posts...' : 'Load more posts'}
                 </button>
@@ -1470,97 +1312,91 @@ export function HomePage({
   ];
 
   return (
-    <div
-      className="min-h-screen bg-[#F6F6F8] dark:bg-[#0B0A0F] text-zinc-900 dark:text-[#F8F8FA] transition-colors"
-      onTouchStart={handleTouchStart}
-      onTouchMove={handleTouchMove}
-      onTouchEnd={handleTouchEnd}
-    >
-      {/* Unified Sticky Top Header (Top-right order: Messages icon, Notification bell icon, Profile photo) */}
+    <div className="min-h-screen transition-colors bg-[#FFFFFF] dark:bg-[#0B0A0F] text-zinc-900 dark:text-[#F8F8FA]">
+      {/* Unified Sticky White Top Header: Logo, Message icon, Notification bell */}
       <header className="sticky top-0 z-30 h-14 bg-white/95 dark:bg-[#14121B]/95 backdrop-blur-md border-b border-zinc-200/85 dark:border-[#262332]">
         <div className="max-w-6xl mx-auto h-full px-3 sm:px-5 lg:px-6 flex items-center justify-between gap-4">
-          <button
-            type="button"
-            onClick={() => selectTab('home')}
-            className="cursor-pointer text-left shrink-0"
-          >
-            <BrandMark compact />
-          </button>
+            <button
+              type="button"
+              onClick={() => selectTab('home')}
+              className="cursor-pointer text-left shrink-0"
+            >
+              <BrandMark compact />
+            </button>
 
-          {/* Top-right exact order: (Owner Dashboard if Owner), Messages icon, Notification bell icon, Profile photo */}
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {user.isOwner && (
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {user.isOwner && (
+                <button
+                  type="button"
+                  onClick={() => pushSubView({ type: 'owner-dashboard' })}
+                  aria-label="Owner Dashboard"
+                  className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    currentSubView?.type === 'owner-dashboard'
+                      ? 'bg-[#7C3AED] text-white'
+                      : 'bg-zinc-100 dark:bg-[#211C30] text-[#7C3AED] dark:text-[#A855F7] hover:bg-zinc-200/75'
+                  }`}
+                >
+                  <Crown size={15} />
+                  <span className="hidden sm:inline">Owner Dashboard</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => pushSubView({ type: 'owner-dashboard' })}
-                aria-label="Owner Dashboard"
-                className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                  currentSubView?.type === 'owner-dashboard'
-                    ? 'bg-[#4C1D95] text-white'
-                    : 'bg-zinc-100 dark:bg-[#211C30] text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-zinc-200/75'
+                onClick={openMessagesPage}
+                aria-label={unreadMessages > 0 ? `Messages, ${unreadMessages} unread` : 'Messages'}
+                className={`relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                  currentSubView?.type === 'chat'
+                    ? 'bg-[#F3EFFA] dark:bg-[#231B36] text-[#7C3AED] dark:text-[#A855F7]'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30]'
                 }`}
               >
-                <Crown size={15} />
-                <span className="hidden sm:inline">Owner Dashboard</span>
+                <MessageCircle size={22} strokeWidth={2} />
+                {unreadMessages > 0 && (
+                  <span className="absolute top-1.5 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#7C3AED] text-white text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
+                    {unreadMessages > 99 ? '99+' : unreadMessages}
+                  </span>
+                )}
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={openMessagesPage}
-              aria-label={unreadMessages > 0 ? `Messages, ${unreadMessages} unread` : 'Messages'}
-              className={`relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
-                currentSubView?.type === 'chat'
-                  ? 'bg-[#F3EFFA] dark:bg-[#231B36] text-[#4C1D95] dark:text-[#C4B5FD]'
-                  : 'text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30]'
-              }`}
-            >
-              <MessageCircle size={22} strokeWidth={2} />
-              {unreadMessages > 0 && (
-                <span className="absolute top-1.5 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
-                  {unreadMessages > 99 ? '99+' : unreadMessages}
-                </span>
-              )}
-            </button>
+              <button
+                type="button"
+                onClick={openNotificationsPage}
+                aria-label={
+                  unreadNotifications > 0
+                    ? `Notifications, ${unreadNotifications} unread`
+                    : 'Notifications'
+                }
+                className={`relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                  currentSubView?.type === 'notifications'
+                    ? 'bg-[#F3EFFA] dark:bg-[#231B36] text-[#7C3AED] dark:text-[#A855F7]'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30]'
+                }`}
+              >
+                <Bell size={22} strokeWidth={2} />
+                {unreadNotifications > 0 && (
+                  <span className="absolute top-1.5 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#7C3AED] text-white text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
+                    {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                  </span>
+                )}
+              </button>
 
-            <button
-              type="button"
-              onClick={openNotificationsPage}
-              aria-label={
-                unreadNotifications > 0
-                  ? `Notifications, ${unreadNotifications} unread`
-                  : 'Notifications'
-              }
-              className={`relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
-                currentSubView?.type === 'notifications'
-                  ? 'bg-[#F3EFFA] dark:bg-[#231B36] text-[#4C1D95] dark:text-[#C4B5FD]'
-                  : 'text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#211C30]'
-              }`}
-            >
-              <Bell size={22} strokeWidth={2} />
-              {unreadNotifications > 0 && (
-                <span className="absolute top-1.5 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none flex items-center justify-center tabular-nums">
-                  {unreadNotifications > 99 ? '99+' : unreadNotifications}
-                </span>
-              )}
-            </button>
-
-            <div className="min-w-[44px] min-h-[44px] flex items-center justify-center">
-              <Avatar
-                src={user.profilePhoto}
-                alt={user.fullName}
-                size="sm"
-                onClick={() => selectTab('profile')}
-              />
+              <div className="min-w-[44px] min-h-[44px] flex items-center justify-center">
+                <Avatar
+                  src={user.profilePhoto}
+                  alt={user.fullName}
+                  size="sm"
+                  onClick={() => selectTab('profile')}
+                />
+              </div>
             </div>
           </div>
-        </div>
-      </header>
+        </header>
 
       {/* Main Responsive Container */}
       <div className="max-w-6xl mx-auto lg:grid lg:grid-cols-[240px_minmax(0,1fr)] xl:grid-cols-[240px_minmax(0,560px)_280px] lg:gap-8 lg:px-6">
-        {/* Desktop Left Navigation Rail (4 primary items matching bottom nav) */}
-        <aside className="hidden lg:flex flex-col justify-between sticky top-14 h-[calc(100vh-56px)] py-6 border-r border-zinc-200/80 dark:border-[#262332] pr-5 bg-[#F6F6F8] dark:bg-[#0B0A0F]">
+        {/* Desktop Left Navigation Rail */}
+        <aside className="hidden lg:flex flex-col justify-between sticky top-14 h-[calc(100vh-56px)] py-6 border-r pr-5 border-zinc-200/80 dark:border-[#262332] bg-white dark:bg-[#0B0A0F]">
           <div className="space-y-6">
             <nav aria-label="Primary navigation" className="space-y-1.5">
               {/* 1. Home */}
@@ -1569,8 +1405,8 @@ export function HomePage({
                 onClick={() => selectTab('home')}
                 className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
                   activeTab === 'home' && !currentSubView
-                    ? 'bg-[#4C1D95] text-white shadow-xs'
-                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-[#1B1726]'
+                    ? 'bg-[#7C3AED] text-white shadow-xs'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-[#F3EFFA] dark:hover:bg-[#1B1726]'
                 }`}
               >
                 <HomeIcon size={20} />
@@ -1590,8 +1426,8 @@ export function HomePage({
                   currentSubView?.type === 'marketplace' ||
                   currentSubView?.type === 'real-gist' ||
                   currentSubView?.type === 'crush-anonymous'
-                    ? 'bg-[#4C1D95] text-white shadow-xs'
-                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-[#1B1726]'
+                    ? 'bg-[#7C3AED] text-white shadow-xs'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-[#F3EFFA] dark:hover:bg-[#1B1726]'
                 }`}
               >
                 <Compass size={20} />
@@ -1604,8 +1440,8 @@ export function HomePage({
                 onClick={() => selectTab('map')}
                 className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
                   activeTab === 'map' && !currentSubView
-                    ? 'bg-[#4C1D95] text-white shadow-xs'
-                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-[#1B1726]'
+                    ? 'bg-[#7C3AED] text-white shadow-xs'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-[#F3EFFA] dark:hover:bg-[#1B1726]'
                 }`}
               >
                 <MapPin size={20} />
@@ -1618,8 +1454,8 @@ export function HomePage({
                 onClick={() => selectTab('profile')}
                 className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
                   activeTab === 'profile' && !currentSubView
-                    ? 'bg-[#4C1D95] text-white shadow-xs'
-                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-white dark:hover:bg-[#1B1726]'
+                    ? 'bg-[#7C3AED] text-white shadow-xs'
+                    : 'text-zinc-800 dark:text-zinc-200 hover:bg-[#F3EFFA] dark:hover:bg-[#1B1726]'
                 }`}
               >
                 <UserIcon size={20} />
@@ -1630,21 +1466,23 @@ export function HomePage({
             <button
               type="button"
               onClick={() => setComposerOpen(true)}
-              className="w-full min-h-[46px] flex items-center justify-center gap-2 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer"
+              className="w-full min-h-[46px] flex items-center justify-center gap-2 rounded-xl bg-[#7C3AED] hover:bg-[#A855F7] text-white text-sm font-semibold shadow-xs transition-colors cursor-pointer"
             >
               <PlusSquare size={18} />
               <span>Post</span>
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => pushSubView({ type: 'settings' })}
-            className="w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-[#1B1726] transition-colors cursor-pointer"
-          >
-            <SettingsIcon size={18} />
-            <span>Settings</span>
-          </button>
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => pushSubView({ type: 'settings' })}
+              className="w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-[#F3EFFA] dark:hover:bg-[#1B1726] transition-colors cursor-pointer"
+            >
+              <SettingsIcon size={18} />
+              <span>Settings</span>
+            </button>
+          </div>
         </aside>
 
         {/* Center Main Content */}
@@ -1658,7 +1496,7 @@ export function HomePage({
 
         {/* Desktop Right Account Panel */}
         <aside className="hidden xl:block py-6">
-          <div className="sticky top-20 bg-white dark:bg-[#14121B] rounded-2xl border border-zinc-200/85 dark:border-[#262332] surface-card p-5 space-y-4">
+          <div className="sticky top-20 rounded-2xl border surface-card p-5 space-y-4 bg-white dark:bg-[#14121B] border-zinc-200/85 dark:border-[#262332]">
             <div className="flex items-center gap-3">
               <Avatar
                 src={user.profilePhoto}
@@ -1674,20 +1512,25 @@ export function HomePage({
                 <p className="font-display text-sm font-bold text-zinc-900 dark:text-white hover:underline truncate">
                   {user.fullName}
                 </p>
-                <p className="text-xs font-medium text-[#5B21B6] dark:text-[#C4B5FD] truncate">
+                <p className="text-xs font-medium text-[#7C3AED] dark:text-[#A855F7] truncate">
                   @{user.nickname}
                 </p>
               </button>
             </div>
             <div className="pt-3 border-t border-zinc-100 dark:border-[#221F2D] text-xs text-zinc-500 dark:text-zinc-400 space-y-1">
-              <p className="font-medium text-zinc-900 dark:text-white">{user.department}</p>
+              <p className="font-medium text-zinc-900 dark:text-white">
+                {user.department}
+              </p>
               <p>{user.level}</p>
             </div>
             <button
               type="button"
-              onClick={() => fetchFeed(true)}
+              onClick={() => {
+                if (fypTab === 'following') void fetchFollowingFeed(true);
+                else void fetchFeed(true);
+              }}
               disabled={refreshing}
-              className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-[#F6F6F8] dark:bg-[#1B1824] hover:bg-zinc-200/70 dark:hover:bg-[#231E30] text-zinc-800 dark:text-zinc-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-[#FAF8FF] dark:bg-[#1B1824] hover:bg-[#F3EFFA] dark:hover:bg-[#231E30] text-zinc-800 dark:text-zinc-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} />
               <span>{refreshing ? 'Refreshing...' : 'Refresh Feed'}</span>
@@ -1696,7 +1539,7 @@ export function HomePage({
               <button
                 type="button"
                 onClick={() => pushSubView({ type: 'owner-dashboard' })}
-                className="w-full min-h-[44px] rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
+                className="w-full min-h-[44px] rounded-xl bg-[#7C3AED] hover:bg-[#A855F7] text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
               >
                 <Crown size={15} />
                 <span>Owner Dashboard</span>
@@ -1706,24 +1549,24 @@ export function HomePage({
         </aside>
       </div>
 
-      {/* Mobile / Tablet Fixed Bottom Navigation Bar (ONLY 4 BUTTONS: Home, Explore, Bori Map, Profile) */}
+      {/* Mobile / Tablet Fixed Bottom Navigation Bar (5 buttons: Home, Explore, +, Bori Map, Profile) */}
       <nav
         aria-label="Bottom navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#14121B]/95 backdrop-blur-md border-t border-zinc-200/85 dark:border-[#262332] pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 backdrop-blur-md border-t pb-safe transition-colors bg-white/95 dark:bg-[#14121B]/95 border-zinc-200/85 dark:border-[#262332]"
       >
-        <div className="grid grid-cols-4 h-16 max-w-lg mx-auto">
+        <div className="grid grid-cols-5 h-16 max-w-lg mx-auto items-center">
           {/* 1. Home */}
           <button
             type="button"
             onClick={() => selectTab('home')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
               activeTab === 'home' && !currentSubView
-                ? 'text-[#4C1D95] dark:text-[#C4B5FD]'
+                ? 'text-[#7C3AED] dark:text-[#A855F7]'
                 : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
             <HomeIcon size={21} strokeWidth={activeTab === 'home' && !currentSubView ? 2.4 : 1.9} />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">Home</span>
+            <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap">Home</span>
           </button>
 
           {/* 2. Explore */}
@@ -1739,7 +1582,7 @@ export function HomePage({
               currentSubView?.type === 'marketplace' ||
               currentSubView?.type === 'real-gist' ||
               currentSubView?.type === 'crush-anonymous'
-                ? 'text-[#4C1D95] dark:text-[#C4B5FD]'
+                ? 'text-[#7C3AED] dark:text-[#A855F7]'
                 : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
@@ -1758,35 +1601,47 @@ export function HomePage({
                   : 1.9
               }
             />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">Explore</span>
+            <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap">Explore</span>
           </button>
 
-          {/* 3. Bori Map */}
+          {/* 3. Centre + Post Button */}
+          <div className="flex items-center justify-center">
+            <button
+              type="button"
+              onClick={() => setComposerOpen(true)}
+              aria-label="Create post"
+              className="w-12 h-9 rounded-xl bg-[#7C3AED] hover:bg-[#A855F7] text-white flex items-center justify-center shadow-lg ring-2 ring-[#A855F7]/70 active:scale-95 transition-transform cursor-pointer"
+            >
+              <Plus size={22} strokeWidth={2.8} />
+            </button>
+          </div>
+
+          {/* 4. Bori Map */}
           <button
             type="button"
             onClick={() => selectTab('map')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
               activeTab === 'map' && !currentSubView
-                ? 'text-[#4C1D95] dark:text-[#C4B5FD]'
+                ? 'text-[#7C3AED] dark:text-[#A855F7]'
                 : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
             <MapPin size={21} strokeWidth={activeTab === 'map' && !currentSubView ? 2.4 : 1.9} />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">Bori Map</span>
+            <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap">Bori Map</span>
           </button>
 
-          {/* 4. Profile */}
+          {/* 5. Profile */}
           <button
             type="button"
             onClick={() => selectTab('profile')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-1 cursor-pointer ${
               activeTab === 'profile' && !currentSubView
-                ? 'text-[#4C1D95] dark:text-[#C4B5FD]'
+                ? 'text-[#7C3AED] dark:text-[#A855F7]'
                 : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
             <UserIcon size={21} strokeWidth={activeTab === 'profile' && !currentSubView ? 2.4 : 1.9} />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">Profile</span>
+            <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap">Profile</span>
           </button>
         </div>
       </nav>
@@ -1838,6 +1693,9 @@ export function HomePage({
           onStatusViewed={handleStatusViewed}
           onStatusDeleted={handleStatusDeleted}
           onOpenProfile={openUserProfile}
+          onReplySentOpenChat={(partner) => void openDirectChat(partner)}
+          onStatusReshared={() => fetchStatuses()}
+          onToast={showToast}
         />
       )}
 

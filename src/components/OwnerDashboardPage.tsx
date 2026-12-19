@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Search,
   ShoppingBag,
+  Tag,
   Trash2,
   UserPlus,
   Users,
@@ -35,6 +36,7 @@ import type {
   OwnerPostDetailItem,
   OwnerStatCardKey,
   OwnerVisitDetailItem,
+  Post,
   UserSummary,
 } from '../types';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
@@ -126,6 +128,12 @@ export function OwnerDashboardPage({
   const [receiptViewerImages, setReceiptViewerImages] = useState<string[] | null>(null);
   const [announcementInput, setAnnouncementInput] = useState('');
   const [announcementBusy, setAnnouncementBusy] = useState(false);
+
+  const [recentPosts, setRecentPosts] = useState<Post[]>([]);
+  const [postsLoading, setPostsLoading] = useState(false);
+  const [postsLoaded, setPostsLoaded] = useState(false);
+  const [sponsorBusyId, setSponsorBusyId] = useState<string | null>(null);
+  const [sponsoredSearch, setSponsoredSearch] = useState('');
 
   const [selectedCard, setSelectedCard] = useState<OwnerStatCardKey | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -510,6 +518,72 @@ export function OwnerDashboardPage({
     }
   }
 
+  const loadRecentPostsForSponsor = useCallback(async () => {
+    setPostsLoading(true);
+    try {
+      const res = await fetchWithTimeout(
+        '/api/posts?limit=20',
+        { headers: { Authorization: `Bearer ${token}` } },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.posts)) {
+        setRecentPosts(data.posts as Post[]);
+        setPostsLoaded(true);
+      } else {
+        onShareToast('Could not load recent posts.');
+      }
+    } catch {
+      onShareToast('Network error. Tap to retry.');
+    } finally {
+      setPostsLoading(false);
+    }
+  }, [token, onShareToast]);
+
+  async function handleToggleSponsoredPost(postId: string, nextSponsored: boolean) {
+    if (sponsorBusyId) return;
+    setSponsorBusyId(postId);
+    try {
+      const res = await fetchWithTimeout(
+        `/api/posts/${encodeURIComponent(postId)}/sponsor`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ isSponsored: nextSponsored }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onShareToast(typeof data.error === 'string' ? data.error : 'Could not update advert status.');
+        return;
+      }
+      setRecentPosts((prev) =>
+        prev.map((p) => (p.id === postId ? { ...p, isSponsored: nextSponsored } : p)),
+      );
+      onShareToast(
+        nextSponsored
+          ? 'Post approved as Sponsored advert.'
+          : 'Sponsored label removed from post.',
+      );
+    } catch {
+      onShareToast('Network error. Please tap to retry.');
+    } finally {
+      setSponsorBusyId(null);
+    }
+  }
+
+  const filteredSponsorPosts = useMemo(() => {
+    const q = sponsoredSearch.trim().toLowerCase();
+    if (!q) return recentPosts;
+    return recentPosts.filter((p) =>
+      `${p.author.fullName} ${p.author.nickname} ${p.caption}`.toLowerCase().includes(q),
+    );
+  }, [recentPosts, sponsoredSearch]);
+
   return (
     <section className="bg-white dark:bg-[#161221] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#2C2342] overflow-hidden">
       {/* Header */}
@@ -597,7 +671,7 @@ export function OwnerDashboardPage({
               </p>
             </button>
 
-            {/* Online Now (with green live dot) */}
+            {/* Online Now (with purple live dot) */}
             <button
               type="button"
               onClick={() => handleOpenStatCard('online')}
@@ -606,7 +680,7 @@ export function OwnerDashboardPage({
               <div className="flex items-center justify-between text-[#6D28D9] dark:text-[#C4B5FD]">
                 <span className="text-xs font-bold inline-flex items-center gap-1.5">
                   <span
-                    className="w-2.5 h-2.5 rounded-full bg-green-500 animate-pulse shrink-0"
+                    className="w-3 h-3 rounded-full bg-[#A855F7] border-2 border-white shrink-0"
                     aria-hidden="true"
                   />
                   <span>Online Now</span>
@@ -783,6 +857,110 @@ export function OwnerDashboardPage({
                 </button>
               )}
             </div>
+          </div>
+
+          {/* Sponsored Adverts Approval Manager */}
+          <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Tag size={18} className="text-[#7C3AED] dark:text-[#C4B5FD] shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="font-display text-base font-bold text-[#111111] dark:text-white truncate">
+                    Sponsored Adverts
+                  </h2>
+                  <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
+                    Approve paid WhatsApp adverts to show a purple Sponsored label on the feed.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={postsLoading}
+                onClick={() => void loadRecentPostsForSponsor()}
+                className="min-h-[38px] px-3 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-60 text-white text-xs font-bold shrink-0 cursor-pointer"
+              >
+                {postsLoading ? 'Loading...' : postsLoaded ? 'Refresh' : 'Load Posts'}
+              </button>
+            </div>
+
+            {postsLoaded && (
+              <>
+                <div className="relative">
+                  <Search
+                    size={15}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-[#6B5F7A]"
+                  />
+                  <input
+                    type="text"
+                    value={sponsoredSearch}
+                    onChange={(e) => setSponsoredSearch(e.target.value)}
+                    placeholder="Filter by author or caption..."
+                    className="w-full h-10 pl-9 pr-3 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#161221] text-sm text-[#111111] dark:text-white placeholder:text-[#6B5F7A] focus:outline-none focus:ring-2 focus:ring-[#7C3AED]"
+                  />
+                </div>
+
+                {filteredSponsorPosts.length === 0 ? (
+                  <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] text-center py-4">
+                    No matching posts found.
+                  </p>
+                ) : (
+                  <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                    {filteredSponsorPosts.map((post) => {
+                      const busy = sponsorBusyId === post.id;
+                      return (
+                        <div
+                          key={post.id}
+                          className="rounded-xl border border-[#EDE9FE] dark:border-[#2C2342] bg-white dark:bg-[#161221] p-3 flex items-center justify-between gap-2.5"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Avatar
+                              src={post.author.profilePhoto}
+                              alt={post.author.fullName}
+                              size="sm"
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                                  {post.author.fullName}
+                                </p>
+                                {post.isSponsored && (
+                                  <span className="px-1.5 py-0.5 rounded-full bg-[#7C3AED] text-white text-[9px] font-bold shrink-0">
+                                    Sponsored
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB] truncate">
+                                {post.caption || (post.type === 'video' ? 'Video post' : 'Photo post')}
+                              </p>
+                              <p className="text-[10px] text-[#6B5F7A]">
+                                {formatRelativeTime(post.createdAt)}
+                              </p>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleToggleSponsoredPost(post.id, !post.isSponsored)}
+                            className={`min-h-[36px] px-3 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer disabled:opacity-60 ${
+                              post.isSponsored
+                                ? 'border border-[#DDD6FE] dark:border-[#34294D] bg-[#F5F3FF] dark:bg-[#231B36] text-[#6D28D9] dark:text-[#C4B5FD]'
+                                : 'bg-[#7C3AED] hover:bg-[#6D28D9] text-white'
+                            }`}
+                          >
+                            {busy
+                              ? 'Saving...'
+                              : post.isSponsored
+                                ? 'Remove Sponsored'
+                                : 'Approve Sponsored'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
           {/* Boost Requests Section */}
@@ -991,7 +1169,7 @@ export function OwnerDashboardPage({
                           singer.approvalStatus === 'approved'
                             ? singer.isDisabled
                               ? 'bg-zinc-600 text-white'
-                              : 'bg-green-600 text-white'
+                              : 'bg-[#7C3AED] text-white'
                             : singer.approvalStatus === 'rejected'
                               ? 'bg-red-600 text-white'
                               : 'bg-[#EDE9FE] dark:bg-[#2E2347] text-[#5B21B6] dark:text-[#C4B5FD]'
@@ -1599,7 +1777,7 @@ export function OwnerDashboardPage({
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <span
-                          className="w-2.5 h-2.5 rounded-full bg-green-500 animate-pulse shrink-0"
+                          className="w-3 h-3 rounded-full bg-[#A855F7] border-2 border-white shrink-0"
                           aria-hidden="true"
                         />
                         <Avatar src={u.profilePhoto} alt={u.fullName} size="sm" />
@@ -1613,7 +1791,7 @@ export function OwnerDashboardPage({
                           </p>
                         </div>
                       </div>
-                      <span className="px-2 py-0.5 rounded-md bg-green-100 text-green-800 dark:bg-green-950/50 dark:text-green-300 text-[10px] font-bold shrink-0">
+                      <span className="px-2 py-0.5 rounded-md bg-[#EDE9FE] text-[#7C3AED] dark:bg-[#2A2A30] dark:text-[#A855F7] text-[10px] font-bold shrink-0">
                         {formatOnlineStatusLabel(u.lastSeenAt)}
                       </span>
                     </button>
