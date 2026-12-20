@@ -625,14 +625,9 @@ export function TikTokCommentsSheet({
                       src={comment.author.profilePhoto}
                       alt={comment.author.fullName}
                       size="sm"
-                      statusRing={ring}
                       onClick={() => {
-                        if (ring !== 'none' && onOpenStatus) {
-                          onOpenStatus(comment.author.id);
-                        } else {
-                          onClose();
-                          onOpenProfile(comment.author.id);
-                        }
+                        onClose();
+                        onOpenProfile(comment.author.id);
                       }}
                     />
                     <div

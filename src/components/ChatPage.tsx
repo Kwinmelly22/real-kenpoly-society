@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -40,7 +41,14 @@ import {
   isUserCurrentlyOnline,
   useOnlineUserIds,
 } from '../utils/presence';
-import { formatClockTime, formatDuration, formatRelativeTime } from '../utils/time';
+import {
+  formatChatDateSeparator,
+  formatClockTime,
+  formatDuration,
+  formatRelativeTime,
+  getLocalDateKey,
+  getMsUntilNextLocalMidnight,
+} from '../utils/time';
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
   fetchWithTimeout,
@@ -137,6 +145,7 @@ interface SwipeableThreadRowProps {
   thread: ChatThread;
   currentUserId: string;
   isPartnerOnline: boolean;
+  isPartnerTyping?: boolean;
   statusRing: 'none' | 'unviewed' | 'viewed';
   isSwipedOpen: boolean;
   onSetSwipedOpen: (open: boolean) => void;
@@ -150,6 +159,7 @@ function SwipeableThreadRow({
   thread,
   currentUserId,
   isPartnerOnline,
+  isPartnerTyping = false,
   statusRing,
   isSwipedOpen,
   onSetSwipedOpen,
@@ -301,54 +311,62 @@ function SwipeableThreadRow({
           </p>
           <div className="mt-0.5 flex items-center justify-between gap-2">
             <div className="min-w-0 flex items-center gap-1">
-              {thread.lastMessage.type === 'call' ? (
-                thread.lastMessage.callMeta?.status === 'missed' ||
-                thread.lastMessage.callMeta?.status === 'declined' ||
-                thread.lastMessage.content.toLowerCase().startsWith('missed') ||
-                thread.lastMessage.content.toLowerCase().startsWith('declined') ? (
-                  <Phone
-                    size={12}
-                    className="text-red-600 dark:text-red-400 shrink-0"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <Phone
-                    size={12}
-                    className="text-[#A855F7] shrink-0"
-                    aria-hidden="true"
-                  />
-                )
+              {isPartnerTyping ? (
+                <p className="text-xs font-semibold italic text-[#A855F7] truncate">
+                  typing...
+                </p>
               ) : (
-                thread.lastMessage.senderId === currentUserId &&
-                !thread.lastMessage.isDeleted &&
-                (thread.lastMessage.isRead ? (
-                  <CheckCheck
-                    size={13}
-                    strokeWidth={2.2}
-                    className="text-zinc-400 shrink-0"
-                    aria-label="Seen"
-                  />
-                ) : (
-                  <Check
-                    size={13}
-                    strokeWidth={2.2}
-                    className="text-zinc-400 shrink-0"
-                    aria-label="Delivered"
-                  />
-                ))
-              )}
-              <p
-                className={`text-xs truncate ${
-                  thread.lastMessage.type === 'call' &&
-                  (thread.lastMessage.callMeta?.status === 'missed' ||
+                <>
+                  {thread.lastMessage.type === 'call' ? (
+                    thread.lastMessage.callMeta?.status === 'missed' ||
                     thread.lastMessage.callMeta?.status === 'declined' ||
-                    thread.lastMessage.content.toLowerCase().startsWith('missed'))
-                    ? 'text-red-600 dark:text-red-400 font-semibold'
-                    : 'text-[#4B4458] dark:text-[#B8AECB]'
-                }`}
-              >
-                {formatThreadPreview(thread.lastMessage, currentUserId)}
-              </p>
+                    thread.lastMessage.content.toLowerCase().startsWith('missed') ||
+                    thread.lastMessage.content.toLowerCase().startsWith('declined') ? (
+                      <Phone
+                        size={12}
+                        className="text-red-600 dark:text-red-400 shrink-0"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Phone
+                        size={12}
+                        className="text-[#A855F7] shrink-0"
+                        aria-hidden="true"
+                      />
+                    )
+                  ) : (
+                    thread.lastMessage.senderId === currentUserId &&
+                    !thread.lastMessage.isDeleted &&
+                    (thread.lastMessage.isRead ? (
+                      <CheckCheck
+                        size={13}
+                        strokeWidth={2.2}
+                        className="text-zinc-400 shrink-0"
+                        aria-label="Seen"
+                      />
+                    ) : (
+                      <Check
+                        size={13}
+                        strokeWidth={2.2}
+                        className="text-zinc-400 shrink-0"
+                        aria-label="Delivered"
+                      />
+                    ))
+                  )}
+                  <p
+                    className={`text-xs truncate ${
+                      thread.lastMessage.type === 'call' &&
+                      (thread.lastMessage.callMeta?.status === 'missed' ||
+                        thread.lastMessage.callMeta?.status === 'declined' ||
+                        thread.lastMessage.content.toLowerCase().startsWith('missed'))
+                        ? 'text-red-600 dark:text-red-400 font-semibold'
+                        : 'text-[#4B4458] dark:text-[#B8AECB]'
+                    }`}
+                  >
+                    {formatThreadPreview(thread.lastMessage, currentUserId)}
+                  </p>
+                </>
+              )}
             </div>
             {thread.unreadCount > 0 && (
               <span className="min-w-[20px] h-[20px] px-1.5 rounded-full bg-[#6D28D9] text-white text-[10px] font-bold flex items-center justify-center shrink-0 tabular-nums">
@@ -389,8 +407,13 @@ export function ChatPage({
 }: ChatPageProps) {
   const statusGroupMap = useMemo(() => {
     const map = new Map<string, UserStatusGroup>();
+    const now = Date.now();
     for (const g of statusGroups) {
-      if (g?.user?.id && g.items.length > 0) map.set(g.user.id, g);
+      if (!g?.user?.id) continue;
+      const activeItems = g.items.filter((item) => item.expiresAt > now);
+      if (activeItems.length === 0) continue;
+      const hasActiveUnviewed = activeItems.some((item) => !item.viewedByMe);
+      map.set(g.user.id, { ...g, items: activeItems, hasUnviewed: hasActiveUnviewed });
     }
     return map;
   }, [statusGroups]);
@@ -452,6 +475,116 @@ export function ChatPage({
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
   const dmChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const partnerTypingInboxRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const typingTimersRef = useRef<Record<string, number>>({});
+  const [typingByUserId, setTypingByUserId] = useState<Record<string, number>>({});
+  const [todayKey, setTodayKey] = useState<string>(() => getLocalDateKey(Date.now()));
+
+  // Automatically roll over "Today" / "Yesterday" pills at local midnight with no refresh
+  useEffect(() => {
+    let timerId = 0;
+    const scheduleNextMidnight = () => {
+      const waitMs = getMsUntilNextLocalMidnight(Date.now());
+      timerId = window.setTimeout(() => {
+        setTodayKey(getLocalDateKey(Date.now()));
+        scheduleNextMidnight();
+      }, waitMs);
+    };
+    scheduleNextMidnight();
+    return () => {
+      if (timerId) window.clearTimeout(timerId);
+    };
+  }, []);
+
+  const markPartnerTyping = useCallback((userId: string, isTyping: boolean) => {
+    if (!userId || userId === currentUser.id) return;
+    const existingTimer = typingTimersRef.current[userId];
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+      delete typingTimersRef.current[userId];
+    }
+    if (!isTyping) {
+      setTypingByUserId((prev) => {
+        if (!(userId in prev)) return prev;
+        const next = { ...prev };
+        delete next[userId];
+        return next;
+      });
+      return;
+    }
+    const expiresAt = Date.now() + 3500;
+    setTypingByUserId((prev) => ({ ...prev, [userId]: expiresAt }));
+    typingTimersRef.current[userId] = window.setTimeout(() => {
+      delete typingTimersRef.current[userId];
+      setTypingByUserId((prev) => {
+        if (!(userId in prev)) return prev;
+        const next = { ...prev };
+        delete next[userId];
+        return next;
+      });
+    }, 3500);
+  }, [currentUser.id]);
+
+  // Real-time typing inbox so the Chat List shows "typing..." instantly even outside the open DM
+  useEffect(() => {
+    if (!currentUser.id) return;
+    const inboxChannel = supabase
+      .channel(`dm-typing-inbox-${currentUser.id}`, {
+        config: { broadcast: { self: false } },
+      })
+      .on('broadcast', { event: 'dm:typing' }, ({ payload }) => {
+        const p = payload as { userId?: string; typing?: boolean } | null;
+        if (!p?.userId) return;
+        markPartnerTyping(p.userId, Boolean(p.typing));
+      })
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(inboxChannel);
+      Object.values(typingTimersRef.current).forEach((t) => window.clearTimeout(t));
+      typingTimersRef.current = {};
+    };
+  }, [currentUser.id, markPartnerTyping]);
+
+  // Keep a subscribed reference to the open partner's typing inbox for instant chat-list delivery
+  useEffect(() => {
+    if (!inDirectChat || !activePartnerId || activePartnerId === currentUser.id) {
+      partnerTypingInboxRef.current = null;
+      return;
+    }
+    const outbox = supabase.channel(`dm-typing-inbox-${activePartnerId}`, {
+      config: { broadcast: { self: false } },
+    });
+    outbox.subscribe((status) => {
+      if (status === 'SUBSCRIBED') {
+        partnerTypingInboxRef.current = outbox;
+      }
+    });
+    return () => {
+      if (partnerTypingInboxRef.current === outbox) {
+        partnerTypingInboxRef.current = null;
+      }
+      void supabase.removeChannel(outbox);
+    };
+  }, [inDirectChat, activePartnerId, currentUser.id]);
+
+  const sendTypingBroadcast = useCallback(
+    (isTyping: boolean) => {
+      if (!activePartnerId || activePartnerId === currentUser.id) return;
+      const payload = { userId: currentUser.id, typing: isTyping, sentAt: Date.now() };
+      if (dmChannelRef.current) {
+        void dmChannelRef.current
+          .send({ type: 'broadcast', event: 'dm:typing', payload })
+          .catch(() => {});
+      }
+      if (partnerTypingInboxRef.current) {
+        void partnerTypingInboxRef.current
+          .send({ type: 'broadcast', event: 'dm:typing', payload })
+          .catch(() => {});
+      }
+    },
+    [activePartnerId, currentUser.id],
+  );
 
   // Stable refs so callbacks/props never trigger re-fetch loops
   const onUnreadRef = useRef(onUnreadMessagesChanged);
@@ -896,6 +1029,13 @@ export function ChatPage({
       .channel(`dm-${chatRoomId}`, {
         config: { broadcast: { self: false } },
       })
+      .on('broadcast', { event: 'dm:typing' }, ({ payload }) => {
+        if (!active) return;
+        const p = payload as { userId?: string; typing?: boolean } | null;
+        if (p?.userId === activePartnerId) {
+          markPartnerTyping(p.userId, Boolean(p.typing));
+        }
+      })
       .on('broadcast', { event: 'dm:read' }, ({ payload }) => {
         if (!active) return;
         const p = payload as { readerId?: string };
@@ -1043,6 +1183,7 @@ export function ChatPage({
               });
 
               if (payload.eventType === 'INSERT' && senderId === activePartnerId) {
+                markPartnerTyping(activePartnerId, false);
                 await supabase
                   .from('messages')
                   .update({ is_read: true })
@@ -1084,7 +1225,7 @@ export function ChatPage({
       }
       void supabase.removeChannel(channel);
     };
-  }, [inDirectChat, chatRoomId, activePartnerId, currentUser.id, token]);
+  }, [inDirectChat, chatRoomId, activePartnerId, currentUser.id, token, markPartnerTyping]);
 
   useEffect(() => {
     const handleCallLogUpdate = (ev: Event) => {
@@ -1430,6 +1571,7 @@ export function ChatPage({
 
   async function handleSendText(text: string) {
     if (!activePartnerId) return;
+    sendTypingBroadcast(false);
     const partnerName = selectedPartner?.fullName || 'Student';
     const replySnapshot = replyingToMsg;
     setReplyingToMsg(null);
@@ -1826,17 +1968,15 @@ export function ChatPage({
                     presenceEntry?.lastSeenAt ?? thread.user.lastSeenAt,
                   );
                   const userStatusGroup = statusGroupMap.get(thread.user.id);
-                  const threadStatusRing: 'none' | 'unviewed' | 'viewed' = !userStatusGroup
-                    ? 'none'
-                    : userStatusGroup.hasUnviewed
-                      ? 'unviewed'
-                      : 'viewed';
+                  const threadStatusRing: 'none' | 'unviewed' | 'viewed' =
+                    userStatusGroup && userStatusGroup.hasUnviewed ? 'unviewed' : 'none';
                   return (
                     <SwipeableThreadRow
                       key={thread.user.id}
                       thread={thread}
                       currentUserId={currentUser.id}
                       isPartnerOnline={isThreadOnline}
+                      isPartnerTyping={Boolean(typingByUserId[thread.user.id])}
                       statusRing={threadStatusRing}
                       isSwipedOpen={swipedThreadId === thread.user.id}
                       onSetSwipedOpen={(open) =>
@@ -1922,12 +2062,10 @@ export function ChatPage({
     partnerLastSeenAt,
   );
   const presenceLabel = formatPresenceStatusLabel(partnerIsOnline, partnerLastSeenAt);
+  const partnerIsTyping = Boolean(activePartnerId && typingByUserId[activePartnerId]);
   const activePartnerStatus = activePartnerId ? statusGroupMap.get(activePartnerId) : undefined;
-  const activePartnerStatusRing: 'none' | 'unviewed' | 'viewed' = !activePartnerStatus
-    ? 'none'
-    : activePartnerStatus.hasUnviewed
-      ? 'unviewed'
-      : 'viewed';
+  const activePartnerStatusRing: 'none' | 'unviewed' | 'viewed' =
+    activePartnerStatus && activePartnerStatus.hasUnviewed ? 'unviewed' : 'none';
 
   return (
     <section className="bg-white dark:bg-[#0B0B0F] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#24242B] flex flex-col h-[calc(100vh-132px)] lg:h-[calc(100vh-110px)] min-h-[440px] overflow-hidden">
@@ -1980,12 +2118,14 @@ export function ChatPage({
           </button>
           <p
             className={`text-xs truncate ${
-              partnerIsOnline
-                ? 'font-semibold text-[#A855F7]'
-                : 'font-medium text-[#6B5F7A] dark:text-[#9D92B3]'
+              partnerIsTyping
+                ? 'font-semibold italic text-[#A855F7]'
+                : partnerIsOnline
+                  ? 'font-semibold text-[#A855F7]'
+                  : 'font-medium text-[#6B5F7A] dark:text-[#9D92B3]'
             }`}
           >
-            {presenceLabel}
+            {partnerIsTyping ? 'typing...' : presenceLabel}
           </p>
         </div>
 
@@ -2260,8 +2400,15 @@ export function ChatPage({
             No messages yet. Say Hi
           </p>
         ) : (
-          messages.map((m) => {
+          messages.map((m, idx) => {
             const mine = m.senderId === currentUser.id;
+            const currentDateKey = getLocalDateKey(m.createdAt);
+            const prevDateKey = idx > 0 ? getLocalDateKey(messages[idx - 1].createdAt) : null;
+            const showDatePill = currentDateKey !== prevDateKey;
+            // Reference todayKey so midnight rollover recomputes labels automatically
+            const dateLabel = showDatePill
+              ? formatChatDateSeparator(m.createdAt, todayKey ? Date.now() : Date.now())
+              : '';
             const photoList =
               m.type === 'photo'
                 ? m.mediaUrls && m.mediaUrls.length > 0
@@ -2272,7 +2419,15 @@ export function ChatPage({
                 : [];
 
             return (
-              <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+              <Fragment key={m.id}>
+                {showDatePill && (
+                  <div className="flex justify-center my-3 sticky top-1 z-10 pointer-events-none">
+                    <span className="px-3 py-1 rounded-full bg-[#EDE9FE]/95 dark:bg-[#231B36]/95 border border-[#DDD6FE] dark:border-[#34294D] text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] shadow-xs backdrop-blur-xs">
+                      {dateLabel}
+                    </span>
+                  </div>
+                )}
+                <div className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
                 <div
                   onPointerDown={(e) => startBubblePress(m, e.clientX, e.clientY)}
                   onPointerMove={(e) => moveBubblePress(e.clientX, e.clientY)}
@@ -2300,19 +2455,25 @@ export function ChatPage({
                       {/* WhatsApp-style Status Reply Preview Card */}
                       {m.statusReply && (
                         <div className="flex items-center gap-2 bg-[#2A2A30] rounded-[8px] p-[6px] mb-[6px]">
-                          {m.statusReply.mediaType === 'video' ? (
-                            <video
-                              src={m.statusReply.mediaUrl}
-                              muted
-                              playsInline
-                              className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0 bg-black"
-                            />
+                          {m.statusReply.mediaUrl ? (
+                            m.statusReply.mediaType === 'video' ? (
+                              <video
+                                src={m.statusReply.mediaUrl}
+                                muted
+                                playsInline
+                                className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0 bg-black"
+                              />
+                            ) : (
+                              <img
+                                src={m.statusReply.mediaUrl}
+                                alt="Status preview"
+                                className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0"
+                              />
+                            )
                           ) : (
-                            <img
-                              src={m.statusReply.mediaUrl}
-                              alt="Status preview"
-                              className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0"
-                            />
+                            <div className="w-[40px] h-[40px] rounded-[8px] bg-[#7C3AED] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                              Aa
+                            </div>
                           )}
                           <div className="min-w-0 flex-1">
                             <p className="text-[11px] font-bold text-[#A855F7] truncate">
@@ -2445,8 +2606,21 @@ export function ChatPage({
                   </div>
                 </div>
               </div>
+              </Fragment>
             );
           })
+        )}
+        {partnerIsTyping && (
+          <div className="flex justify-start" aria-live="polite" aria-label="typing...">
+            <div className="inline-flex items-center gap-1 rounded-2xl rounded-bl-xs px-3.5 py-2.5 bg-white dark:bg-[#1F1F23] border border-[#EDE9FE] dark:border-[#2A2A30] shadow-xs">
+              <span className="w-2 h-2 rounded-full bg-[#A855F7] animate-bounce [animation-delay:-0.2s]" />
+              <span className="w-2 h-2 rounded-full bg-[#A855F7] animate-bounce [animation-delay:-0.1s]" />
+              <span className="w-2 h-2 rounded-full bg-[#A855F7] animate-bounce" />
+              <span className="ml-1.5 text-xs font-medium italic text-[#7C3AED] dark:text-[#C4B5FD]">
+                typing...
+              </span>
+            </div>
+          </div>
         )}
         <div ref={bottomRef} />
       </div>
@@ -2480,6 +2654,7 @@ export function ChatPage({
           )}
           <ChatComposer
             placeholder={`Message @${displayNickname}...`}
+            onTypingChange={sendTypingBroadcast}
             onSendText={handleSendText}
             onSendMedia={handleSendMedia}
           />

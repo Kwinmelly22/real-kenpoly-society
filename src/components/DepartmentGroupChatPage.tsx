@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, CheckCheck, Clock, Phone, RefreshCw, Users, Video } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type {
@@ -19,7 +19,12 @@ import {
   saveCachedGroup,
   saveCachedGroupMessages,
 } from '../utils/network';
-import { formatClockTime } from '../utils/time';
+import {
+  formatChatDateSeparator,
+  formatClockTime,
+  getLocalDateKey,
+  getMsUntilNextLocalMidnight,
+} from '../utils/time';
 import { uploadFormDataWithProgress } from '../utils/videoUpload';
 import { Avatar } from './Avatar';
 import {
@@ -82,6 +87,112 @@ export function DepartmentGroupChatPage({
   const messagesLengthRef = useRef(0);
   messagesLengthRef.current = messages.length;
   const groupKey = `${currentUser.department}::${currentUser.level}`;
+  const groupTypingChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const typingTimersRef = useRef<Record<string, number>>({});
+  const [typingMembers, setTypingMembers] = useState<Record<string, string>>({});
+  const [todayKey, setTodayKey] = useState<string>(() => getLocalDateKey(Date.now()));
+
+  // Automatically roll over "Today" / "Yesterday" pills at local midnight without refresh
+  useEffect(() => {
+    let timerId = 0;
+    const scheduleNextMidnight = () => {
+      const waitMs = getMsUntilNextLocalMidnight(Date.now());
+      timerId = window.setTimeout(() => {
+        setTodayKey(getLocalDateKey(Date.now()));
+        scheduleNextMidnight();
+      }, waitMs);
+    };
+    scheduleNextMidnight();
+    return () => {
+      if (timerId) window.clearTimeout(timerId);
+    };
+  }, []);
+
+  const markMemberTyping = useCallback(
+    (userId: string, name: string, isTyping: boolean) => {
+      if (!userId || userId === currentUser.id) return;
+      const existing = typingTimersRef.current[userId];
+      if (existing) {
+        window.clearTimeout(existing);
+        delete typingTimersRef.current[userId];
+      }
+      if (!isTyping) {
+        setTypingMembers((prev) => {
+          if (!(userId in prev)) return prev;
+          const next = { ...prev };
+          delete next[userId];
+          return next;
+        });
+        return;
+      }
+      const firstName = (name || 'Someone').trim().split(/\s+/)[0] || 'Someone';
+      setTypingMembers((prev) => ({ ...prev, [userId]: firstName }));
+      typingTimersRef.current[userId] = window.setTimeout(() => {
+        delete typingTimersRef.current[userId];
+        setTypingMembers((prev) => {
+          if (!(userId in prev)) return prev;
+          const next = { ...prev };
+          delete next[userId];
+          return next;
+        });
+      }, 3500);
+    },
+    [currentUser.id],
+  );
+
+  // Real-time typing indicator channel for this departmental group chat
+  useEffect(() => {
+    const channel = supabase
+      .channel(`dept-group-typing-${groupKey}`, {
+        config: { broadcast: { self: false } },
+      })
+      .on('broadcast', { event: 'group:typing' }, ({ payload }) => {
+        const p = payload as { userId?: string; name?: string; typing?: boolean } | null;
+        if (!p?.userId) return;
+        markMemberTyping(p.userId, p.name || 'Someone', Boolean(p.typing));
+      })
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          groupTypingChannelRef.current = channel;
+        }
+      });
+
+    return () => {
+      if (groupTypingChannelRef.current === channel) {
+        groupTypingChannelRef.current = null;
+      }
+      Object.values(typingTimersRef.current).forEach((t) => window.clearTimeout(t));
+      typingTimersRef.current = {};
+      void supabase.removeChannel(channel);
+    };
+  }, [groupKey, markMemberTyping]);
+
+  const sendGroupTypingBroadcast = useCallback(
+    (isTyping: boolean) => {
+      if (!groupTypingChannelRef.current) return;
+      void groupTypingChannelRef.current
+        .send({
+          type: 'broadcast',
+          event: 'group:typing',
+          payload: {
+            userId: currentUser.id,
+            name: currentUser.fullName,
+            typing: isTyping,
+            sentAt: Date.now(),
+          },
+        })
+        .catch(() => {});
+    },
+    [currentUser.fullName, currentUser.id],
+  );
+
+  const typingNames = Object.values(typingMembers);
+  const groupTypingLabel =
+    typingNames.length === 0
+      ? ''
+      : typingNames.length === 1
+        ? `${typingNames[0]} is typing...`
+        : `${typingNames.length} people are typing...`;
 
   useEffect(() => {
     void loadCachedGroup(currentUser.id).then((cached) => {
@@ -517,6 +628,7 @@ export function DepartmentGroupChatPage({
   }
 
   async function handleSendText(text: string) {
+    sendGroupTypingBroadcast(false);
     const replySnapshot = replyingToMsg;
     setReplyingToMsg(null);
     const tempId = `temp-${Date.now()}-${Math.random()}`;
@@ -754,8 +866,14 @@ export function DepartmentGroupChatPage({
             <h1 className="font-display text-sm sm:text-base font-bold text-[#111111] dark:text-white truncate">
               {groupTitle}
             </h1>
-            <p className="text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] tabular-nums truncate">
-              {memberCountLabel}
+            <p
+              className={`text-xs truncate tabular-nums ${
+                groupTypingLabel
+                  ? 'font-semibold italic text-[#A855F7]'
+                  : 'font-medium text-[#6D28D9] dark:text-[#C4B5FD]'
+              }`}
+            >
+              {groupTypingLabel || memberCountLabel}
             </p>
           </div>
         </button>
@@ -882,8 +1000,14 @@ export function DepartmentGroupChatPage({
             </p>
           </div>
         ) : (
-          messages.map((m) => {
+          messages.map((m, idx) => {
             const mine = m.senderId === currentUser.id;
+            const currentDateKey = getLocalDateKey(m.createdAt);
+            const prevDateKey = idx > 0 ? getLocalDateKey(messages[idx - 1].createdAt) : null;
+            const showDatePill = currentDateKey !== prevDateKey;
+            const dateLabel = showDatePill
+              ? formatChatDateSeparator(m.createdAt, todayKey ? Date.now() : Date.now())
+              : '';
             const photoList =
               m.type === 'photo'
                 ? m.mediaUrls && m.mediaUrls.length > 0
@@ -894,10 +1018,17 @@ export function DepartmentGroupChatPage({
                 : [];
 
             return (
-              <div
-                key={m.id}
-                className={`flex items-end gap-2 ${mine ? 'justify-end' : 'justify-start'}`}
-              >
+              <Fragment key={m.id}>
+                {showDatePill && (
+                  <div className="flex justify-center my-3 sticky top-1 z-10 pointer-events-none">
+                    <span className="px-3 py-1 rounded-full bg-[#EDE9FE]/95 dark:bg-[#231B36]/95 border border-[#DDD6FE] dark:border-[#34294D] text-[11px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD] shadow-xs backdrop-blur-xs">
+                      {dateLabel}
+                    </span>
+                  </div>
+                )}
+                <div
+                  className={`flex items-end gap-2 ${mine ? 'justify-end' : 'justify-start'}`}
+                >
                 {!mine && (
                   <div className="shrink-0 mb-1">
                     <Avatar
@@ -1039,8 +1170,21 @@ export function DepartmentGroupChatPage({
                   </div>
                 )}
               </div>
+              </Fragment>
             );
           })
+        )}
+        {groupTypingLabel && (
+          <div className="flex justify-start" aria-live="polite" aria-label={groupTypingLabel}>
+            <div className="inline-flex items-center gap-1 rounded-2xl rounded-bl-xs px-3.5 py-2.5 bg-white dark:bg-[#1F1F23] border border-[#EDE9FE] dark:border-[#2A2A30] shadow-xs">
+              <span className="w-2 h-2 rounded-full bg-[#A855F7] animate-bounce [animation-delay:-0.2s]" />
+              <span className="w-2 h-2 rounded-full bg-[#A855F7] animate-bounce [animation-delay:-0.1s]" />
+              <span className="w-2 h-2 rounded-full bg-[#A855F7] animate-bounce" />
+              <span className="ml-1.5 text-xs font-medium italic text-[#7C3AED] dark:text-[#C4B5FD]">
+                {groupTypingLabel}
+              </span>
+            </div>
+          </div>
         )}
         <div ref={bottomRef} />
       </div>
@@ -1071,6 +1215,7 @@ export function DepartmentGroupChatPage({
           <ChatComposer
             placeholder={`Message ${groupTitle}...`}
             disabled={Boolean(error && messages.length === 0)}
+            onTypingChange={sendGroupTypingBroadcast}
             onSendText={handleSendText}
             onSendMedia={handleSendMedia}
           />

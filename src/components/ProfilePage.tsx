@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   ArrowLeft,
   BadgeCheck,
   Ban,
+  CircleDot,
   Crown,
+  Image as ImageIcon,
+  Loader2,
   MessageCircle,
   RefreshCw,
   Settings as SettingsIcon,
-  UserCheck,
-  UserPlus,
+  Trash2,
+  Video,
 } from 'lucide-react';
-import type { Post, PostComment, User, UserProfile } from '../types';
+import { uploadFileToSupabaseStorage } from '../lib/supabase';
+import type { Post, PostComment, User, UserProfile, UserStatusGroup } from '../types';
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
   fetchWithTimeout,
@@ -23,6 +27,7 @@ import {
 } from '../utils/network';
 import { Avatar } from './Avatar';
 import { CreatePostModal } from './CreatePostModal';
+import { FollowButton, MutualUnfollowMenu } from './FollowButton';
 import { FollowListModal } from './FollowListModal';
 import type { PhotoTarget } from './PhotoViewerModal';
 import { PostCard } from './PostCard';
@@ -33,6 +38,10 @@ interface ProfilePageProps {
   token: string;
   canGoBack: boolean;
   refreshKey?: number;
+  statusSyncKey?: number;
+  hasActiveStatus?: boolean;
+  onStatusGroupLoaded?: (userId: string, group: UserStatusGroup | null) => void;
+  onOpenStatus?: (userId: string, group?: UserStatusGroup | null) => void;
   onBack: () => void;
   onOpenSettings: () => void;
   onOpenChat: (user: {
@@ -49,12 +58,59 @@ interface ProfilePageProps {
   onShareToast: (msg: string) => void;
 }
 
+function readLocalVideoDurationSeconds(file: File): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const probe = document.createElement('video');
+    probe.preload = 'metadata';
+    probe.muted = true;
+    probe.playsInline = true;
+    let settled = false;
+
+    const finish = (err: Error | null, duration = 0) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      probe.onloadedmetadata = null;
+      probe.onerror = null;
+      probe.removeAttribute('src');
+      probe.load();
+      URL.revokeObjectURL(objectUrl);
+      if (err) reject(err);
+      else resolve(duration);
+    };
+
+    const timer = window.setTimeout(() => {
+      finish(new Error('Could not read video duration. Please try another MP4, WebM, or MOV video.'));
+    }, 6000);
+
+    probe.onloadedmetadata = () => {
+      const dur = Number.isFinite(probe.duration) ? probe.duration : 0;
+      if (dur <= 0) {
+        finish(new Error('Could not read video length. Please try another video.'));
+        return;
+      }
+      finish(null, dur);
+    };
+
+    probe.onerror = () => {
+      finish(new Error('Could not read video file. Please select a valid MP4, WebM, or MOV video.'));
+    };
+
+    probe.src = objectUrl;
+  });
+}
+
 export function ProfilePage({
   profileUserId,
   currentUser,
   token,
   canGoBack,
   refreshKey = 0,
+  statusSyncKey = 0,
+  hasActiveStatus: _hasActiveStatusProp = false,
+  onStatusGroupLoaded,
+  onOpenStatus,
   onBack,
   onOpenSettings,
   onOpenChat,
@@ -92,10 +148,135 @@ export function ProfilePage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [followBusy, setFollowBusy] = useState(false);
+  const [mutualMenuOpen, setMutualMenuOpen] = useState(false);
   const [blockBusy, setBlockBusy] = useState(false);
   const [confirmBlockOpen, setConfirmBlockOpen] = useState(false);
   const [followModalMode, setFollowModalMode] = useState<'followers' | 'following' | null>(null);
   const [editingPost, setEditingPost] = useState<Post | null>(null);
+  const [photoMenuOpen, setPhotoMenuOpen] = useState(false);
+  const [serverStatusGroup, setServerStatusGroup] = useState<UserStatusGroup | null>(null);
+  const [serverStatusLoaded, setServerStatusLoaded] = useState(false);
+  const [statusNowTs, setStatusNowTs] = useState(() => Date.now());
+  const [coverBusy, setCoverBusy] = useState(false);
+  const [coverError, setCoverError] = useState('');
+  const coverVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const lastStatusSyncKeyRef = useRef(statusSyncKey);
+
+  const handleCoverVideoSelect = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !isOwnProfile || coverBusy) return;
+
+    setCoverError('');
+    if (!file.type.startsWith('video/')) {
+      const msg = 'Please select a valid video file (MP4, WebM, MOV).';
+      setCoverError(msg);
+      onShareToast(msg);
+      return;
+    }
+    if (file.size > 35 * 1024 * 1024) {
+      const msg = 'Cover video file is too large. Max size is 35MB.';
+      setCoverError(msg);
+      onShareToast(msg);
+      return;
+    }
+
+    setCoverBusy(true);
+    try {
+      const duration = await readLocalVideoDurationSeconds(file);
+      if (duration > 5.5) {
+        const msg = 'Cover video must be 5 seconds';
+        setCoverError(msg);
+        onShareToast(msg);
+        return;
+      }
+
+      const ext = file.name.split('.').pop()?.toLowerCase();
+      const safeExt = ext && ['mp4', 'webm', 'mov', 'm4v'].includes(ext) ? ext : 'mp4';
+      const uploadedUrl = await uploadFileToSupabaseStorage('statuses', file, safeExt);
+
+      const res = await fetchWithTimeout(
+        '/api/profile/cover-video',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            coverVideoUrl: uploadedUrl,
+            durationSeconds: duration,
+          }),
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.coverVideoUrl) {
+        const msg =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : 'Could not save cover video. Please try again.';
+        setCoverError(msg);
+        onShareToast(msg);
+        return;
+      }
+
+      const nextUrl = String(data.coverVideoUrl);
+      setProfile((prev) => {
+        if (!prev) return prev;
+        const updated = { ...prev, coverVideoUrl: nextUrl };
+        void saveCachedProfile(profileUserId, updated, posts, hasMorePosts);
+        return updated;
+      });
+      onShareToast('Cover video updated.');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Could not upload cover video.';
+      setCoverError(msg);
+      onShareToast(msg);
+    } finally {
+      setCoverBusy(false);
+    }
+  };
+
+  const handleRemoveCoverVideo = async () => {
+    if (!isOwnProfile || coverBusy) return;
+    setCoverBusy(true);
+    setCoverError('');
+    try {
+      const res = await fetchWithTimeout(
+        '/api/profile/cover-video',
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const msg =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : 'Could not remove cover video.';
+        setCoverError(msg);
+        onShareToast(msg);
+        return;
+      }
+      setProfile((prev) => {
+        if (!prev) return prev;
+        const updated = { ...prev, coverVideoUrl: null };
+        void saveCachedProfile(profileUserId, updated, posts, hasMorePosts);
+        return updated;
+      });
+      onShareToast('Cover video removed.');
+    } catch {
+      onShareToast('Could not remove cover video.');
+    } finally {
+      setCoverBusy(false);
+    }
+  };
 
   const loadProfile = useCallback(async () => {
     let hasCachedProfile = false;
@@ -150,6 +331,19 @@ export function ProfilePage({
       const nextProfile = data.profile as UserProfile;
       const nextPosts = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
       const more = Boolean(data.hasMorePosts);
+      const rawGroup = (data.activeStatusGroup as UserStatusGroup | null) ?? null;
+      const now = Date.now();
+      const freshItems = rawGroup
+        ? rawGroup.items.filter((item) => item.expiresAt > now)
+        : [];
+      const freshGroup =
+        rawGroup && freshItems.length > 0
+          ? { ...rawGroup, items: freshItems }
+          : null;
+      setStatusNowTs(now);
+      setServerStatusGroup(freshGroup);
+      setServerStatusLoaded(true);
+      onStatusGroupLoaded?.(profileUserId, freshGroup);
       setProfile(nextProfile);
       setStatsLoaded(true);
       setPosts(nextPosts);
@@ -168,7 +362,7 @@ export function ProfilePage({
     } finally {
       setLoading(false);
     }
-  }, [profileUserId, token, isOwnProfile]);
+  }, [profileUserId, token, isOwnProfile, onStatusGroupLoaded]);
 
   const loadMorePosts = useCallback(async () => {
     if (loadingMorePosts || !hasMorePosts) return;
@@ -195,8 +389,81 @@ export function ProfilePage({
   }, [hasMorePosts, loadingMorePosts, onShareToast, posts.length, profileUserId, token]);
 
   useEffect(() => {
+    setServerStatusGroup(null);
+    setServerStatusLoaded(false);
+    setStatusNowTs(Date.now());
+  }, [profileUserId]);
+
+  useEffect(() => {
     void loadProfile();
   }, [loadProfile, refreshKey]);
+
+  // Refresh active status directly from server when statuses are posted/deleted/reshared
+  useEffect(() => {
+    if (lastStatusSyncKeyRef.current === statusSyncKey) return;
+    lastStatusSyncKeyRef.current = statusSyncKey;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetchWithTimeout(
+          `/api/statuses/user/${encodeURIComponent(profileUserId)}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        const rawGroup = (data.statusGroup as UserStatusGroup | null) ?? null;
+        const now = Date.now();
+        const freshItems = rawGroup
+          ? rawGroup.items.filter((item) => item.expiresAt > now)
+          : [];
+        const freshGroup =
+          rawGroup && freshItems.length > 0
+            ? { ...rawGroup, items: freshItems }
+            : null;
+        setStatusNowTs(now);
+        setServerStatusGroup(freshGroup);
+        setServerStatusLoaded(true);
+        onStatusGroupLoaded?.(profileUserId, freshGroup);
+      } catch {
+        // Keep current state on transient network failure
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [statusSyncKey, profileUserId, token, onStatusGroupLoaded]);
+
+  // Automatically remove status ring when the active status expires (24h TTL)
+  useEffect(() => {
+    if (!serverStatusGroup || serverStatusGroup.items.length === 0) return;
+    const now = Date.now();
+    const upcomingExpiries = serverStatusGroup.items
+      .map((item) => item.expiresAt)
+      .filter((exp) => exp > now);
+    if (upcomingExpiries.length === 0) {
+      setStatusNowTs(now);
+      return;
+    }
+    const nextExpiry = Math.min(...upcomingExpiries);
+    const delay = nextExpiry - now + 250;
+    if (delay > 2_147_483_000) return; // Safe setTimeout bound
+    const timer = window.setTimeout(() => {
+      setStatusNowTs(Date.now());
+    }, Math.max(250, delay));
+    return () => window.clearTimeout(timer);
+  }, [serverStatusGroup, statusNowTs]);
+
+  const activeStatusItems = (serverStatusGroup?.items ?? []).filter(
+    (item) => item.expiresAt > statusNowTs,
+  );
+  const effectiveStatusGroup: UserStatusGroup | null =
+    serverStatusLoaded && serverStatusGroup && activeStatusItems.length > 0
+      ? { ...serverStatusGroup, items: activeStatusItems }
+      : null;
+  const effectiveHasActiveStatus = Boolean(effectiveStatusGroup);
+  void _hasActiveStatusProp;
 
   async function handleToggleFollow() {
     if (!profile || followBusy || isOwnProfile) return;
@@ -217,11 +484,19 @@ export function ProfilePage({
           const next = {
             ...prev,
             isFollowing: data.following,
+            isFollowedBy:
+              typeof data.isFollowedBy === 'boolean' ? data.isFollowedBy : prev.isFollowedBy,
             followersCount: data.followersCount,
           };
           void saveCachedProfile(profileUserId, next, posts, hasMorePosts);
+          saveSyncProfileStats(profileUserId, {
+            followersCount: next.followersCount,
+            followingCount: next.followingCount,
+            postsCount: next.postsCount,
+          });
           return next;
         });
+        setMutualMenuOpen(false);
       }
     } catch {
       onShareToast('Could not update follow status.');
@@ -417,15 +692,52 @@ export function ProfilePage({
         </div>
       )}
 
-      <section className="bg-white dark:bg-[#14121B] border-b sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card overflow-hidden">
-        {/* Clean Purple & White Top Controls Bar (no cover banner) */}
-        <div className="px-4 pt-3 flex items-center justify-between">
+      <section className="relative bg-white dark:bg-[#14121B] border-b sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card overflow-hidden">
+        {/* Optional 5-second looping video cover behind profile header */}
+        {profile.coverVideoUrl && (
+          <>
+            <video
+              key={profile.coverVideoUrl}
+              src={profile.coverVideoUrl}
+              autoPlay
+              muted
+              loop
+              playsInline
+              preload="auto"
+              aria-hidden="true"
+              className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none"
+            />
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-gradient-to-b from-black/55 via-black/65 to-black/85 pointer-events-none"
+            />
+          </>
+        )}
+
+        {/* Hidden input for cover video upload (own profile) */}
+        {isOwnProfile && (
+          <input
+            ref={coverVideoInputRef}
+            type="file"
+            accept="video/*"
+            onChange={(e) => void handleCoverVideoSelect(e)}
+            className="sr-only"
+            aria-label="Upload cover video"
+          />
+        )}
+
+        {/* Top Controls Bar */}
+        <div className="relative z-10 px-4 pt-3 flex items-center justify-between gap-2">
           {canGoBack ? (
             <button
               type="button"
               onClick={onBack}
               aria-label="Go back"
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36] transition-colors cursor-pointer"
+              className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors cursor-pointer ${
+                profile.coverVideoUrl
+                  ? 'bg-black/35 text-white hover:bg-black/55 backdrop-blur-xs'
+                  : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36]'
+              }`}
             >
               <ArrowLeft size={22} />
             </button>
@@ -434,121 +746,258 @@ export function ProfilePage({
           )}
 
           {isOwnProfile && (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              aria-label="Settings"
-              className="min-w-[48px] min-h-[48px] flex items-center justify-center rounded-full text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36] transition-colors cursor-pointer"
-            >
-              <SettingsIcon size={24} />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={coverBusy}
+                onClick={() => coverVideoInputRef.current?.click()}
+                aria-label="Change cover video"
+                className={`min-h-[38px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
+                  profile.coverVideoUrl
+                    ? 'bg-black/45 hover:bg-black/65 text-white border border-white/25 backdrop-blur-xs'
+                    : 'bg-[#F5F3FF] hover:bg-[#EDE9FE] dark:bg-[#231B36] dark:hover:bg-[#2F2447] text-[#6D28D9] dark:text-[#C4B5FD] border border-[#DDD6FE] dark:border-[#34294D]'
+                }`}
+              >
+                {coverBusy ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <Video size={14} />
+                )}
+                <span>{profile.coverVideoUrl ? 'Change Cover' : 'Cover Video'}</span>
+              </button>
+              {profile.coverVideoUrl && (
+                <button
+                  type="button"
+                  disabled={coverBusy}
+                  onClick={() => void handleRemoveCoverVideo()}
+                  aria-label="Remove cover video"
+                  title="Remove cover video"
+                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-full bg-black/45 hover:bg-black/65 text-white border border-white/25 backdrop-blur-xs transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                aria-label="Settings"
+                className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors cursor-pointer ${
+                  profile.coverVideoUrl
+                    ? 'bg-black/35 text-white hover:bg-black/55 backdrop-blur-xs'
+                    : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#231B36]'
+                }`}
+              >
+                <SettingsIcon size={22} />
+              </button>
+            </div>
           )}
         </div>
 
+        {/* Cover video error feedback */}
+        {isOwnProfile && coverError && (
+          <div className="relative z-10 px-5 pt-2">
+            <p
+              role="alert"
+              className="mx-auto max-w-sm rounded-xl bg-red-600/90 text-white text-xs font-semibold px-3 py-2 text-center shadow-sm"
+            >
+              {coverError}
+            </p>
+          </div>
+        )}
+
         {/* Profile Details in Exact Required Order */}
-        <div className="px-5 pt-2 pb-6 text-center">
-          {/* 1. Profile photo - full circle, centered, not cut */}
+        <div className="relative z-10 px-5 pt-2 pb-6 text-center">
+          {/* 1. Profile photo - full circle, centered, with purple gradient status ring when active */}
           <div className="flex justify-center mb-4">
             <Avatar
               src={profile.profilePhoto}
               alt={profile.fullName}
               size="2xl"
-              onClick={() =>
-                onOpenPhoto({
-                  id: profile.id,
-                  fullName: profile.fullName,
-                  nickname: profile.nickname,
-                  profilePhoto: profile.profilePhoto,
-                })
-              }
+              statusRing={effectiveHasActiveStatus ? 'unviewed' : 'none'}
+              onClick={() => setPhotoMenuOpen(true)}
             />
           </div>
 
           {/* 2. Full Name + Verified / Artist Skill */}
           <div className="flex items-center justify-center gap-1.5 flex-wrap">
-            <h1 className="font-display text-2xl font-bold text-zinc-900 dark:text-white leading-tight break-words">
+            <h1
+              className={`font-display text-2xl font-bold leading-tight break-words ${
+                profile.coverVideoUrl
+                  ? 'text-white drop-shadow-sm'
+                  : 'text-zinc-900 dark:text-white'
+              }`}
+            >
               {profile.fullName}
             </h1>
             {profile.artistVerified && (
               <BadgeCheck
                 size={20}
                 aria-label="Verified Artist"
-                className="text-[#6D28D9] dark:text-[#C4B5FD] shrink-0"
+                className={
+                  profile.coverVideoUrl
+                    ? 'text-[#C4B5FD] shrink-0'
+                    : 'text-[#6D28D9] dark:text-[#C4B5FD] shrink-0'
+                }
               />
             )}
           </div>
 
           {profile.artistSkill && (
             <div className="mt-1.5 flex justify-center">
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#F5F3FF] dark:bg-[#231B36] border border-[#DDD6FE] dark:border-[#34294D] text-xs font-bold text-[#6D28D9] dark:text-[#C4B5FD]">
+              <span
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold border ${
+                  profile.coverVideoUrl
+                    ? 'bg-black/45 border-white/25 text-[#E9D5FF] backdrop-blur-xs'
+                    : 'bg-[#F5F3FF] dark:bg-[#231B36] border-[#DDD6FE] dark:border-[#34294D] text-[#6D28D9] dark:text-[#C4B5FD]'
+                }`}
+              >
                 {profile.artistSkill}
               </span>
             </div>
           )}
 
           {/* 3. Nickname - directly under Full Name */}
-          <p className="mt-1 text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
+          <p
+            className={`mt-1 text-sm font-semibold ${
+              profile.coverVideoUrl
+                ? 'text-[#DDD6FE]'
+                : 'text-[#5B21B6] dark:text-[#C4B5FD]'
+            }`}
+          >
             @{profile.nickname}
           </p>
 
           {/* 4. Department and Level */}
-          <p className="mt-1.5 text-sm font-medium text-zinc-600 dark:text-zinc-300">
+          <p
+            className={`mt-1.5 text-sm font-medium ${
+              profile.coverVideoUrl
+                ? 'text-white/90'
+                : 'text-zinc-600 dark:text-zinc-300'
+            }`}
+          >
             {profile.department} - {profile.level}
           </p>
 
           {/* 5. Bio */}
           {profile.isOwner ? (
-            <div className="mt-3 inline-flex items-center justify-center gap-2 text-sm font-semibold text-zinc-900 dark:text-white">
-              <Crown size={16} className="text-[#4C1D95] dark:text-[#C4B5FD] shrink-0" />
+            <div
+              className={`mt-3 inline-flex items-center justify-center gap-2 text-sm font-semibold ${
+                profile.coverVideoUrl ? 'text-white' : 'text-zinc-900 dark:text-white'
+              }`}
+            >
+              <Crown
+                size={16}
+                className={
+                  profile.coverVideoUrl
+                    ? 'text-[#C4B5FD] shrink-0'
+                    : 'text-[#4C1D95] dark:text-[#C4B5FD] shrink-0'
+                }
+              />
               <span>{profile.bio}</span>
             </div>
           ) : profile.bio ? (
-            <p className="mt-3 text-sm text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-words leading-relaxed max-w-md mx-auto">
+            <p
+              className={`mt-3 text-sm whitespace-pre-wrap break-words leading-relaxed max-w-md mx-auto ${
+                profile.coverVideoUrl
+                  ? 'text-white/95'
+                  : 'text-zinc-800 dark:text-zinc-200'
+              }`}
+            >
               {profile.bio}
             </p>
           ) : null}
 
           {/* 6. Posts - Followers - Following counts, 3 equal sections */}
-          <div className="mt-5 grid grid-cols-3 border-y border-zinc-100 dark:border-[#221F2D] py-3 text-center">
+          <div
+            className={`mt-5 grid grid-cols-3 border-y py-3 text-center ${
+              profile.coverVideoUrl
+                ? 'border-white/25'
+                : 'border-zinc-100 dark:border-[#221F2D]'
+            }`}
+          >
             <div className="flex flex-col items-center justify-center">
               {statsLoaded ? (
-                <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
+                <p
+                  className={`text-lg font-bold tabular-nums ${
+                    profile.coverVideoUrl ? 'text-white' : 'text-zinc-900 dark:text-white'
+                  }`}
+                >
                   {profile.postsCount}
                 </p>
               ) : (
-                <div className="w-8 h-5 my-1 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="w-8 h-5 my-1 rounded bg-zinc-200/70 dark:bg-[#241D35] animate-pulse" />
               )}
-              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Posts</p>
+              <p
+                className={`text-xs font-medium ${
+                  profile.coverVideoUrl
+                    ? 'text-white/80'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                Posts
+              </p>
             </div>
 
             <button
               type="button"
               onClick={() => !profile.isBlockedByMe && setFollowModalMode('followers')}
-              className="min-h-[44px] flex flex-col items-center justify-center rounded-xl hover:bg-zinc-50 dark:hover:bg-[#1F192E] transition-colors cursor-pointer"
+              className={`min-h-[44px] flex flex-col items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                profile.coverVideoUrl
+                  ? 'hover:bg-white/10'
+                  : 'hover:bg-zinc-50 dark:hover:bg-[#1F192E]'
+              }`}
             >
               {statsLoaded ? (
-                <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
+                <p
+                  className={`text-lg font-bold tabular-nums ${
+                    profile.coverVideoUrl ? 'text-white' : 'text-zinc-900 dark:text-white'
+                  }`}
+                >
                   {profile.followersCount}
                 </p>
               ) : (
-                <div className="w-8 h-5 my-1 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="w-8 h-5 my-1 rounded bg-zinc-200/70 dark:bg-[#241D35] animate-pulse" />
               )}
-              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Followers</p>
+              <p
+                className={`text-xs font-medium ${
+                  profile.coverVideoUrl
+                    ? 'text-white/80'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                Followers
+              </p>
             </button>
 
             <button
               type="button"
               onClick={() => !profile.isBlockedByMe && setFollowModalMode('following')}
-              className="min-h-[44px] flex flex-col items-center justify-center rounded-xl hover:bg-zinc-50 dark:hover:bg-[#1F192E] transition-colors cursor-pointer"
+              className={`min-h-[44px] flex flex-col items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                profile.coverVideoUrl
+                  ? 'hover:bg-white/10'
+                  : 'hover:bg-zinc-50 dark:hover:bg-[#1F192E]'
+              }`}
             >
               {statsLoaded ? (
-                <p className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white">
+                <p
+                  className={`text-lg font-bold tabular-nums ${
+                    profile.coverVideoUrl ? 'text-white' : 'text-zinc-900 dark:text-white'
+                  }`}
+                >
                   {profile.followingCount}
                 </p>
               ) : (
-                <div className="w-8 h-5 my-1 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                <div className="w-8 h-5 my-1 rounded bg-zinc-200/70 dark:bg-[#241D35] animate-pulse" />
               )}
-              <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Following</p>
+              <p
+                className={`text-xs font-medium ${
+                  profile.coverVideoUrl
+                    ? 'text-white/80'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                Following
+              </p>
             </button>
           </div>
 
@@ -571,20 +1020,20 @@ export function ProfilePage({
                 </div>
               ) : (
                 <div className="grid grid-cols-3 gap-2">
-                  {/* 1. Follow / Following */}
-                  <button
-                    type="button"
-                    onClick={handleToggleFollow}
-                    disabled={followBusy}
-                    className={`min-h-[46px] rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                      profile.isFollowing
-                        ? 'bg-zinc-100 dark:bg-[#231B36] border border-zinc-200 dark:border-[#3E2F63] text-[#4C1D95] dark:text-[#C4B5FD]'
-                        : 'bg-[#4C1D95] hover:bg-[#3B0764] text-white shadow-xs'
-                    }`}
-                  >
-                    {profile.isFollowing ? <UserCheck size={16} /> : <UserPlus size={16} />}
-                    <span>{profile.isFollowing ? 'Following' : 'Follow'}</span>
-                  </button>
+                  {/* 1. Follow / Follow Back / Following / Mutual */}
+                  <FollowButton
+                    isFollowing={Boolean(profile.isFollowing)}
+                    isFollowedBy={Boolean(profile.isFollowedBy)}
+                    busy={followBusy}
+                    onCoverVideo={Boolean(profile.coverVideoUrl)}
+                    onClick={() => {
+                      if (profile.isFollowing && profile.isFollowedBy) {
+                        setMutualMenuOpen(true);
+                      } else {
+                        void handleToggleFollow();
+                      }
+                    }}
+                  />
 
                   {/* 2. Message */}
                   <button
@@ -610,7 +1059,11 @@ export function ProfilePage({
                   <button
                     type="button"
                     onClick={() => setConfirmBlockOpen(true)}
-                    className="min-h-[46px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#1B1529] hover:bg-zinc-50 dark:hover:bg-[#251D38] text-zinc-800 dark:text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    className={`min-h-[46px] rounded-xl border text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                      profile.coverVideoUrl
+                        ? 'border-white/30 bg-black/35 hover:bg-black/55 text-white backdrop-blur-xs'
+                        : 'border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#1B1529] hover:bg-zinc-50 dark:hover:bg-[#251D38] text-zinc-800 dark:text-white'
+                    }`}
                   >
                     <Ban size={16} />
                     <span>Block</span>
@@ -722,9 +1175,32 @@ export function ProfilePage({
       <FollowListModal
         mode={followModalMode}
         userId={profile.id}
+        currentUserId={currentUser.id}
         token={token}
         onClose={() => setFollowModalMode(null)}
         onOpenProfile={onOpenProfile}
+        onMyFollowingCountChange={(nextCount) => {
+          if (!isOwnProfile) return;
+          setProfile((prev) => {
+            if (!prev) return null;
+            const next = { ...prev, followingCount: nextCount };
+            void saveCachedProfile(profileUserId, next, posts, hasMorePosts);
+            saveSyncProfileStats(profileUserId, {
+              followersCount: next.followersCount,
+              followingCount: next.followingCount,
+              postsCount: next.postsCount,
+            });
+            return next;
+          });
+        }}
+      />
+
+      <MutualUnfollowMenu
+        open={mutualMenuOpen}
+        nickname={profile.nickname}
+        busy={followBusy}
+        onCancel={() => setMutualMenuOpen(false)}
+        onConfirmUnfollow={() => void handleToggleFollow()}
       />
 
       <CreatePostModal
@@ -735,6 +1211,56 @@ export function ProfilePage({
         onCreated={() => {}}
         onUpdated={handlePostUpdated}
       />
+
+      {/* Profile Photo Action Sheet: View Status / View Profile Photo */}
+      {photoMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Profile photo options"
+          onClick={() => setPhotoMenuOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-sm bg-white dark:bg-[#14121B] rounded-t-3xl sm:rounded-3xl border-t sm:border border-zinc-200 dark:border-[#262332] p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] space-y-2.5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 rounded-full bg-zinc-300 dark:bg-zinc-700 mx-auto mb-2 sm:hidden" />
+            <p className="font-display text-base font-bold text-zinc-900 dark:text-white px-1 pb-1">
+              {profile.fullName}
+            </p>
+            {effectiveHasActiveStatus && effectiveStatusGroup && onOpenStatus && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPhotoMenuOpen(false);
+                  onOpenStatus(profile.id, effectiveStatusGroup);
+                }}
+                className="w-full min-h-[52px] px-4 rounded-2xl bg-[#F5F3FF] hover:bg-[#EDE9FE] dark:bg-[#231B36] dark:hover:bg-[#2F2447] text-[#6D28D9] dark:text-[#C4B5FD] text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer"
+              >
+                <CircleDot size={20} className="text-[#A855F7] shrink-0" />
+                <span>View Status</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setPhotoMenuOpen(false);
+                onOpenPhoto({
+                  id: profile.id,
+                  fullName: profile.fullName,
+                  nickname: profile.nickname,
+                  profilePhoto: profile.profilePhoto,
+                });
+              }}
+              className="w-full min-h-[52px] px-4 rounded-2xl bg-zinc-100 hover:bg-zinc-200/80 dark:bg-[#1E1A2A] dark:hover:bg-[#292338] text-zinc-900 dark:text-white text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer"
+            >
+              <ImageIcon size={20} className="text-[#7C3AED] dark:text-[#A855F7] shrink-0" />
+              <span>View Photo</span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

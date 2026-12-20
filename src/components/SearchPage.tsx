@@ -23,11 +23,13 @@ import type {
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { formatRelativeTime } from '../utils/time';
 import { Avatar } from './Avatar';
+import { FollowButton, MutualUnfollowMenu } from './FollowButton';
 
 type SearchTab = 'all' | 'users' | 'posts' | 'statuses' | 'explore';
 
 interface SearchPageProps {
   token: string;
+  currentUserId: string;
   onBack: () => void;
   onOpenProfile: (userId: string) => void;
   onOpenPost: (postId: string) => void;
@@ -57,6 +59,7 @@ const EMPTY_RESULTS: GlobalSearchResults = {
 
 export function SearchPage({
   token,
+  currentUserId,
   onBack,
   onOpenProfile,
   onOpenPost,
@@ -73,6 +76,8 @@ export function SearchPage({
   const [results, setResults] = useState<GlobalSearchResults>(EMPTY_RESULTS);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [followBusyMap, setFollowBusyMap] = useState<Record<string, boolean>>({});
+  const [mutualTarget, setMutualTarget] = useState<UserSummary | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const requestIdRef = useRef(0);
 
@@ -179,28 +184,89 @@ export function SearchPage({
     }
   }
 
+  async function handleToggleFollowUser(target: UserSummary) {
+    if (followBusyMap[target.id] || target.id === currentUserId) return;
+    setFollowBusyMap((prev) => ({ ...prev, [target.id]: true }));
+    try {
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(target.id)}/follow`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.following === 'boolean') {
+        setResults((prev) => ({
+          ...prev,
+          users: prev.users.map((item) =>
+            item.id === target.id
+              ? {
+                  ...item,
+                  isFollowing: data.following,
+                  isFollowedBy:
+                    typeof data.isFollowedBy === 'boolean'
+                      ? data.isFollowedBy
+                      : item.isFollowedBy,
+                }
+              : item,
+          ),
+        }));
+        setMutualTarget((curr) => (curr && curr.id === target.id ? null : curr));
+      }
+    } catch {
+      // Keep previous state on network error
+    } finally {
+      setFollowBusyMap((prev) => ({ ...prev, [target.id]: false }));
+    }
+  }
+
   function renderUserRow(u: UserSummary) {
+    const isSelf = u.id === currentUserId;
+    const isFollowing = Boolean(u.isFollowing);
+    const isFollowedBy = Boolean(u.isFollowedBy);
     return (
-      <button
+      <div
         key={u.id}
-        type="button"
-        onClick={() => onOpenProfile(u.id)}
-        className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-[#FAF8FF] dark:hover:bg-[#1E1633] transition-colors cursor-pointer"
+        className="w-full px-4 py-3 flex items-center gap-3 hover:bg-[#FAF8FF] dark:hover:bg-[#1E1633] transition-colors"
       >
-        <Avatar src={u.profilePhoto} alt={u.fullName} size="md" />
-        <div className="min-w-0 flex-1">
-          <p className="text-sm font-bold text-zinc-900 dark:text-white truncate">{u.fullName}</p>
-          <p className="text-xs font-semibold text-[#7C3AED] dark:text-[#C4B5FD] truncate">
-            @{u.nickname}
-          </p>
-          {(u.department || u.level) && (
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-              {[u.department, u.level].filter(Boolean).join(' · ')}
+        <button
+          type="button"
+          onClick={() => onOpenProfile(u.id)}
+          className="min-w-0 flex-1 flex items-center gap-3 text-left cursor-pointer"
+        >
+          <Avatar src={u.profilePhoto} alt={u.fullName} size="md" />
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-bold text-zinc-900 dark:text-white truncate">{u.fullName}</p>
+            <p className="text-xs font-semibold text-[#7C3AED] dark:text-[#C4B5FD] truncate">
+              @{u.nickname}
             </p>
-          )}
-        </div>
-        <UserIcon size={16} className="text-zinc-400 shrink-0" />
-      </button>
+            {(u.department || u.level) && (
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                {[u.department, u.level].filter(Boolean).join(' · ')}
+              </p>
+            )}
+          </div>
+        </button>
+        {isSelf ? (
+          <UserIcon size={16} className="text-zinc-400 shrink-0" />
+        ) : (
+          <FollowButton
+            compact
+            isFollowing={isFollowing}
+            isFollowedBy={isFollowedBy}
+            busy={Boolean(followBusyMap[u.id])}
+            onClick={() => {
+              if (isFollowing && isFollowedBy) {
+                setMutualTarget(u);
+              } else {
+                void handleToggleFollowUser(u);
+              }
+            }}
+          />
+        )}
+      </div>
     );
   }
 
@@ -212,7 +278,7 @@ export function SearchPage({
         onClick={() => onOpenStatus(st.userId)}
         className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-[#FAF8FF] dark:hover:bg-[#1E1633] transition-colors cursor-pointer"
       >
-        <Avatar src={st.user.profilePhoto} alt={st.user.fullName} size="md" statusRing="unviewed" />
+        <Avatar src={st.user.profilePhoto} alt={st.user.fullName} size="md" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <p className="text-sm font-bold text-zinc-900 dark:text-white truncate">
@@ -508,6 +574,16 @@ export function SearchPage({
           )}
         </div>
       )}
+
+      <MutualUnfollowMenu
+        open={Boolean(mutualTarget)}
+        nickname={mutualTarget?.nickname || ''}
+        busy={Boolean(mutualTarget && followBusyMap[mutualTarget.id])}
+        onCancel={() => setMutualTarget(null)}
+        onConfirmUnfollow={() => {
+          if (mutualTarget) void handleToggleFollowUser(mutualTarget);
+        }}
+      />
     </section>
   );
 }

@@ -18,6 +18,7 @@ import {
 import type { SearchExploreResult, SearchStatusResult } from '../../types';
 import {
   OWNER_BIO,
+  PROFILE_COVERS_KEY,
   applyArtistBadgeToUserSummary,
   createNotification,
   errorResponse,
@@ -36,14 +37,54 @@ import {
   parseCreatedAtMs,
   parseMediaUrls,
   parseRequestBody,
+  setMetaStoreJson,
   type RawProfileRow,
 } from './helpers';
-import { hydratePostsList } from './feed';
+import { fetchActiveStatusGroupForUser, hydratePostsList } from './feed';
 import {
   ensureUserDepartmentMembershipStrict,
   getDepartmentMemberCountStrict,
   invalidateDeptGroupCaches,
 } from './groups';
+
+async function attachBidirectionalFollowState<T extends { id: string }>(
+  users: T[],
+  currentUserId: string,
+): Promise<Array<T & { isFollowing: boolean; isFollowedBy: boolean }>> {
+  const targetIds = Array.from(
+    new Set(users.map((u) => u.id).filter((id) => Boolean(id) && id !== currentUserId)),
+  );
+  if (targetIds.length === 0) {
+    return users.map((u) => ({ ...u, isFollowing: false, isFollowedBy: false }));
+  }
+  const [{ data: outRows }, { data: inRows }] = await Promise.all([
+    supabase
+      .from('follows')
+      .select('following_id')
+      .eq('follower_id', currentUserId)
+      .in('following_id', targetIds),
+    supabase
+      .from('follows')
+      .select('follower_id')
+      .eq('following_id', currentUserId)
+      .in('follower_id', targetIds),
+  ]);
+  const followingSet = new Set(
+    (Array.isArray(outRows) ? (outRows as Array<{ following_id: string }>) : []).map((r) =>
+      String(r.following_id),
+    ),
+  );
+  const followedBySet = new Set(
+    (Array.isArray(inRows) ? (inRows as Array<{ follower_id: string }>) : []).map((r) =>
+      String(r.follower_id),
+    ),
+  );
+  return users.map((u) => ({
+    ...u,
+    isFollowing: u.id !== currentUserId && followingSet.has(u.id),
+    isFollowedBy: u.id !== currentUserId && followedBySet.has(u.id),
+  }));
+}
 
 export async function handleSocialRoutes(
   method: string,
@@ -66,7 +107,7 @@ export async function handleSocialRoutes(
       getArtistBadgesMap(),
     ]);
 
-    const users = (Array.isArray(data) ? (data as RawProfileRow[]) : [])
+    const usersBase = (Array.isArray(data) ? (data as RawProfileRow[]) : [])
       .filter((r) => !blockedSet.has(r.id))
       .filter((r) => {
         const fn = (r.full_name || r.nickname || '').toLowerCase();
@@ -81,6 +122,7 @@ export async function handleSocialRoutes(
       .slice(0, 30)
       .map((r) => applyArtistBadgeToUserSummary(formatUserSummary(r), badgeMap));
 
+    const users = await attachBidirectionalFollowState(usersBase, auth.user.id);
     return jsonResponse({ users });
   }
 
@@ -162,7 +204,7 @@ export async function handleSocialRoutes(
     for (const p of profileRows) profileById.set(p.id, p);
 
     const matchedUserIds = new Set<string>();
-    const users = profileRows
+    const usersBase = profileRows
       .filter((r) => !blockedSet.has(r.id))
       .filter((r) => {
         const fn = (r.full_name || r.nickname || '').toLowerCase();
@@ -178,6 +220,7 @@ export async function handleSocialRoutes(
       )
       .slice(0, 25)
       .map((r) => applyArtistBadgeToUserSummary(formatUserSummary(r), badgeMap));
+    const users = await attachBidirectionalFollowState(usersBase, auth.user.id);
 
     const rawPostRows = Array.isArray(postsRes.data)
       ? (postsRes.data as Array<Record<string, unknown>>)
@@ -414,10 +457,11 @@ export async function handleSocialRoutes(
       getArtistBadgesMap(),
     ]);
 
-    const users = (Array.isArray(usersRows) ? (usersRows as RawProfileRow[]) : [])
+    const usersBase = (Array.isArray(usersRows) ? (usersRows as RawProfileRow[]) : [])
       .filter((u) => !blockedSet.has(u.id))
       .slice(0, limit)
       .map((u) => applyArtistBadgeToUserSummary(formatUserSummary(u), badgeMap));
+    const users = await attachBidirectionalFollowState(usersBase, auth.user.id);
 
     const posts = (
       await hydratePostsList(
@@ -499,9 +543,11 @@ export async function handleSocialRoutes(
       { count: followersCount },
       { count: followingCount },
       { data: followCheck },
+      { data: followedByCheck },
       departmentMemberCount,
       blockedSet,
       targetPostsRes,
+      activeStatusGroup,
     ] = await Promise.all([
       supabase.from('posts').select('id', { head: true, count: 'exact' }).eq('user_id', targetId),
       supabase
@@ -518,6 +564,14 @@ export async function handleSocialRoutes(
         .eq('follower_id', currentUserId)
         .eq('following_id', targetId)
         .maybeSingle(),
+      targetId !== currentUserId
+        ? supabase
+            .from('follows')
+            .select('follower_id')
+            .eq('follower_id', targetId)
+            .eq('following_id', currentUserId)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
       getDepartmentMemberCountStrict(target.department, target.level),
       getBlockedUserIdsFor(currentUserId),
       isBlockedByMe
@@ -528,6 +582,9 @@ export async function handleSocialRoutes(
             .eq('user_id', targetId)
             .order('created_at', { ascending: false })
             .range(offset, offset + limit),
+      isBlockedByMe
+        ? Promise.resolve(null)
+        : fetchActiveStatusGroupForUser(targetId, currentUserId, target),
     ]);
 
     const rawPosts = Array.isArray(targetPostsRes.data)
@@ -539,11 +596,20 @@ export async function handleSocialRoutes(
       ? []
       : await hydratePostsList(pagePosts, currentUserId, blockedSet);
 
-    const [summaryBase, badgeMap] = await Promise.all([
+    const [summaryBase, badgeMap, coversMap] = await Promise.all([
       Promise.resolve(formatUserSummary(target)),
       getArtistBadgesMap(),
+      getMetaStoreJson<Record<string, string>>(PROFILE_COVERS_KEY, {}),
     ]);
     const summary = applyArtistBadgeToUserSummary(summaryBase, badgeMap);
+    const coverVideoUrl =
+      typeof coversMap[targetId] === 'string' && coversMap[targetId].trim()
+        ? coversMap[targetId].trim()
+        : null;
+    const hasActiveStatus = Boolean(activeStatusGroup && activeStatusGroup.items.length > 0);
+    const activeStatusExpiresAt = hasActiveStatus
+      ? Math.max(...activeStatusGroup!.items.map((it) => it.expiresAt))
+      : null;
     return jsonResponse({
       profile: {
         ...summary,
@@ -552,10 +618,15 @@ export async function handleSocialRoutes(
         followersCount: followersCount ?? 0,
         followingCount: followingCount ?? 0,
         isFollowing: Boolean(followCheck),
+        isFollowedBy: Boolean(followedByCheck),
         isBlockedByMe,
         departmentMemberCount,
+        coverVideoUrl,
+        hasActiveStatus,
+        activeStatusExpiresAt,
         createdAt: parseCreatedAtMs(target.created_at),
       },
+      activeStatusGroup: hasActiveStatus ? activeStatusGroup : null,
       posts,
       hasMorePosts,
     });
@@ -591,10 +662,11 @@ export async function handleSocialRoutes(
     const hasMore = offset + pagedIds.length < filteredIds.length;
 
     const profilesMap = await fetchProfilesMap(pagedIds);
-    const users = pagedIds
+    const usersBase = pagedIds
       .map((id) => profilesMap.get(id))
       .filter((p): p is RawProfileRow => Boolean(p))
       .map(formatUserSummary);
+    const users = await attachBidirectionalFollowState(usersBase, auth.user.id);
 
     return jsonResponse({ users, hasMore });
   }
@@ -629,10 +701,11 @@ export async function handleSocialRoutes(
     const hasMore = offset + pagedIds.length < filteredIds.length;
 
     const profilesMap = await fetchProfilesMap(pagedIds);
-    const users = pagedIds
+    const usersBase = pagedIds
       .map((id) => profilesMap.get(id))
       .filter((p): p is RawProfileRow => Boolean(p))
       .map(formatUserSummary);
+    const users = await attachBidirectionalFollowState(usersBase, auth.user.id);
 
     return jsonResponse({ users, hasMore });
   }
@@ -687,12 +760,31 @@ export async function handleSocialRoutes(
       });
     }
 
-    const { count } = await supabase
-      .from('follows')
-      .select('follower_id', { head: true, count: 'exact' })
-      .eq('following_id', targetId);
+    const [{ count }, { data: followedByRow }, { count: myFollowingCount }] = await Promise.all([
+      supabase
+        .from('follows')
+        .select('follower_id', { head: true, count: 'exact' })
+        .eq('following_id', targetId),
+      supabase
+        .from('follows')
+        .select('follower_id')
+        .eq('follower_id', targetId)
+        .eq('following_id', currentUserId)
+        .maybeSingle(),
+      supabase
+        .from('follows')
+        .select('following_id', { head: true, count: 'exact' })
+        .eq('follower_id', currentUserId),
+    ]);
+    const isFollowedBy = Boolean(followedByRow);
 
-    return jsonResponse({ following, followersCount: count ?? 0 });
+    return jsonResponse({
+      following,
+      isFollowedBy,
+      isMutual: following && isFollowedBy,
+      followersCount: count ?? 0,
+      myFollowingCount: myFollowingCount ?? 0,
+    });
   }
 
   if (path === '/api/blocks' && method === 'GET') {
@@ -807,6 +899,84 @@ export async function handleSocialRoutes(
       profilePhoto: newPhotoUrl,
       user: formatPublicUser(updated as RawProfileRow),
     });
+  }
+
+  if (path === '/api/profile/cover-video' && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const { json, formData } = await parseRequestBody(init);
+    const file = getFormFiles(formData, 'coverVideo', 'video')[0];
+    const providedUrl =
+      typeof json.coverVideoUrl === 'string' &&
+      (json.coverVideoUrl.trim().startsWith('https://') ||
+        json.coverVideoUrl.trim().startsWith('http://'))
+        ? json.coverVideoUrl.trim()
+        : '';
+
+    const rawDuration = Number(json.durationSeconds ?? json.videoDurationSeconds);
+    if (Number.isFinite(rawDuration) && rawDuration > 5.5) {
+      return errorResponse('Cover video must be 5 seconds', 400);
+    }
+
+    let nextUrl = '';
+    if (providedUrl) {
+      nextUrl = providedUrl;
+    } else if (file) {
+      if (file.type && !file.type.startsWith('video/')) {
+        return errorResponse('Please select a valid video file (MP4, WebM, MOV).', 400);
+      }
+      if (file.size > 35 * 1024 * 1024) {
+        return errorResponse('Cover video file is too large. Max size is 35MB.', 400);
+      }
+      const ext = file.name?.split('.').pop()?.toLowerCase();
+      const safeExt = ext && ['mp4', 'webm', 'mov', 'm4v'].includes(ext) ? ext : 'mp4';
+      try {
+        nextUrl = await uploadFileToSupabaseStorage('statuses', file, safeExt);
+      } catch (err) {
+        return errorResponse(err instanceof Error ? err.message : 'Cover video upload failed.', 400);
+      }
+    } else {
+      return errorResponse('No cover video was provided.', 400);
+    }
+
+    const coversMap = await getMetaStoreJson<Record<string, string>>(PROFILE_COVERS_KEY, {});
+    const oldUrl = coversMap[auth.user.id];
+    const nextMap: Record<string, string> = {
+      ...coversMap,
+      [auth.user.id]: nextUrl,
+    };
+    try {
+      await setMetaStoreJson(PROFILE_COVERS_KEY, 'Profile Cover Videos', nextMap);
+    } catch {
+      if (nextUrl && !providedUrl) {
+        void removeSupabaseStorageUrls([nextUrl]);
+      }
+      return errorResponse('Could not save cover video. Please try again.', 500);
+    }
+
+    if (oldUrl && oldUrl !== nextUrl) {
+      void removeSupabaseStorageUrls([oldUrl]);
+    }
+
+    return jsonResponse({ coverVideoUrl: nextUrl });
+  }
+
+  if (path === '/api/profile/cover-video' && method === 'DELETE') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const coversMap = await getMetaStoreJson<Record<string, string>>(PROFILE_COVERS_KEY, {});
+    const oldUrl = coversMap[auth.user.id];
+    if (oldUrl) {
+      const nextMap = { ...coversMap };
+      delete nextMap[auth.user.id];
+      try {
+        await setMetaStoreJson(PROFILE_COVERS_KEY, 'Profile Cover Videos', nextMap);
+      } catch {
+        return errorResponse('Could not remove cover video. Please try again.', 500);
+      }
+      void removeSupabaseStorageUrls([oldUrl]);
+    }
+    return jsonResponse({ coverVideoUrl: null });
   }
 
   if (path === '/api/profile/exit-department' && method === 'POST') {

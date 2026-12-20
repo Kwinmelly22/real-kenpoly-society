@@ -13,6 +13,7 @@ export interface User {
   departmentUnlocked: boolean;
   theme: ThemeMode;
   profilePhoto: string | null;
+  coverVideoUrl?: string | null;
   createdAt: number;
   artistRole?: ArtistRoleType | null;
   artistSkill?: string | null;
@@ -32,6 +33,8 @@ export interface UserSummary {
   artistRole?: ArtistRoleType | null;
   artistSkill?: string | null;
   artistVerified?: boolean;
+  isFollowing?: boolean;
+  isFollowedBy?: boolean;
 }
 
 export interface UserProfile extends UserSummary {
@@ -40,8 +43,12 @@ export interface UserProfile extends UserSummary {
   followersCount: number;
   followingCount: number;
   isFollowing: boolean;
+  isFollowedBy?: boolean;
   isBlockedByMe: boolean;
   departmentMemberCount: number;
+  coverVideoUrl?: string | null;
+  hasActiveStatus?: boolean;
+  activeStatusExpiresAt?: number | null;
   createdAt: number;
 }
 
@@ -96,6 +103,7 @@ export interface Post {
   bookmarksCount?: number;
   bookmarkedByMe?: boolean;
   isFollowingAuthor?: boolean;
+  isFollowedByAuthor?: boolean;
   comments: PostComment[];
   author: {
     id: string;

@@ -154,10 +154,12 @@ export function HomePage({
   // 24h Status state
   const [myStatusGroup, setMyStatusGroup] = useState<UserStatusGroup | null>(null);
   const [statusGroups, setStatusGroups] = useState<UserStatusGroup[]>([]);
+  const [statusSyncKey, setStatusSyncKey] = useState(0);
   const [addStatusOpen, setAddStatusOpen] = useState(false);
   const [statusViewerState, setStatusViewerState] = useState<{
     userId: string;
     nonce: number;
+    overrideGroup?: UserStatusGroup | null;
   } | null>(null);
 
   const currentSubView: SubView =
@@ -796,7 +798,68 @@ export function HomePage({
         })
         .filter((grp) => grp.items.length > 0),
     );
+    setStatusViewerState((prev) => {
+      if (!prev?.overrideGroup) return prev;
+      const nextItems = prev.overrideGroup.items.filter((it) => it.id !== statusId);
+      return {
+        ...prev,
+        overrideGroup: nextItems.length > 0 ? { ...prev.overrideGroup, items: nextItems } : null,
+      };
+    });
+    setStatusSyncKey((k) => k + 1);
   }, []);
+
+  const upsertStatusGroupForUser = useCallback(
+    (targetUserId: string, group: UserStatusGroup | null) => {
+      const now = Date.now();
+      const cleanItems = group ? group.items.filter((item) => item.expiresAt > now) : [];
+      const cleanGroup =
+        group && cleanItems.length > 0 ? { ...group, items: cleanItems } : null;
+
+      if (targetUserId === user.id) {
+        setMyStatusGroup(cleanGroup);
+        return;
+      }
+      setStatusGroups((prev) => {
+        const filtered = prev.filter((g) => g.user.id !== targetUserId);
+        if (!cleanGroup) return filtered;
+        return [cleanGroup, ...filtered].sort((a, b) => {
+          if (a.hasUnviewed !== b.hasUnviewed) return a.hasUnviewed ? -1 : 1;
+          return b.latestCreatedAt - a.latestCreatedAt;
+        });
+      });
+    },
+    [user.id],
+  );
+
+  const openStatusFromProfile = useCallback(
+    (targetUserId: string, groupOverride?: UserStatusGroup | null) => {
+      if (groupOverride) {
+        upsertStatusGroupForUser(targetUserId, groupOverride);
+      } else {
+        void fetchStatuses();
+      }
+      setStatusViewerState((prev) => ({
+        userId: targetUserId,
+        nonce: (prev?.nonce ?? 0) + 1,
+        overrideGroup: groupOverride ?? null,
+      }));
+    },
+    [fetchStatuses, upsertStatusGroupForUser],
+  );
+
+  const hasActiveStatusForUser = useCallback(
+    (targetUserId: string): boolean => {
+      const now = Date.now();
+      if (targetUserId === user.id) {
+        return Boolean(myStatusGroup?.items.some((item) => item.expiresAt > now));
+      }
+      const grp = statusGroups.find((g) => g.user.id === targetUserId);
+      if (!grp) return false;
+      return grp.items.some((item) => item.expiresAt > now);
+    },
+    [myStatusGroup, statusGroups, user.id],
+  );
 
   function renderMainContent() {
     if (currentSubView) {
@@ -808,6 +871,10 @@ export function HomePage({
             token={token}
             canGoBack
             refreshKey={profileRefreshKey}
+            statusSyncKey={statusSyncKey}
+            hasActiveStatus={hasActiveStatusForUser(currentSubView.userId)}
+            onStatusGroupLoaded={upsertStatusGroupForUser}
+            onOpenStatus={openStatusFromProfile}
             onBack={popSubView}
             onOpenSettings={() => pushSubView({ type: 'settings' })}
             onOpenChat={(partner) => void openDirectChat(partner)}
@@ -1036,6 +1103,7 @@ export function HomePage({
         return (
           <SearchPage
             token={token}
+            currentUserId={user.id}
             onBack={popSubView}
             onOpenProfile={openUserProfile}
             onOpenPost={(postId) => pushSubView({ type: 'post', postId })}
@@ -1080,6 +1148,10 @@ export function HomePage({
           token={token}
           canGoBack={false}
           refreshKey={profileRefreshKey}
+          statusSyncKey={statusSyncKey}
+          hasActiveStatus={hasActiveStatusForUser(user.id)}
+          onStatusGroupLoaded={upsertStatusGroupForUser}
+          onOpenStatus={openStatusFromProfile}
           onBack={() => selectTab('home')}
           onOpenSettings={() => pushSubView({ type: 'settings' })}
           onOpenChat={(partner) => void openDirectChat(partner)}
@@ -1124,15 +1196,6 @@ export function HomePage({
     const activeLoading = fypTab === 'following' ? followingLoading : loading;
     const activeError = fypTab === 'following' ? followingError : feedError;
     const activeHasMore = fypTab === 'following' ? followingHasMore : hasMorePosts;
-
-    const statusRingForUser = (authorId: string): 'none' | 'unviewed' | 'viewed' => {
-      if (authorId === user.id) {
-        return myStatusGroup && myStatusGroup.items.length > 0 ? 'unviewed' : 'none';
-      }
-      const grp = statusGroups.find((g) => g.user.id === authorId);
-      if (!grp || grp.items.length === 0) return 'none';
-      return grp.hasUnviewed ? 'unviewed' : 'viewed';
-    };
 
     const showBanner = Boolean(homeAnnouncement && homeAnnouncement.id !== bannerDismissedId);
 
@@ -1294,13 +1357,6 @@ export function HomePage({
                 token={token}
                 currentUserId={user.id}
                 currentUserIsOwner={user.isOwner}
-                statusRing={statusRingForUser(post.author.id)}
-                onOpenStatus={(targetUserId) =>
-                  setStatusViewerState((prev) => ({
-                    userId: targetUserId,
-                    nonce: (prev?.nonce ?? 0) + 1,
-                  }))
-                }
                 onLikeUpdated={handleLikeUpdated}
                 onCommentAdded={handleCommentAdded}
                 onCommentMutated={handleCommentMutated}
@@ -1333,10 +1389,17 @@ export function HomePage({
     );
   }
 
-  const viewerGroups = [
+  const overrideGrp = statusViewerState?.overrideGroup ?? null;
+  const baseViewerGroups = [
     ...(myStatusGroup ? [myStatusGroup] : []),
     ...statusGroups,
   ];
+  const viewerGroups = overrideGrp
+    ? [
+        overrideGrp,
+        ...baseViewerGroups.filter((g) => g.user.id !== overrideGrp.user.id),
+      ]
+    : baseViewerGroups;
 
   return (
     <div className="min-h-screen transition-colors bg-[#FFFFFF] dark:bg-[#0B0A0F] text-zinc-900 dark:text-[#F8F8FA]">
@@ -1702,7 +1765,8 @@ export function HomePage({
         token={token}
         onClose={() => setAddStatusOpen(false)}
         onCreated={() => {
-          fetchStatuses();
+          void fetchStatuses();
+          setStatusSyncKey((k) => k + 1);
           showToast('Status shared for 24 hours.');
         }}
       />
@@ -1721,7 +1785,10 @@ export function HomePage({
           onStatusDeleted={handleStatusDeleted}
           onOpenProfile={openUserProfile}
           onReplySentOpenChat={(partner) => void openDirectChat(partner)}
-          onStatusReshared={() => fetchStatuses()}
+          onStatusReshared={() => {
+            void fetchStatuses();
+            setStatusSyncKey((k) => k + 1);
+          }}
           onToast={showToast}
         />
       )}

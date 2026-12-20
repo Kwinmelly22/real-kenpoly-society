@@ -34,6 +34,7 @@ import {
 import type { Post, PostComment, User, UserStatusGroup, UserSummary } from '../types';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
+import { FollowButton, MutualUnfollowMenu, getFollowButtonLabel } from './FollowButton';
 import { TikTokCommentsSheet } from './TikTokCommentsSheet';
 
 export type FypTab = 'foryou' | 'following';
@@ -141,11 +142,16 @@ function TikTokSlide({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [followBusy, setFollowBusy] = useState(false);
+  const [mutualMenuOpen, setMutualMenuOpen] = useState(false);
+  const [followedByOverride, setFollowedByOverride] = useState<boolean | null>(null);
   const [likeBusy, setLikeBusy] = useState(false);
   const [bookmarkBusy, setBookmarkBusy] = useState(false);
   const [photoIndex, setPhotoIndex] = useState(0);
   const [photoDragOffset, setPhotoDragOffset] = useState(0);
   const [justFollowedTick, setJustFollowedTick] = useState(false);
+
+  const isFollowedByAuthor = followedByOverride ?? Boolean(post.isFollowedByAuthor);
+  const authorFollowLabel = getFollowButtonLabel(Boolean(post.isFollowingAuthor), isFollowedByAuthor);
 
   const lastTapRef = useRef<number>(0);
   const singleTapTimerRef = useRef<number | null>(null);
@@ -329,7 +335,11 @@ function TikTokSlide({
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && typeof data.following === 'boolean') {
+        if (typeof data.isFollowedBy === 'boolean') {
+          setFollowedByOverride(data.isFollowedBy);
+        }
         onFollowUpdated(post.author.id, data.following);
+        setMutualMenuOpen(false);
         onShareToast(
           data.following ? `Following @${post.author.nickname}` : `Unfollowed @${post.author.nickname}`,
         );
@@ -690,8 +700,7 @@ function TikTokSlide({
             src={post.author.profilePhoto}
             alt={post.author.fullName}
             size="md"
-            statusRing={statusRing}
-            onClick={handleAvatarTap}
+            onClick={() => onOpenProfile(post.author.id)}
             className="ring-2 ring-white/90"
           />
           {!isSelf && (!post.isFollowingAuthor || justFollowedTick) && (
@@ -905,8 +914,7 @@ function TikTokSlide({
             src={post.author.profilePhoto}
             alt={post.author.fullName}
             size="sm"
-            statusRing={statusRing}
-            onClick={handleAvatarTap}
+            onClick={() => onOpenProfile(post.author.id)}
           />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -923,15 +931,23 @@ function TikTokSlide({
               {!isSelf && (
                 <button
                   type="button"
-                  onClick={() => void handleFollowToggle()}
+                  onClick={() => {
+                    if (post.isFollowingAuthor && isFollowedByAuthor) {
+                      setMutualMenuOpen(true);
+                    } else {
+                      void handleFollowToggle();
+                    }
+                  }}
                   disabled={followBusy}
                   className={`px-2.5 py-0.5 rounded-md text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
-                    post.isFollowingAuthor
-                      ? 'bg-white/20 text-white border border-white/30'
-                      : 'bg-[#7C3AED] hover:bg-[#A855F7] text-white'
+                    authorFollowLabel === 'Mutual'
+                      ? 'bg-[#7C3AED]/45 text-white border border-[#C4B5FD]/70'
+                      : authorFollowLabel === 'Following'
+                        ? 'bg-white/20 text-white border border-white/30'
+                        : 'bg-[#7C3AED] hover:bg-[#A855F7] text-white'
                   }`}
                 >
-                  {post.isFollowingAuthor ? 'Following' : 'Follow'}
+                  {authorFollowLabel}
                 </button>
               )}
             </div>
@@ -1000,6 +1016,14 @@ function TikTokSlide({
           </div>
         </div>
       )}
+
+      <MutualUnfollowMenu
+        open={mutualMenuOpen}
+        nickname={post.author.nickname}
+        busy={followBusy}
+        onCancel={() => setMutualMenuOpen(false)}
+        onConfirmUnfollow={() => void handleFollowToggle()}
+      />
     </article>
   );
 }
@@ -1047,6 +1071,46 @@ export function TikTokFeed({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<UserSummary[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchFollowBusyMap, setSearchFollowBusyMap] = useState<Record<string, boolean>>({});
+  const [searchMutualTarget, setSearchMutualTarget] = useState<UserSummary | null>(null);
+
+  async function handleSearchFollowToggle(target: UserSummary) {
+    if (searchFollowBusyMap[target.id] || target.id === currentUser.id) return;
+    setSearchFollowBusyMap((prev) => ({ ...prev, [target.id]: true }));
+    try {
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(target.id)}/follow`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.following === 'boolean') {
+        setSearchResults((prev) =>
+          prev.map((item) =>
+            item.id === target.id
+              ? {
+                  ...item,
+                  isFollowing: data.following,
+                  isFollowedBy:
+                    typeof data.isFollowedBy === 'boolean'
+                      ? data.isFollowedBy
+                      : item.isFollowedBy,
+                }
+              : item,
+          ),
+        );
+        onFollowUpdated(target.id, data.following);
+        setSearchMutualTarget((curr) => (curr && curr.id === target.id ? null : curr));
+      }
+    } catch {
+      onShareToast('Could not update follow status.');
+    } finally {
+      setSearchFollowBusyMap((prev) => ({ ...prev, [target.id]: false }));
+    }
+  }
 
   const commentsPost = commentsPostId
     ? posts.find((p) => p.id === commentsPostId) ?? null
@@ -1436,7 +1500,6 @@ export function TikTokFeed({
                           src={currentUser.profilePhoto}
                           alt="My Status"
                           size="md"
-                          statusRing={myStatusGroup && myStatusGroup.items.length > 0 ? 'unviewed' : 'none'}
                         />
                         <span className="absolute bottom-0 right-0 w-4 h-4 rounded-full bg-[#7C3AED] border-2 border-white dark:border-[#14121B] text-white flex items-center justify-center">
                           <Plus size={10} strokeWidth={3} />
@@ -1461,7 +1524,6 @@ export function TikTokFeed({
                           src={grp.user.profilePhoto}
                           alt={grp.user.fullName}
                           size="md"
-                          statusRing={grp.hasUnviewed ? 'unviewed' : 'viewed'}
                         />
                         <span className="text-[11px] font-semibold truncate w-full text-center">
                           {grp.user.fullName.split(' ')[0]}
@@ -1477,18 +1539,18 @@ export function TikTokFeed({
               ) : (
                 <div className="divide-y divide-zinc-100 dark:divide-[#262332]">
                   {searchResults.map((u) => {
-                    const ring = getStatusRing(u.id);
+                    const isSelf = u.id === currentUser.id;
+                    const isFollowing = Boolean(u.isFollowing);
+                    const isFollowedBy = Boolean(u.isFollowedBy);
                     return (
                       <div key={u.id} className="flex items-center gap-3 py-2.5">
                         <Avatar
                           src={u.profilePhoto}
                           alt={u.fullName}
                           size="md"
-                          statusRing={ring}
                           onClick={() => {
                             setSearchOpen(false);
-                            if (ring !== 'none') onOpenStatus(u.id);
-                            else onOpenProfile(u.id);
+                            onOpenProfile(u.id);
                           }}
                         />
                         <button
@@ -1509,6 +1571,21 @@ export function TikTokFeed({
                             {u.department} - {u.level}
                           </p>
                         </button>
+                        {!isSelf && (
+                          <FollowButton
+                            compact
+                            isFollowing={isFollowing}
+                            isFollowedBy={isFollowedBy}
+                            busy={Boolean(searchFollowBusyMap[u.id])}
+                            onClick={() => {
+                              if (isFollowing && isFollowedBy) {
+                                setSearchMutualTarget(u);
+                              } else {
+                                void handleSearchFollowToggle(u);
+                              }
+                            }}
+                          />
+                        )}
                       </div>
                     );
                   })}
@@ -1518,6 +1595,16 @@ export function TikTokFeed({
           </div>
         </div>
       )}
+
+      <MutualUnfollowMenu
+        open={Boolean(searchMutualTarget)}
+        nickname={searchMutualTarget?.nickname || ''}
+        busy={Boolean(searchMutualTarget && searchFollowBusyMap[searchMutualTarget.id])}
+        onCancel={() => setSearchMutualTarget(null)}
+        onConfirmUnfollow={() => {
+          if (searchMutualTarget) void handleSearchFollowToggle(searchMutualTarget);
+        }}
+      />
     </div>
   );
 }

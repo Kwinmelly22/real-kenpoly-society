@@ -181,6 +181,8 @@ export function formatBoostEndsLabel(expiresAt: number | null, now = Date.now())
   return `Boost ends in ${days} days`;
 }
 
+export const PROFILE_COVERS_KEY = '__meta_profile_covers_v1';
+
 export const BORI_MAP_BOUNDS = {
   south: 4.645,
   west: 7.328,

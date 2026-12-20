@@ -46,9 +46,9 @@ export function Avatar({
 
   const ringClass =
     statusRing === 'unviewed'
-      ? 'border-[3px] border-[#A855F7] p-[2px] rounded-full'
+      ? 'bg-gradient-to-tr from-[#6D28D9] via-[#A855F7] to-[#E9D5FF] p-[3px] rounded-full shadow-xs'
       : statusRing === 'viewed'
-        ? 'border-[3px] border-[#9CA3AF] p-[2px] rounded-full'
+        ? 'bg-[#9CA3AF] p-[3px] rounded-full'
         : '';
 
   const circle =
@@ -74,7 +74,9 @@ export function Avatar({
   const ringed =
     statusRing !== 'none' ? (
       <span className={`inline-flex items-center justify-center shrink-0 ${ringClass}`}>
-        {circle}
+        <span className="inline-flex items-center justify-center rounded-full bg-white dark:bg-[#0B0A0F] p-[2px]">
+          {circle}
+        </span>
       </span>
     ) : (
       circle

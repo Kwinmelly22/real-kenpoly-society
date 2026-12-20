@@ -56,11 +56,7 @@ export function StatusBar({
                 }
               }}
               aria-label={hasMyStatus ? 'View your status' : 'Add your status'}
-              className={`w-[64px] h-[64px] rounded-full p-[2px] flex items-center justify-center transition-transform active:scale-95 cursor-pointer ${
-                hasMyStatus
-                  ? 'border-[3px] border-[#A855F7]'
-                  : 'border-[3px] border-zinc-300 dark:border-[#2A2A30]'
-              }`}
+              className="w-[64px] h-[64px] rounded-full p-[2px] flex items-center justify-center transition-transform active:scale-95 cursor-pointer border-2 border-zinc-200 dark:border-[#2A2A30]"
             >
               <div className="w-full h-full rounded-full overflow-hidden flex items-center justify-center">
                 <Avatar
@@ -107,10 +103,10 @@ export function StatusBar({
               className="flex flex-col items-center gap-1.5 shrink-0 w-[70px] cursor-pointer group focus:outline-none"
             >
               <div
-                className={`w-[64px] h-[64px] rounded-full p-[2px] flex items-center justify-center transition-transform group-active:scale-95 ${
+                className={`w-[64px] h-[64px] rounded-full p-[2px] flex items-center justify-center transition-transform group-active:scale-95 border-2 ${
                   isUnviewed
-                    ? 'border-[3px] border-[#A855F7]'
-                    : 'border-[3px] border-[#9CA3AF]'
+                    ? 'border-zinc-300 dark:border-zinc-500'
+                    : 'border-zinc-200 dark:border-[#2A2A30]'
                 }`}
               >
                 <div className="w-full h-full rounded-full overflow-hidden flex items-center justify-center">

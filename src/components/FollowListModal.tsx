@@ -3,27 +3,34 @@ import { RefreshCw, X } from 'lucide-react';
 import type { UserSummary } from '../types';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import { Avatar } from './Avatar';
+import { FollowButton, MutualUnfollowMenu } from './FollowButton';
 
 interface FollowListModalProps {
   mode: 'followers' | 'following' | null;
   userId: string;
+  currentUserId: string;
   token: string;
   onClose: () => void;
   onOpenProfile: (userId: string) => void;
+  onMyFollowingCountChange?: (nextCount: number) => void;
 }
 
 export function FollowListModal({
   mode,
   userId,
+  currentUserId,
   token,
   onClose,
   onOpenProfile,
+  onMyFollowingCountChange,
 }: FollowListModalProps) {
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState('');
+  const [busyMap, setBusyMap] = useState<Record<string, boolean>>({});
+  const [mutualTarget, setMutualTarget] = useState<UserSummary | null>(null);
 
   const loadList = useCallback(
     async (offset = 0) => {
@@ -71,12 +78,55 @@ export function FollowListModal({
       setUsers([]);
       setHasMore(false);
       setError('');
+      setBusyMap({});
+      setMutualTarget(null);
       return;
     }
     setUsers([]);
     setHasMore(false);
+    setMutualTarget(null);
     void loadList(0);
   }, [mode, loadList]);
+
+  async function toggleFollowUser(target: UserSummary) {
+    if (busyMap[target.id] || target.id === currentUserId) return;
+    setBusyMap((prev) => ({ ...prev, [target.id]: true }));
+    try {
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(target.id)}/follow`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.following === 'boolean') {
+        setUsers((prev) =>
+          prev.map((item) =>
+            item.id === target.id
+              ? {
+                  ...item,
+                  isFollowing: data.following,
+                  isFollowedBy:
+                    typeof data.isFollowedBy === 'boolean'
+                      ? data.isFollowedBy
+                      : item.isFollowedBy,
+                }
+              : item,
+          ),
+        );
+        if (typeof data.myFollowingCount === 'number' && onMyFollowingCountChange) {
+          onMyFollowingCountChange(data.myFollowingCount);
+        }
+        setMutualTarget((curr) => (curr && curr.id === target.id ? null : curr));
+      }
+    } catch {
+      // Keep previous state on network error
+    } finally {
+      setBusyMap((prev) => ({ ...prev, [target.id]: false }));
+    }
+  }
 
   if (!mode) return null;
 
@@ -133,40 +183,60 @@ export function FollowListModal({
             </p>
           ) : (
             <>
-              {users.map((u) => (
-                <div
-                  key={u.id}
-                  className="flex items-center gap-3 p-2.5 rounded-2xl hover:bg-[#FAF8FF] dark:hover:bg-[#1F192E] transition-colors"
-                >
-                  <Avatar
-                    src={u.profilePhoto}
-                    alt={u.fullName}
-                    size="md"
-                    onClick={() => {
-                      onClose();
-                      onOpenProfile(u.id);
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenProfile(u.id);
-                    }}
-                    className="flex-1 min-w-0 text-left cursor-pointer"
+              {users.map((u) => {
+                const isSelf = u.id === currentUserId;
+                const isFollowing = Boolean(u.isFollowing);
+                const isFollowedBy = Boolean(u.isFollowedBy);
+                return (
+                  <div
+                    key={u.id}
+                    className="flex items-center gap-3 p-2.5 rounded-2xl hover:bg-[#FAF8FF] dark:hover:bg-[#1F192E] transition-colors"
                   >
-                    <p className="text-sm font-bold text-[#111111] dark:text-white truncate">
-                      {u.fullName}
-                    </p>
-                    <p className="text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] truncate">
-                      @{u.nickname}
-                    </p>
-                    <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
-                      {u.department} - {u.level}
-                    </p>
-                  </button>
-                </div>
-              ))}
+                    <Avatar
+                      src={u.profilePhoto}
+                      alt={u.fullName}
+                      size="md"
+                      onClick={() => {
+                        onClose();
+                        onOpenProfile(u.id);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenProfile(u.id);
+                      }}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <p className="text-sm font-bold text-[#111111] dark:text-white truncate">
+                        {u.fullName}
+                      </p>
+                      <p className="text-xs font-medium text-[#6D28D9] dark:text-[#C4B5FD] truncate">
+                        @{u.nickname}
+                      </p>
+                      <p className="text-xs text-[#4B4458] dark:text-[#B8AECB] truncate">
+                        {u.department} - {u.level}
+                      </p>
+                    </button>
+                    {!isSelf && (
+                      <FollowButton
+                        compact
+                        isFollowing={isFollowing}
+                        isFollowedBy={isFollowedBy}
+                        busy={Boolean(busyMap[u.id])}
+                        onClick={() => {
+                          if (isFollowing && isFollowedBy) {
+                            setMutualTarget(u);
+                          } else {
+                            void toggleFollowUser(u);
+                          }
+                        }}
+                      />
+                    )}
+                  </div>
+                );
+              })}
               {hasMore && (
                 <div className="pt-2 flex justify-center">
                   <button
@@ -183,6 +253,16 @@ export function FollowListModal({
           )}
         </div>
       </div>
+
+      <MutualUnfollowMenu
+        open={Boolean(mutualTarget)}
+        nickname={mutualTarget?.nickname || ''}
+        busy={Boolean(mutualTarget && busyMap[mutualTarget.id])}
+        onCancel={() => setMutualTarget(null)}
+        onConfirmUnfollow={() => {
+          if (mutualTarget) void toggleFollowUser(mutualTarget);
+        }}
+      />
     </div>
   );
 }

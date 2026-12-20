@@ -944,11 +944,18 @@ export async function handleMessagingRoutes(
       typeof json.replyToMessageId === 'string' && json.replyToMessageId.trim()
         ? json.replyToMessageId.trim()
         : null;
-    const rawStatusReply = json.statusReply;
+    let parsedRawStatusReply: unknown = json.statusReply;
+    if (typeof parsedRawStatusReply === 'string' && parsedRawStatusReply.trim()) {
+      try {
+        parsedRawStatusReply = JSON.parse(parsedRawStatusReply);
+      } catch {
+        parsedRawStatusReply = null;
+      }
+    }
     let statusReply: StatusReplyPreview | null = null;
-    if (rawStatusReply && typeof rawStatusReply === 'object') {
-      const sr = rawStatusReply as Record<string, unknown>;
-      if (typeof sr.statusId === 'string' && typeof sr.mediaUrl === 'string' && sr.mediaUrl.trim()) {
+    if (parsedRawStatusReply && typeof parsedRawStatusReply === 'object') {
+      const sr = parsedRawStatusReply as Record<string, unknown>;
+      if (typeof sr.statusId === 'string' && sr.statusId.trim()) {
         const replyKind: StatusReplyPreview['replyKind'] =
           sr.replyKind === 'emoji' || sr.replyKind === 'sticker' || sr.replyKind === 'photo'
             ? sr.replyKind
@@ -961,7 +968,7 @@ export async function handleMessagingRoutes(
               ? sr.statusAuthorName.trim()
               : 'Status',
           mediaType: sr.mediaType === 'video' ? 'video' : 'photo',
-          mediaUrl: sr.mediaUrl.trim(),
+          mediaUrl: typeof sr.mediaUrl === 'string' ? sr.mediaUrl.trim() : '',
           caption: typeof sr.caption === 'string' ? sr.caption.slice(0, 200) : '',
           statusCreatedAt: Number(sr.statusCreatedAt) || Date.now(),
           replyKind,

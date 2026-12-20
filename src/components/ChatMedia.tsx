@@ -199,6 +199,7 @@ interface PendingAttachment {
 interface ChatComposerProps {
   placeholder: string;
   disabled?: boolean;
+  onTypingChange?: (isTyping: boolean) => void;
   onSendText: (text: string) => Promise<void> | void;
   onSendMedia: (params: {
     type: 'voice' | 'photo' | 'video';
@@ -215,6 +216,7 @@ const DEFAULT_RECORDING_BARS = [25, 45, 32, 60, 48, 72, 38, 56, 42, 64, 34, 52, 
 export function ChatComposer({
   placeholder,
   disabled = false,
+  onTypingChange,
   onSendText,
   onSendMedia,
 }: ChatComposerProps) {
@@ -246,6 +248,45 @@ export function ChatComposer({
   const cancelRecordingRef = useRef(false);
   const pendingUrlsRef = useRef<string[]>([]);
   const sendingTextRef = useRef(false);
+  const typingStopTimerRef = useRef<number | null>(null);
+  const lastTypingEmitRef = useRef<number>(0);
+  const isTypingEmittedRef = useRef(false);
+  const onTypingChangeRef = useRef(onTypingChange);
+  onTypingChangeRef.current = onTypingChange;
+
+  const stopTypingSignal = () => {
+    if (typingStopTimerRef.current !== null) {
+      window.clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    if (isTypingEmittedRef.current) {
+      isTypingEmittedRef.current = false;
+      lastTypingEmitRef.current = 0;
+      onTypingChangeRef.current?.(false);
+    }
+  };
+
+  const notifyTypingActivity = (nextValue: string) => {
+    if (!nextValue.trim() || disabled) {
+      stopTypingSignal();
+      return;
+    }
+    const now = Date.now();
+    if (!isTypingEmittedRef.current || now - lastTypingEmitRef.current >= 1200) {
+      isTypingEmittedRef.current = true;
+      lastTypingEmitRef.current = now;
+      onTypingChangeRef.current?.(true);
+    }
+    if (typingStopTimerRef.current !== null) {
+      window.clearTimeout(typingStopTimerRef.current);
+    }
+    typingStopTimerRef.current = window.setTimeout(() => {
+      typingStopTimerRef.current = null;
+      isTypingEmittedRef.current = false;
+      lastTypingEmitRef.current = 0;
+      onTypingChangeRef.current?.(false);
+    }, 3000);
+  };
 
   useEffect(() => {
     pendingUrlsRef.current = pendingMedia?.previewUrls ?? [];
@@ -282,6 +323,14 @@ export function ChatComposer({
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
       pendingUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      if (typingStopTimerRef.current !== null) {
+        window.clearTimeout(typingStopTimerRef.current);
+        typingStopTimerRef.current = null;
+      }
+      if (isTypingEmittedRef.current) {
+        isTypingEmittedRef.current = false;
+        onTypingChangeRef.current?.(false);
+      }
     };
   }, []);
 
@@ -575,6 +624,7 @@ export function ChatComposer({
     setMediaError('');
     setPermissionDenied(false);
     setDraft('');
+    stopTypingSignal();
     try {
       await onSendText(trimmed);
     } finally {
@@ -841,7 +891,11 @@ export function ChatComposer({
             type="text"
             maxLength={1000}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDraft(next);
+              notifyTypingActivity(next);
+            }}
             placeholder={placeholder}
             disabled={disabled || busyMedia}
             className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#1B1529] px-3.5 py-2 text-base text-[#111111] dark:text-white placeholder:text-[#8E7FA8] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]"

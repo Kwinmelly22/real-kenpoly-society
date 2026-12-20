@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import { Camera, Check, RefreshCw, User as UserIcon, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent, type TouchEvent as ReactTouchEvent } from 'react';
+import { Camera, Check, RefreshCw, RotateCcw, User as UserIcon, X, ZoomIn, ZoomOut } from 'lucide-react';
 import type { User } from '../types';
 import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from '../utils/network';
 import {
@@ -39,11 +39,31 @@ export function PhotoViewerModal({
   const [uploadStage, setUploadStage] = useState<ProfilePhotoStage | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadedPhotoUrl, setUploadedPhotoUrl] = useState<string | null>(null);
+  const [zoomScale, setZoomScale] = useState(1);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const selectionVersionRef = useRef(0);
   const savingRef = useRef(false);
   const mountedRef = useRef(true);
+  const pinchStateRef = useRef<{
+    initialDistance: number;
+    initialScale: number;
+    panStartX: number;
+    panStartY: number;
+    originX: number;
+    originY: number;
+    mode: 'none' | 'pinch' | 'pan';
+  }>({
+    initialDistance: 0,
+    initialScale: 1,
+    panStartX: 0,
+    panStartY: 0,
+    originX: 0,
+    originY: 0,
+    mode: 'none',
+  });
+  const lastTapRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -62,6 +82,8 @@ export function PhotoViewerModal({
     setUploadStage(null);
     setUploadProgress(null);
     setUploadedPhotoUrl(null);
+    setZoomScale(1);
+    setPanOffset({ x: 0, y: 0 });
     setPreviewUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return null;
@@ -78,6 +100,85 @@ export function PhotoViewerModal({
 
   const isOwnerOfPhoto = target.id === currentUserId;
   const activePhotoSrc = previewUrl || target.profilePhoto;
+
+  const getTouchDistance = (t1: { clientX: number; clientY: number }, t2: { clientX: number; clientY: number }) =>
+    Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+  const handleTouchStart = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      pinchStateRef.current = {
+        ...pinchStateRef.current,
+        mode: 'pinch',
+        initialDistance: getTouchDistance(e.touches[0], e.touches[1]),
+        initialScale: zoomScale,
+      };
+      return;
+    }
+    if (e.touches.length === 1) {
+      const now = Date.now();
+      if (now - lastTapRef.current < 280) {
+        lastTapRef.current = 0;
+        if (zoomScale > 1.05) {
+          setZoomScale(1);
+          setPanOffset({ x: 0, y: 0 });
+        } else {
+          setZoomScale(2.2);
+          setPanOffset({ x: 0, y: 0 });
+        }
+        return;
+      }
+      lastTapRef.current = now;
+      if (zoomScale > 1.02) {
+        pinchStateRef.current = {
+          ...pinchStateRef.current,
+          mode: 'pan',
+          panStartX: e.touches[0].clientX,
+          panStartY: e.touches[0].clientY,
+          originX: panOffset.x,
+          originY: panOffset.y,
+        };
+      }
+    }
+  };
+
+  const handleTouchMove = (e: ReactTouchEvent<HTMLDivElement>) => {
+    const st = pinchStateRef.current;
+    if (st.mode === 'pinch' && e.touches.length === 2 && st.initialDistance > 0) {
+      const dist = getTouchDistance(e.touches[0], e.touches[1]);
+      const nextScale = Math.min(4, Math.max(1, st.initialScale * (dist / st.initialDistance)));
+      setZoomScale(nextScale);
+      if (nextScale <= 1.02) {
+        setPanOffset({ x: 0, y: 0 });
+      }
+      return;
+    }
+    if (st.mode === 'pan' && e.touches.length === 1 && zoomScale > 1.02) {
+      const dx = e.touches[0].clientX - st.panStartX;
+      const dy = e.touches[0].clientY - st.panStartY;
+      const maxOffset = Math.min(260, (zoomScale - 1) * 180);
+      setPanOffset({
+        x: Math.max(-maxOffset, Math.min(maxOffset, st.originX + dx)),
+        y: Math.max(-maxOffset, Math.min(maxOffset, st.originY + dy)),
+      });
+    }
+  };
+
+  const handleTouchEnd = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length < 2 && pinchStateRef.current.mode === 'pinch') {
+      pinchStateRef.current.mode = 'none';
+      if (zoomScale <= 1.04) {
+        setZoomScale(1);
+        setPanOffset({ x: 0, y: 0 });
+      }
+    } else if (e.touches.length === 0) {
+      pinchStateRef.current.mode = 'none';
+    }
+  };
+
+  const resetZoom = () => {
+    setZoomScale(1);
+    setPanOffset({ x: 0, y: 0 });
+  };
 
   function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const pickVersion = ++selectionVersionRef.current;
@@ -211,12 +312,19 @@ export function PhotoViewerModal({
         </button>
       </div>
 
-      {/* Zoomed Full Photo */}
-      <div className="flex-1 flex flex-col items-center justify-center my-4 max-w-2xl w-full mx-auto">
+      {/* Zoomed Full Photo with Mobile Pinch-to-Zoom */}
+      <div
+        className="flex-1 flex flex-col items-center justify-center my-4 max-w-2xl w-full mx-auto overflow-hidden touch-none"
+        onTouchStart={activePhotoSrc && !previewBroken ? handleTouchStart : undefined}
+        onTouchMove={activePhotoSrc && !previewBroken ? handleTouchMove : undefined}
+        onTouchEnd={activePhotoSrc && !previewBroken ? handleTouchEnd : undefined}
+        onTouchCancel={activePhotoSrc && !previewBroken ? handleTouchEnd : undefined}
+      >
         {activePhotoSrc && !previewBroken ? (
           <img
             src={activePhotoSrc}
             alt={target.fullName}
+            draggable={false}
             referrerPolicy="no-referrer"
             onError={() => {
               if (!previewUrl) return;
@@ -239,7 +347,10 @@ export function PhotoViewerModal({
                 });
               }
             }}
-            className="max-w-full max-h-[64vh] w-auto h-auto rounded-2xl object-contain border border-white/20 shadow-2xl bg-[#161221]"
+            style={{
+              transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) scale(${zoomScale})`,
+            }}
+            className="max-w-full max-h-[64vh] w-auto h-auto rounded-2xl object-contain border border-white/20 shadow-2xl bg-[#161221] select-none transition-transform duration-75 will-change-transform"
           />
         ) : (
           <div className="w-72 h-72 sm:w-80 sm:h-80 rounded-full bg-[#2E1065] border-2 border-[#6D28D9] text-[#EDE9FE] flex flex-col items-center justify-center gap-3 shadow-2xl px-6 text-center">
@@ -249,6 +360,44 @@ export function PhotoViewerModal({
                 ? `${selectedFile.name || 'Photo'} selected — tap Save Photo to upload`
                 : 'No profile photo uploaded'}
             </span>
+          </div>
+        )}
+
+        {activePhotoSrc && !previewBroken && (
+          <div className="mt-3 flex items-center gap-1.5 rounded-full bg-white/10 backdrop-blur-xs px-2 py-1">
+            <button
+              type="button"
+              onClick={() => {
+                const next = Math.max(1, Number((zoomScale - 0.5).toFixed(2)));
+                setZoomScale(next);
+                if (next <= 1.02) setPanOffset({ x: 0, y: 0 });
+              }}
+              aria-label="Zoom out"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-white hover:bg-white/20 cursor-pointer"
+            >
+              <ZoomOut size={16} />
+            </button>
+            <span className="text-[11px] font-bold text-white/90 tabular-nums min-w-[36px] text-center">
+              {Math.round(zoomScale * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={() => setZoomScale((z) => Math.min(4, Number((z + 0.5).toFixed(2))))}
+              aria-label="Zoom in"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-white hover:bg-white/20 cursor-pointer"
+            >
+              <ZoomIn size={16} />
+            </button>
+            {zoomScale > 1.02 && (
+              <button
+                type="button"
+                onClick={resetZoom}
+                aria-label="Reset zoom"
+                className="w-8 h-8 rounded-full flex items-center justify-center text-white hover:bg-white/20 cursor-pointer"
+              >
+                <RotateCcw size={15} />
+              </button>
+            )}
           </div>
         )}
 

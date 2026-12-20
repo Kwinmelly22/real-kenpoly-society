@@ -42,8 +42,6 @@ interface PostCardProps {
   token: string;
   currentUserId: string;
   currentUserIsOwner: boolean;
-  statusRing?: 'none' | 'unviewed' | 'viewed';
-  onOpenStatus?: (userId: string) => void;
   onLikeUpdated: (postId: string, liked: boolean, likesCount: number) => void;
   onCommentAdded: (postId: string, comment: PostComment, commentsCount: number) => void;
   onCommentMutated?: (postId: string, comments: PostComment[], commentsCount: number) => void;
@@ -62,8 +60,6 @@ export function PostCard({
   token,
   currentUserId,
   currentUserIsOwner,
-  statusRing = 'none',
-  onOpenStatus,
   onLikeUpdated,
   onCommentAdded,
   onCommentMutated,
@@ -924,14 +920,7 @@ export function PostCard({
             src={post.author.profilePhoto}
             alt={post.author.fullName}
             size="md"
-            statusRing={statusRing}
-            onClick={() => {
-              if (statusRing !== 'none' && onOpenStatus) {
-                onOpenStatus(post.author.id);
-              } else {
-                onOpenProfile(post.author.id);
-              }
-            }}
+            onClick={() => onOpenProfile(post.author.id)}
           />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">

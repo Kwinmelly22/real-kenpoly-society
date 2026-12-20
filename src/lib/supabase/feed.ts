@@ -38,6 +38,7 @@ import {
   setMetaStoreJson,
   validatePostMediaSelection,
   validateVideoDurationInput,
+  type RawProfileRow,
 } from './helpers';
 
 const STATUS_TTL_MS = 24 * 60 * 60 * 1000;
@@ -102,6 +103,7 @@ export async function hydratePostsList(
     { data: likesRows },
     { data: commentRows },
     { data: followRows },
+    { data: followedByRows },
     flagsStore,
     socialMeta,
     commentExtras,
@@ -120,6 +122,13 @@ export async function hydratePostsList(
           .eq('follower_id', currentUserId)
           .in('following_id', uniqueAuthorIds)
       : Promise.resolve({ data: [] as Array<{ following_id: string }> }),
+    uniqueAuthorIds.length > 0
+      ? supabase
+          .from('follows')
+          .select('follower_id')
+          .eq('following_id', currentUserId)
+          .in('follower_id', uniqueAuthorIds)
+      : Promise.resolve({ data: [] as Array<{ follower_id: string }> }),
     getPostFlagsStore(),
     getPostSocialMetaStore(),
     getMetaStoreJson<Record<string, CommentExtraMeta>>(COMMENT_EXTRAS_KEY, {}),
@@ -130,6 +139,12 @@ export async function hydratePostsList(
   if (Array.isArray(followRows)) {
     for (const f of followRows as Array<{ following_id: string }>) {
       if (f.following_id) followingAuthorSet.add(String(f.following_id));
+    }
+  }
+  const followedByAuthorSet = new Set<string>();
+  if (Array.isArray(followedByRows)) {
+    for (const f of followedByRows as Array<{ follower_id: string }>) {
+      if (f.follower_id) followedByAuthorSet.add(String(f.follower_id));
     }
   }
 
@@ -239,12 +254,107 @@ export async function hydratePostsList(
       bookmarksCount: bookmarkers.length,
       bookmarkedByMe: bookmarkers.includes(currentUserId),
       isFollowingAuthor: followingAuthorSet.has(uId),
+      isFollowedByAuthor: followedByAuthorSet.has(uId),
       comments: postComments,
       author: authorSummary,
     });
   }
 
   return out;
+}
+
+export async function fetchActiveStatusGroupForUser(
+  targetUserId: string,
+  currentUserId: string,
+  targetProfile?: RawProfileRow | null,
+): Promise<UserStatusGroup | null> {
+  const now = Date.now();
+  const { data: statusRows } = await supabase
+    .from('statuses')
+    .select('*')
+    .eq('user_id', targetUserId)
+    .gt('expires_at', now)
+    .order('created_at', { ascending: true })
+    .limit(100);
+
+  const rows = Array.isArray(statusRows)
+    ? (statusRows as Array<Record<string, unknown>>).filter(
+        (r) => Number(r.expires_at) > now,
+      )
+    : [];
+
+  if (rows.length === 0) return null;
+
+  const statusIds = rows.map((r) => String(r.id));
+  const [resolvedProfile, { data: viewsRows }, statusSocialMeta] = await Promise.all([
+    targetProfile
+      ? Promise.resolve(targetProfile)
+      : fetchProfilesMap([targetUserId]).then((m) => m.get(targetUserId) ?? null),
+    supabase.from('status_views').select('status_id, viewer_id').in('status_id', statusIds),
+    getMetaStoreJson<{
+      likes?: Record<string, string[]>;
+      reshared?: Record<string, { fromName: string }>;
+      textStatusIds?: Record<string, boolean>;
+    }>('__meta_status_social_v1', {}),
+  ]);
+
+  if (!resolvedProfile) return null;
+
+  const viewsCountMap = new Map<string, number>();
+  const viewedByMeSet = new Set<string>();
+  if (Array.isArray(viewsRows)) {
+    for (const v of viewsRows as Array<{ status_id: string; viewer_id: string }>) {
+      if (v.viewer_id !== targetUserId) {
+        viewsCountMap.set(v.status_id, (viewsCountMap.get(v.status_id) || 0) + 1);
+      }
+      if (v.viewer_id === currentUserId) viewedByMeSet.add(v.status_id);
+    }
+  }
+
+  const likesMap =
+    statusSocialMeta.likes && typeof statusSocialMeta.likes === 'object'
+      ? statusSocialMeta.likes
+      : {};
+  const resharedMap =
+    statusSocialMeta.reshared && typeof statusSocialMeta.reshared === 'object'
+      ? statusSocialMeta.reshared
+      : {};
+  const textStatusIdsMap =
+    statusSocialMeta.textStatusIds && typeof statusSocialMeta.textStatusIds === 'object'
+      ? statusSocialMeta.textStatusIds
+      : {};
+
+  const isMine = targetUserId === currentUserId;
+  const items = rows.map((r) => {
+    const stId = String(r.id);
+    const viewedByMe = isMine ? true : viewedByMeSet.has(stId);
+    const likers = Array.isArray(likesMap[stId]) ? likesMap[stId] : [];
+    const resharedInfo = resharedMap[stId] || null;
+    return {
+      id: stId,
+      userId: targetUserId,
+      mediaType: (r.media_type === 'video' ? 'video' : 'photo') as 'photo' | 'video',
+      mediaUrl: String(r.media_url),
+      caption: String(r.caption || ''),
+      isTextStatus: Boolean(textStatusIdsMap[stId]),
+      createdAt: Number(r.created_at),
+      expiresAt: Number(r.expires_at),
+      viewedByMe,
+      viewsCount: viewsCountMap.get(stId) || 0,
+      isReshared: Boolean(resharedInfo),
+      resharedFromName: resharedInfo?.fromName ?? null,
+      likedByMe: likers.includes(currentUserId),
+      likesCount: likers.length,
+    };
+  });
+
+  const latestCreatedAt = items.reduce((max, it) => (it.createdAt > max ? it.createdAt : max), 0);
+  return {
+    user: formatUserSummary(resolvedProfile),
+    items,
+    hasUnviewed: items.some((it) => !it.viewedByMe),
+    latestCreatedAt,
+  };
 }
 
 export async function handleFeedRoutes(
@@ -1214,13 +1324,13 @@ export async function handleFeedRoutes(
       .from('statuses')
       .select('*')
       .gt('expires_at', now)
-      .order('created_at', { ascending: true })
+      .order('created_at', { ascending: false })
       .limit(300);
 
     const rows = Array.isArray(statusRows)
-      ? (statusRows as Array<Record<string, unknown>>).filter(
-          (r) => !blockedSet.has(String(r.user_id)),
-        )
+      ? (statusRows as Array<Record<string, unknown>>)
+          .filter((r) => !blockedSet.has(String(r.user_id)) && Number(r.expires_at) > now)
+          .reverse()
       : [];
 
     if (rows.length === 0) {
@@ -1317,6 +1427,21 @@ export async function handleFeedRoutes(
     });
 
     return jsonResponse({ myGroup, groups });
+  }
+
+  const userStatusMatch = path.match(/^\/api\/statuses\/user\/([^/]+)$/);
+  if (userStatusMatch && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const targetUserId = decodeURIComponent(userStatusMatch[1]);
+    if (targetUserId !== auth.user.id && (await isBlockedEitherWay(auth.user.id, targetUserId))) {
+      return jsonResponse({ statusGroup: null, hasActiveStatus: false });
+    }
+    const statusGroup = await fetchActiveStatusGroupForUser(targetUserId, auth.user.id);
+    return jsonResponse({
+      statusGroup,
+      hasActiveStatus: Boolean(statusGroup && statusGroup.items.length > 0),
+    });
   }
 
   if (path === '/api/statuses' && method === 'POST') {
