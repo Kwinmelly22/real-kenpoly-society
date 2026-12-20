@@ -14,6 +14,12 @@ interface PostDetailPageProps {
   onOpenProfile: (userId: string) => void;
   onPostUpdated?: (updatedPost: Post) => void;
   onPostDeleted?: (postId: string) => void;
+  onRepostUpdated?: (
+    postId: string,
+    reposted: boolean,
+    repostsCount: number,
+    repostedAt: number | null,
+  ) => void;
   onShareToast: (msg: string) => void;
 }
 
@@ -26,6 +32,7 @@ export function PostDetailPage({
   onOpenProfile,
   onPostUpdated,
   onPostDeleted,
+  onRepostUpdated,
   onShareToast,
 }: PostDetailPageProps) {
   const [post, setPost] = useState<Post | null>(null);
@@ -81,6 +88,35 @@ export function PostDetailPage({
   function handleCommentMutated(_pid: string, comments: PostComment[], commentsCount: number) {
     setPost((prev) => (prev ? { ...prev, comments, commentsCount } : null));
     updateCachedPostInFeed(currentUserId, _pid, (p) => ({ ...p, comments, commentsCount }));
+  }
+
+  function handleShareUpdated(_pid: string, sharesCount: number) {
+    setPost((prev) => (prev ? { ...prev, sharesCount } : null));
+    updateCachedPostInFeed(currentUserId, _pid, (p) => ({ ...p, sharesCount }));
+  }
+
+  function handleRepostUpdated(
+    pid: string,
+    reposted: boolean,
+    repostsCount: number,
+    repostedAt: number | null,
+  ) {
+    setPost((prev) => (prev ? { ...prev, repostedByMe: reposted, repostsCount } : null));
+    updateCachedPostInFeed(currentUserId, pid, (p) => ({
+      ...p,
+      repostedByMe: reposted,
+      repostsCount,
+    }));
+    onRepostUpdated?.(pid, reposted, repostsCount, repostedAt);
+  }
+
+  function handleBookmarkUpdated(_pid: string, bookmarked: boolean, bookmarksCount: number) {
+    setPost((prev) => (prev ? { ...prev, bookmarkedByMe: bookmarked, bookmarksCount } : null));
+    updateCachedPostInFeed(currentUserId, _pid, (p) => ({
+      ...p,
+      bookmarkedByMe: bookmarked,
+      bookmarksCount,
+    }));
   }
 
   function handlePostUpdated(updatedPost: Post) {
@@ -157,6 +193,9 @@ export function PostDetailPage({
           onLikeUpdated={handleLikeUpdated}
           onCommentAdded={handleCommentAdded}
           onCommentMutated={handleCommentMutated}
+          onShareUpdated={handleShareUpdated}
+          onRepostUpdated={handleRepostUpdated}
+          onBookmarkUpdated={handleBookmarkUpdated}
           onPostUpdated={handlePostUpdated}
           onPostDeleted={handlePostDeleted}
           onRequestEdit={(p) => setEditingPost(p)}

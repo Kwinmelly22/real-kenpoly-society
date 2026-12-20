@@ -60,9 +60,16 @@ interface CommentExtraMeta {
 
 const POST_SOCIAL_META_KEY = '__meta_post_fyp_social_v1';
 
+interface PostRepostEntryMeta {
+  userId: string;
+  repostedAt: number;
+}
+
 interface PostSocialMetaStore {
   sharesByPostId: Record<string, number>;
   bookmarksByPostId: Record<string, string[]>;
+  bookmarkTimestampsByUser?: Record<string, Record<string, number>>;
+  repostsByPostId?: Record<string, PostRepostEntryMeta[]>;
 }
 
 async function getPostFlagsStore(): Promise<PostFlagsStore> {
@@ -83,6 +90,14 @@ async function getPostSocialMetaStore(): Promise<PostSocialMetaStore> {
     bookmarksByPostId:
       raw.bookmarksByPostId && typeof raw.bookmarksByPostId === 'object'
         ? raw.bookmarksByPostId
+        : {},
+    bookmarkTimestampsByUser:
+      raw.bookmarkTimestampsByUser && typeof raw.bookmarkTimestampsByUser === 'object'
+        ? raw.bookmarkTimestampsByUser
+        : {},
+    repostsByPostId:
+      raw.repostsByPostId && typeof raw.repostsByPostId === 'object'
+        ? raw.repostsByPostId
         : {},
   };
 }
@@ -230,6 +245,12 @@ export async function hydratePostsList(
     const bookmarkers = Array.isArray(socialMeta.bookmarksByPostId[postId])
       ? socialMeta.bookmarksByPostId[postId]
       : [];
+    const repostList = Array.isArray(socialMeta.repostsByPostId?.[postId])
+      ? socialMeta.repostsByPostId[postId].filter(
+          (r): r is PostRepostEntryMeta =>
+            Boolean(r && typeof r.userId === 'string' && typeof r.repostedAt === 'number'),
+        )
+      : [];
     const sharesCount =
       typeof socialMeta.sharesByPostId[postId] === 'number'
         ? Math.max(0, Math.floor(socialMeta.sharesByPostId[postId]))
@@ -251,6 +272,8 @@ export async function hydratePostsList(
       likedByMe: likedByMeSet.has(postId),
       commentsCount: postComments.length,
       sharesCount,
+      repostsCount: repostList.length,
+      repostedByMe: repostList.some((r) => r.userId === currentUserId),
       bookmarksCount: bookmarkers.length,
       bookmarkedByMe: bookmarkers.includes(currentUserId),
       isFollowingAuthor: followingAuthorSet.has(uId),
@@ -293,7 +316,15 @@ export async function fetchActiveStatusGroupForUser(
     supabase.from('status_views').select('status_id, viewer_id').in('status_id', statusIds),
     getMetaStoreJson<{
       likes?: Record<string, string[]>;
-      reshared?: Record<string, { fromName: string }>;
+      reshared?: Record<
+        string,
+        {
+          fromName: string;
+          fromUserId?: string;
+          originalStatusId?: string;
+          originalPostId?: string;
+        }
+      >;
       textStatusIds?: Record<string, boolean>;
     }>('__meta_status_social_v1', {}),
   ]);
@@ -327,7 +358,10 @@ export async function fetchActiveStatusGroupForUser(
   const items = rows.map((r) => {
     const stId = String(r.id);
     const viewedByMe = viewedByMeSet.has(stId);
-    const likers = Array.isArray(likesMap[stId]) ? likesMap[stId] : [];
+    const rawLikers = Array.isArray(likesMap[stId]) ? likesMap[stId] : [];
+    const likerSet = new Set(
+      rawLikers.map((id) => String(id)).filter((id) => id && id !== targetUserId),
+    );
     const resharedInfo = resharedMap[stId] || null;
     return {
       id: stId,
@@ -342,8 +376,11 @@ export async function fetchActiveStatusGroupForUser(
       viewsCount: viewsCountMap.get(stId) || 0,
       isReshared: Boolean(resharedInfo),
       resharedFromName: resharedInfo?.fromName ?? null,
-      likedByMe: likers.includes(currentUserId),
-      likesCount: likers.length,
+      resharedFromUserId: resharedInfo?.fromUserId ?? null,
+      originalStatusId: resharedInfo?.originalStatusId ?? null,
+      originalPostId: resharedInfo?.originalPostId ?? null,
+      likedByMe: likerSet.has(currentUserId),
+      likesCount: likerSet.size,
     };
   });
 
@@ -386,39 +423,81 @@ export async function handleFeedRoutes(
             .map((r) => String(r.following_id))
             .filter(Boolean)
         : [];
-      if (followingIds.length === 0) {
-        return jsonResponse({ posts: [], hasMore: false, nextCursor: null });
+    }
+
+    const socialMeta = await getPostSocialMetaStore();
+    const repostEntriesForFirstPage: Array<{ postId: string; userId: string; repostedAt: number }> = [];
+    if (before === null && socialMeta.repostsByPostId) {
+      const followingSet = followingIds ? new Set(followingIds) : null;
+      const latestRepostByPostId = new Map<string, { postId: string; userId: string; repostedAt: number }>();
+      for (const [pId, list] of Object.entries(socialMeta.repostsByPostId)) {
+        if (!Array.isArray(list)) continue;
+        for (const rec of list) {
+          if (!rec || typeof rec.userId !== 'string' || typeof rec.repostedAt !== 'number') continue;
+          if (blockedSet.has(rec.userId)) continue;
+          if (followingSet && !followingSet.has(rec.userId) && rec.userId !== auth.user.id) continue;
+          // Prefer current user's own repost if they reposted it, otherwise most recent repost
+          const prev = latestRepostByPostId.get(pId);
+          if (
+            !prev ||
+            (rec.userId === auth.user.id && prev.userId !== auth.user.id) ||
+            (prev.userId !== auth.user.id && rec.repostedAt > prev.repostedAt) ||
+            (rec.userId === auth.user.id && prev.userId === auth.user.id && rec.repostedAt > prev.repostedAt)
+          ) {
+            latestRepostByPostId.set(pId, {
+              postId: pId,
+              userId: rec.userId,
+              repostedAt: rec.repostedAt,
+            });
+          }
+        }
       }
+      repostEntriesForFirstPage.push(
+        ...Array.from(latestRepostByPostId.values())
+          .sort((a, b) => b.repostedAt - a.repostedAt)
+          .slice(0, 20),
+      );
     }
 
-    let query = supabase
-      .from('posts')
-      .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
-      .order('created_at', { ascending: false })
-      .limit(limit + 1);
-
-    if (followingIds !== null) {
-      query = query.in('user_id', followingIds);
+    if (isFollowingTab && (!followingIds || followingIds.length === 0) && repostEntriesForFirstPage.length === 0) {
+      return jsonResponse({ posts: [], hasMore: false, nextCursor: null });
     }
 
-    if (before !== null) {
-      query = query.lt('created_at', before);
+    let pageRows: Array<Record<string, unknown>> = [];
+    let hasMore = false;
+    let nextCursor: number | null = null;
+    const flagsStore = await getPostFlagsStore();
+
+    if (!isFollowingTab || (followingIds && followingIds.length > 0)) {
+      let query = supabase
+        .from('posts')
+        .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+        .order('created_at', { ascending: false })
+        .limit(limit + 1);
+
+      if (followingIds !== null) {
+        query = query.in('user_id', followingIds);
+      }
+
+      if (before !== null) {
+        query = query.lt('created_at', before);
+      }
+
+      const { data, error } = await query;
+      if (error) return errorResponse(error.message || 'Could not load feed.', 500);
+
+      const rawRows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+      hasMore = rawRows.length > limit;
+      pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+      const lastRow = pageRows[pageRows.length - 1];
+      nextCursor = lastRow ? Number(lastRow.created_at) || null : null;
     }
-
-    const [{ data, error }, flagsStore] = await Promise.all([query, getPostFlagsStore()]);
-    if (error) return errorResponse(error.message || 'Could not load feed.', 500);
-
-    const rawRows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
-    const hasMore = rawRows.length > limit;
-    const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
-    const lastRow = pageRows[pageRows.length - 1];
-    const nextCursor = lastRow ? Number(lastRow.created_at) || null : null;
 
     const pinnedIds = isFollowingTab ? [] : Object.keys(flagsStore.pinnedPosts);
     let combinedRows = [...pageRows];
+    const presentIds = new Set(combinedRows.map((r) => String(r.id)));
 
     if (before === null && pinnedIds.length > 0) {
-      const presentIds = new Set(pageRows.map((r) => String(r.id)));
       const missingPinnedIds = pinnedIds.filter((id) => !presentIds.has(id));
       if (missingPinnedIds.length > 0) {
         const { data: pinnedRows } = await supabase
@@ -426,6 +505,9 @@ export async function handleFeedRoutes(
           .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
           .in('id', missingPinnedIds);
         if (Array.isArray(pinnedRows)) {
+          for (const row of pinnedRows as Array<Record<string, unknown>>) {
+            presentIds.add(String(row.id));
+          }
           combinedRows = [...(pinnedRows as Array<Record<string, unknown>>), ...combinedRows];
         }
       }
@@ -434,16 +516,72 @@ export async function handleFeedRoutes(
       combinedRows = combinedRows.filter((r) => !pinnedSet.has(String(r.id)));
     }
 
-    const posts = await hydratePostsList(combinedRows, auth.user.id, blockedSet);
-    if (before === null && !isFollowingTab) {
-      posts.sort((a, b) => {
-        const aPin = a.isPinned ? 1 : 0;
-        const bPin = b.isPinned ? 1 : 0;
-        if (aPin !== bPin) return bPin - aPin;
-        if (aPin === 1 && bPin === 1) {
-          return (b.pinnedAt || 0) - (a.pinnedAt || 0);
+    // Fetch original posts for repost entries not already in combinedRows
+    if (before === null && repostEntriesForFirstPage.length > 0) {
+      const missingRepostPostIds = repostEntriesForFirstPage
+        .map((r) => r.postId)
+        .filter((id) => !presentIds.has(id));
+      if (missingRepostPostIds.length > 0) {
+        const { data: repostedPostRows } = await supabase
+          .from('posts')
+          .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+          .in('id', missingRepostPostIds);
+        if (Array.isArray(repostedPostRows)) {
+          for (const row of repostedPostRows as Array<Record<string, unknown>>) {
+            presentIds.add(String(row.id));
+            combinedRows.push(row);
+          }
         }
-        return b.createdAt - a.createdAt;
+      }
+    }
+
+    const hydrated = await hydratePostsList(combinedRows, auth.user.id, blockedSet);
+    const repostByPostId = new Map<string, { postId: string; userId: string; repostedAt: number }>();
+    for (const r of repostEntriesForFirstPage) {
+      repostByPostId.set(r.postId, r);
+    }
+
+    let reposterProfiles = new Map<string, RawProfileRow>();
+    if (before === null && repostEntriesForFirstPage.length > 0) {
+      const reposterIds = Array.from(new Set(repostEntriesForFirstPage.map((r) => r.userId)));
+      reposterProfiles = await fetchProfilesMap(reposterIds);
+    }
+
+    const posts: Post[] = hydrated.map((p) => {
+      const rep = repostByPostId.get(p.id);
+      if (rep && !p.isPinned) {
+        const reposterRow = reposterProfiles.get(rep.userId);
+        if (reposterRow) {
+          const repSummary = formatUserSummary(reposterRow);
+          return {
+            ...p,
+            feedEntryId: `repost-${rep.userId}-${p.id}`,
+            repostedBy: {
+              id: repSummary.id,
+              fullName: repSummary.fullName,
+              nickname: repSummary.nickname,
+              profilePhoto: repSummary.profilePhoto,
+              repostedAt: rep.repostedAt,
+            },
+          };
+        }
+      }
+      return p;
+    });
+
+    if (before === null) {
+      posts.sort((a, b) => {
+        if (!isFollowingTab) {
+          const aPin = a.isPinned ? 1 : 0;
+          const bPin = b.isPinned ? 1 : 0;
+          if (aPin !== bPin) return bPin - aPin;
+          if (aPin === 1 && bPin === 1) {
+            return (b.pinnedAt || 0) - (a.pinnedAt || 0);
+          }
+        }
+        const aTime = a.repostedBy ? a.repostedBy.repostedAt : a.createdAt;
+        const bTime = b.repostedBy ? b.repostedBy.repostedAt : b.createdAt;
+        return bTime - aTime;
       });
     }
 
@@ -603,6 +741,103 @@ export async function handleFeedRoutes(
       },
       201,
     );
+  }
+
+  // Private Saved / Bookmarked posts for the authenticated user only
+  if (path === '/api/posts/saved' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const userId = auth.user.id;
+    const blockedSet = await getBlockedUserIdsFor(userId);
+    const socialMeta = await getPostSocialMetaStore();
+
+    const savedIds: string[] = [];
+    for (const [postId, users] of Object.entries(socialMeta.bookmarksByPostId)) {
+      if (Array.isArray(users) && users.includes(userId)) {
+        savedIds.push(postId);
+      }
+    }
+    if (savedIds.length === 0) {
+      return jsonResponse({ posts: [] });
+    }
+
+    const { data, error } = await supabase
+      .from('posts')
+      .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+      .in('id', savedIds);
+    if (error) return errorResponse(error.message || 'Could not load saved posts.', 500);
+
+    const rawRows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+    const hydrated = await hydratePostsList(rawRows, userId, blockedSet);
+    const userTsMap = socialMeta.bookmarkTimestampsByUser?.[userId] ?? {};
+    hydrated.sort((a, b) => {
+      const aSavedAt = typeof userTsMap[a.id] === 'number' ? userTsMap[a.id] : a.createdAt;
+      const bSavedAt = typeof userTsMap[b.id] === 'number' ? userTsMap[b.id] : b.createdAt;
+      return bSavedAt - aSavedAt;
+    });
+    return jsonResponse({ posts: hydrated });
+  }
+
+  // Public Reposts tab for any profile (visible to everyone)
+  const userRepostsMatch = path.match(/^\/api\/users\/([^/]+)\/reposts$/);
+  if (userRepostsMatch && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const targetUserId = decodeURIComponent(userRepostsMatch[1]);
+    if (targetUserId !== auth.user.id && (await isBlockedEitherWay(auth.user.id, targetUserId))) {
+      return jsonResponse({ posts: [] });
+    }
+    const blockedSet = await getBlockedUserIdsFor(auth.user.id);
+    const socialMeta = await getPostSocialMetaStore();
+
+    const repostEntries: Array<{ postId: string; repostedAt: number }> = [];
+    for (const [postId, list] of Object.entries(socialMeta.repostsByPostId ?? {})) {
+      if (!Array.isArray(list)) continue;
+      const hit = list.find((r) => r && r.userId === targetUserId);
+      if (hit && typeof hit.repostedAt === 'number') {
+        repostEntries.push({ postId, repostedAt: hit.repostedAt });
+      }
+    }
+    if (repostEntries.length === 0) {
+      return jsonResponse({ posts: [] });
+    }
+
+    const postIds = repostEntries.map((r) => r.postId);
+    const [{ data, error }, profilesMap] = await Promise.all([
+      supabase
+        .from('posts')
+        .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
+        .in('id', postIds),
+      fetchProfilesMap([targetUserId]),
+    ]);
+    if (error) return errorResponse(error.message || 'Could not load reposts.', 500);
+
+    const targetProfileRow = profilesMap.get(targetUserId);
+    const reposterSummary = targetProfileRow ? formatUserSummary(targetProfileRow) : null;
+    const rawRows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+    const hydrated = await hydratePostsList(rawRows, auth.user.id, blockedSet);
+    const repostedAtMap = new Map(repostEntries.map((r) => [r.postId, r.repostedAt]));
+
+    const result: Post[] = hydrated
+      .map((p) => {
+        const repostedAt = repostedAtMap.get(p.id) ?? p.createdAt;
+        return {
+          ...p,
+          feedEntryId: `repost-${targetUserId}-${p.id}`,
+          repostedBy: reposterSummary
+            ? {
+                id: reposterSummary.id,
+                fullName: reposterSummary.fullName,
+                nickname: reposterSummary.nickname,
+                profilePhoto: reposterSummary.profilePhoto,
+                repostedAt,
+              }
+            : null,
+        };
+      })
+      .sort((a, b) => (b.repostedBy?.repostedAt ?? b.createdAt) - (a.repostedBy?.repostedAt ?? a.createdAt));
+
+    return jsonResponse({ posts: result });
   }
 
   const singlePostMatch = path.match(/^\/api\/posts\/([^/]+)$/);
@@ -976,6 +1211,57 @@ export async function handleFeedRoutes(
     return jsonResponse({ sharesCount: nextShares });
   }
 
+  const repostMatch = path.match(/^\/api\/posts\/([^/]+)\/repost$/);
+  if (repostMatch && method === 'POST') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const postId = decodeURIComponent(repostMatch[1]);
+    const userId = auth.user.id;
+
+    const { data: post } = await supabase
+      .from('posts')
+      .select('id, user_id')
+      .eq('id', postId)
+      .maybeSingle();
+    if (!post) return errorResponse('Post not found.', 404);
+    if (String(post.user_id) !== userId && (await isBlockedEitherWay(userId, String(post.user_id)))) {
+      return errorResponse('Action unavailable.', 403);
+    }
+
+    const socialMeta = await getPostSocialMetaStore();
+    const allReposts = { ...(socialMeta.repostsByPostId ?? {}) };
+    const list = Array.isArray(allReposts[postId])
+      ? [...allReposts[postId]].filter(
+          (r): r is PostRepostEntryMeta =>
+            Boolean(r && typeof r.userId === 'string' && typeof r.repostedAt === 'number'),
+        )
+      : [];
+    const idx = list.findIndex((r) => r.userId === userId);
+    let reposted = false;
+    let repostedAt: number | null = null;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      reposted = false;
+    } else {
+      repostedAt = Date.now();
+      list.push({ userId, repostedAt });
+      reposted = true;
+      if (String(post.user_id) !== userId) {
+        void createNotification({
+          userId: String(post.user_id),
+          actorId: userId,
+          type: 'like',
+          entityId: postId,
+          messageText: 'reposted your post',
+        });
+      }
+    }
+    allReposts[postId] = list;
+    socialMeta.repostsByPostId = allReposts;
+    await setMetaStoreJson(POST_SOCIAL_META_KEY, 'Post FYP Social Metadata', socialMeta);
+    return jsonResponse({ reposted, repostsCount: list.length, repostedAt });
+  }
+
   const bookmarkMatch = path.match(/^\/api\/posts\/([^/]+)\/bookmark$/);
   if (bookmarkMatch && method === 'POST') {
     const auth = await getAuthUserFromRequest(init?.headers);
@@ -994,16 +1280,25 @@ export async function handleFeedRoutes(
     const list = Array.isArray(socialMeta.bookmarksByPostId[postId])
       ? [...socialMeta.bookmarksByPostId[postId]]
       : [];
+    const userTsMap = {
+      ...(socialMeta.bookmarkTimestampsByUser?.[userId] ?? {}),
+    };
     const idx = list.indexOf(userId);
     let bookmarked = false;
     if (idx >= 0) {
       list.splice(idx, 1);
+      delete userTsMap[postId];
       bookmarked = false;
     } else {
       list.push(userId);
+      userTsMap[postId] = Date.now();
       bookmarked = true;
     }
     socialMeta.bookmarksByPostId[postId] = list;
+    socialMeta.bookmarkTimestampsByUser = {
+      ...(socialMeta.bookmarkTimestampsByUser ?? {}),
+      [userId]: userTsMap,
+    };
     await setMetaStoreJson(POST_SOCIAL_META_KEY, 'Post FYP Social Metadata', socialMeta);
     return jsonResponse({ bookmarked, bookmarksCount: list.length });
   }
@@ -1363,7 +1658,15 @@ export async function handleFeedRoutes(
 
     const statusSocialMeta = await getMetaStoreJson<{
       likes?: Record<string, string[]>;
-      reshared?: Record<string, { fromName: string }>;
+      reshared?: Record<
+        string,
+        {
+          fromName: string;
+          fromUserId?: string;
+          originalStatusId?: string;
+          originalPostId?: string;
+        }
+      >;
       textStatusIds?: Record<string, boolean>;
     }>('__meta_status_social_v1', {});
     const likesMap = statusSocialMeta.likes && typeof statusSocialMeta.likes === 'object' ? statusSocialMeta.likes : {};
@@ -1383,7 +1686,10 @@ export async function handleFeedRoutes(
       if (!prof) continue;
       const stId = String(r.id);
       const viewedByMe = viewedByMeSet.has(stId);
-      const likers = Array.isArray(likesMap[stId]) ? likesMap[stId] : [];
+      const rawLikers = Array.isArray(likesMap[stId]) ? likesMap[stId] : [];
+      const likerSet = new Set(
+        rawLikers.map((id) => String(id)).filter((id) => id && id !== uId),
+      );
       const resharedInfo = resharedMap[stId] || null;
       const item = {
         id: stId,
@@ -1398,8 +1704,11 @@ export async function handleFeedRoutes(
         viewsCount: viewsCountMap.get(stId) || 0,
         isReshared: Boolean(resharedInfo),
         resharedFromName: resharedInfo?.fromName ?? null,
-        likedByMe: likers.includes(currentUserId),
-        likesCount: likers.length,
+        resharedFromUserId: resharedInfo?.fromUserId ?? null,
+        originalStatusId: resharedInfo?.originalStatusId ?? null,
+        originalPostId: resharedInfo?.originalPostId ?? null,
+        likedByMe: likerSet.has(currentUserId),
+        likesCount: likerSet.size,
       };
 
       const existing = groupMap.get(uId);
@@ -1454,12 +1763,19 @@ export async function handleFeedRoutes(
       typeof json.reshareStatusId === 'string' && json.reshareStatusId.trim()
         ? json.reshareStatusId.trim()
         : '';
+    const resharePostId =
+      typeof json.resharePostId === 'string' && json.resharePostId.trim()
+        ? json.resharePostId.trim()
+        : '';
 
     let mediaType: 'photo' | 'video' | null = null;
     let mediaUrl = '';
     let finalCaption = caption;
     let isTextStatus = isTextStatusInput;
     let resharedFromName: string | null = null;
+    let resharedFromUserId: string | null = null;
+    let originalStatusId: string | null = null;
+    let originalPostId: string | null = null;
     let uploadedFreshMedia = false;
 
     if (reshareStatusId) {
@@ -1473,18 +1789,88 @@ export async function handleFeedRoutes(
       }
       const { data: srcAuthor } = await supabase
         .from('profiles')
-        .select('full_name, nickname')
+        .select('id, full_name, nickname')
         .eq('id', String(srcStatus.user_id))
         .maybeSingle();
       mediaType = srcStatus.media_type === 'video' ? 'video' : 'photo';
       mediaUrl = String(srcStatus.media_url);
       finalCaption = caption || String(srcStatus.caption || '');
       resharedFromName = String(srcAuthor?.full_name || srcAuthor?.nickname || 'Campus User');
+      resharedFromUserId = String(srcAuthor?.id || srcStatus.user_id);
+      originalStatusId = reshareStatusId;
       const prevMeta = await getMetaStoreJson<{
         textStatusIds?: Record<string, boolean>;
+        reshared?: Record<
+          string,
+          {
+            fromName: string;
+            fromUserId?: string;
+            originalStatusId?: string;
+            originalPostId?: string;
+          }
+        >;
       }>('__meta_status_social_v1', {});
       if (prevMeta.textStatusIds && prevMeta.textStatusIds[reshareStatusId]) {
         isTextStatus = true;
+      }
+      // Preserve root original attribution if resharing an already-reshared status
+      const prevReshare = prevMeta.reshared?.[reshareStatusId];
+      if (prevReshare?.originalPostId) {
+        originalPostId = prevReshare.originalPostId;
+      }
+    } else if (resharePostId) {
+      const { data: srcPost } = await supabase
+        .from('posts')
+        .select('id, user_id, type, text, caption, image_url, video_url, media_urls')
+        .eq('id', resharePostId)
+        .maybeSingle();
+      if (!srcPost) {
+        return errorResponse('Original post is no longer available.', 404);
+      }
+      const srcAuthorId = String(srcPost.user_id);
+      if (srcAuthorId !== auth.user.id && (await isBlockedEitherWay(auth.user.id, srcAuthorId))) {
+        return errorResponse('Original post is no longer available.', 404);
+      }
+      const { data: srcAuthor } = await supabase
+        .from('profiles')
+        .select('id, full_name, nickname')
+        .eq('id', srcAuthorId)
+        .maybeSingle();
+
+      resharedFromName = String(srcAuthor?.full_name || srcAuthor?.nickname || 'Campus User');
+      resharedFromUserId = srcAuthorId;
+      originalPostId = resharePostId;
+      const postCaption =
+        typeof srcPost.caption === 'string' && srcPost.caption
+          ? srcPost.caption
+          : typeof srcPost.text === 'string'
+            ? srcPost.text
+            : '';
+      finalCaption = (caption || postCaption).slice(0, 300);
+
+      const postMediaUrls = parseMediaUrls(
+        (typeof srcPost.image_url === 'string' && srcPost.image_url) ||
+          (typeof srcPost.video_url === 'string' && srcPost.video_url) ||
+          null,
+        srcPost.media_urls,
+      );
+      if (srcPost.type === 'video' && postMediaUrls[0]) {
+        mediaType = 'video';
+        mediaUrl = postMediaUrls[0];
+      } else if (srcPost.type === 'photo' && postMediaUrls[0]) {
+        mediaType = 'photo';
+        mediaUrl = postMediaUrls[0];
+      } else if (file && (isImageFile(file) || isImageMime(file.type))) {
+        mediaType = 'photo';
+        isTextStatus = true;
+        try {
+          mediaUrl = await uploadFileToSupabaseStorage('statuses', file);
+          uploadedFreshMedia = true;
+        } catch (err) {
+          return errorResponse(err instanceof Error ? err.message : 'Status upload failed.', 400);
+        }
+      } else {
+        return errorResponse('Could not prepare this post for status reshare.', 400);
       }
     } else {
       if (!file) {
@@ -1539,7 +1925,15 @@ export async function handleFeedRoutes(
     if (resharedFromName || isTextStatus) {
       const socialMeta = await getMetaStoreJson<{
         likes?: Record<string, string[]>;
-        reshared?: Record<string, { fromName: string }>;
+        reshared?: Record<
+          string,
+          {
+            fromName: string;
+            fromUserId?: string;
+            originalStatusId?: string;
+            originalPostId?: string;
+          }
+        >;
         textStatusIds?: Record<string, boolean>;
       }>('__meta_status_social_v1', {});
       const reshared = socialMeta.reshared && typeof socialMeta.reshared === 'object' ? { ...socialMeta.reshared } : {};
@@ -1547,7 +1941,14 @@ export async function handleFeedRoutes(
         socialMeta.textStatusIds && typeof socialMeta.textStatusIds === 'object'
           ? { ...socialMeta.textStatusIds }
           : {};
-      if (resharedFromName) reshared[statusId] = { fromName: resharedFromName };
+      if (resharedFromName) {
+        reshared[statusId] = {
+          fromName: resharedFromName,
+          ...(resharedFromUserId ? { fromUserId: resharedFromUserId } : {}),
+          ...(originalStatusId ? { originalStatusId } : {}),
+          ...(originalPostId ? { originalPostId } : {}),
+        };
+      }
       if (isTextStatus) textStatusIds[statusId] = true;
       await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
         likes: socialMeta.likes && typeof socialMeta.likes === 'object' ? socialMeta.likes : {},
@@ -1571,6 +1972,9 @@ export async function handleFeedRoutes(
           viewsCount: 0,
           isReshared: Boolean(resharedFromName),
           resharedFromName,
+          resharedFromUserId,
+          originalStatusId,
+          originalPostId,
           likedByMe: false,
           likesCount: 0,
         },
@@ -1596,29 +2000,40 @@ export async function handleFeedRoutes(
       reshared?: Record<string, { fromName: string }>;
       textStatusIds?: Record<string, boolean>;
     }>('__meta_status_social_v1', {});
-    const likes = socialMeta.likes && typeof socialMeta.likes === 'object' ? { ...socialMeta.likes } : {};
-    const currentList = Array.isArray(likes[statusId]) ? [...likes[statusId]] : [];
-    const idx = currentList.indexOf(auth.user.id);
+    const likes =
+      socialMeta.likes && typeof socialMeta.likes === 'object' ? { ...socialMeta.likes } : {};
+    const ownerId = String(statusRow.user_id);
+    const currentSet = new Set(
+      (Array.isArray(likes[statusId]) ? likes[statusId] : [])
+        .map((id) => String(id))
+        .filter((id) => id && id !== ownerId),
+    );
     let likedByMe = false;
-    if (idx >= 0) {
-      currentList.splice(idx, 1);
+    if (currentSet.has(auth.user.id)) {
+      currentSet.delete(auth.user.id);
       likedByMe = false;
-    } else {
-      currentList.push(auth.user.id);
+    } else if (auth.user.id !== ownerId) {
+      currentSet.add(auth.user.id);
       likedByMe = true;
     }
-    likes[statusId] = currentList;
-    await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
-      likes,
-      reshared: socialMeta.reshared && typeof socialMeta.reshared === 'object' ? socialMeta.reshared : {},
-      textStatusIds:
-        socialMeta.textStatusIds && typeof socialMeta.textStatusIds === 'object'
-          ? socialMeta.textStatusIds
-          : {},
-    });
+    const nextList = Array.from(currentSet);
+    likes[statusId] = nextList;
+    try {
+      await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
+        likes,
+        reshared:
+          socialMeta.reshared && typeof socialMeta.reshared === 'object' ? socialMeta.reshared : {},
+        textStatusIds:
+          socialMeta.textStatusIds && typeof socialMeta.textStatusIds === 'object'
+            ? socialMeta.textStatusIds
+            : {},
+      });
+    } catch (err) {
+      return errorResponse(err instanceof Error ? err.message : 'Could not save like.', 500);
+    }
 
     // Strictly do NOT create a notification for status likes — creator sees likes inside the Status area.
-    return jsonResponse({ likedByMe, likesCount: currentList.length });
+    return jsonResponse({ likedByMe, likesCount: nextList.length });
   }
 
   const statusViewMatch = path.match(/^\/api\/statuses\/([^/]+)\/view$/);
@@ -1668,31 +2083,45 @@ export async function handleFeedRoutes(
     const rawOffset = Number(url.searchParams.get('offset'));
     const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
 
-    const { data: viewRows } = await supabase
-      .from('status_views')
-      .select('viewer_id, viewed_at')
-      .eq('status_id', statusId)
-      .neq('viewer_id', row.user_id)
-      .order('viewed_at', { ascending: false });
+    const [{ data: viewRows }, socialMeta] = await Promise.all([
+      supabase
+        .from('status_views')
+        .select('viewer_id, viewed_at')
+        .eq('status_id', statusId)
+        .neq('viewer_id', row.user_id)
+        .order('viewed_at', { ascending: false }),
+      getMetaStoreJson<{ likes?: Record<string, string[]> }>('__meta_status_social_v1', {}),
+    ]);
 
-    const allViews = Array.isArray(viewRows)
+    const likerSet = new Set<string>(
+      (socialMeta.likes && Array.isArray(socialMeta.likes[statusId])
+        ? socialMeta.likes[statusId]
+        : []
+      )
+        .map((id) => String(id))
+        .filter((id) => id && id !== row.user_id),
+    );
+
+    const viewRowsList = Array.isArray(viewRows)
       ? (viewRows as Array<{ viewer_id: string; viewed_at: number }>).filter(
           (v) => v.viewer_id !== row.user_id,
         )
       : [];
+    const seenViewerIds = new Set(viewRowsList.map((v) => String(v.viewer_id)));
+    const allViews = [...viewRowsList];
+    // Guarantee every user who liked the status appears in the viewers/likers list
+    for (const likerId of likerSet) {
+      if (!seenViewerIds.has(likerId)) {
+        seenViewerIds.add(likerId);
+        allViews.unshift({ viewer_id: likerId, viewed_at: Date.now() });
+      }
+    }
+
     const totalViews = allViews.length;
     const pagedViews = allViews.slice(offset, offset + limit);
     const hasMore = offset + pagedViews.length < totalViews;
 
-    const [profilesMap, socialMeta] = await Promise.all([
-      fetchProfilesMap(pagedViews.map((v) => v.viewer_id)),
-      getMetaStoreJson<{ likes?: Record<string, string[]> }>('__meta_status_social_v1', {}),
-    ]);
-    const likerSet = new Set<string>(
-      socialMeta.likes && Array.isArray(socialMeta.likes[statusId])
-        ? socialMeta.likes[statusId]
-        : [],
-    );
+    const profilesMap = await fetchProfilesMap(pagedViews.map((v) => v.viewer_id));
     const viewers: StatusViewer[] = pagedViews.map((v) => {
       const prof = profilesMap.get(v.viewer_id);
       const summary = prof

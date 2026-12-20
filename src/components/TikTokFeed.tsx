@@ -370,8 +370,7 @@ function TikTokSlide({
         onShareToast('Post link copied.');
         shared = true;
       } else {
-        onShareToast('Ready to share.');
-        shared = true;
+        onShareToast('Copy the post URL to share.');
       }
     } catch {
       // User dismissed native share sheet

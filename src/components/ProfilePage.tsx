@@ -3,12 +3,15 @@ import {
   ArrowLeft,
   BadgeCheck,
   Ban,
+  Bookmark,
   CircleDot,
   Crown,
   Image as ImageIcon,
+  LayoutGrid,
   Loader2,
   MessageCircle,
   RefreshCw,
+  Repeat2,
   Settings as SettingsIcon,
   Trash2,
   Video,
@@ -40,6 +43,7 @@ interface ProfilePageProps {
   refreshKey?: number;
   statusSyncKey?: number;
   hasActiveStatus?: boolean;
+  parentStatusGroup?: UserStatusGroup | null;
   onStatusGroupLoaded?: (userId: string, group: UserStatusGroup | null) => void;
   onOpenStatus?: (userId: string, group?: UserStatusGroup | null) => void;
   onBack: () => void;
@@ -56,6 +60,13 @@ interface ProfilePageProps {
   onOpenProfile: (userId: string) => void;
   onOpenPhoto: (target: PhotoTarget) => void;
   onShareToast: (msg: string) => void;
+  onBookmarkUpdated?: (postId: string, bookmarked: boolean, bookmarksCount: number) => void;
+  onRepostUpdated?: (
+    postId: string,
+    reposted: boolean,
+    repostsCount: number,
+    repostedAt: number | null,
+  ) => void;
 }
 
 function readLocalVideoDurationSeconds(file: File): Promise<number> {
@@ -109,6 +120,7 @@ export function ProfilePage({
   refreshKey = 0,
   statusSyncKey = 0,
   hasActiveStatus: _hasActiveStatusProp = false,
+  parentStatusGroup = null,
   onStatusGroupLoaded,
   onOpenStatus,
   onBack,
@@ -117,6 +129,8 @@ export function ProfilePage({
   onOpenProfile,
   onOpenPhoto,
   onShareToast,
+  onBookmarkUpdated,
+  onRepostUpdated,
 }: ProfilePageProps) {
   const isOwnProfile = profileUserId === currentUser.id;
   const initialSyncStats = loadSyncProfileStats(profileUserId);
@@ -145,6 +159,15 @@ export function ProfilePage({
   const [posts, setPosts] = useState<Post[]>([]);
   const [hasMorePosts, setHasMorePosts] = useState(false);
   const [loadingMorePosts, setLoadingMorePosts] = useState(false);
+  const [activeProfileTab, setActiveProfileTab] = useState<'posts' | 'reposts' | 'saved'>('posts');
+  const [repostedPosts, setRepostedPosts] = useState<Post[]>([]);
+  const [repostsLoading, setRepostsLoading] = useState(false);
+  const [repostsLoaded, setRepostsLoaded] = useState(false);
+  const [repostsError, setRepostsError] = useState('');
+  const [savedPosts, setSavedPosts] = useState<Post[]>([]);
+  const [savedLoading, setSavedLoading] = useState(false);
+  const [savedLoaded, setSavedLoaded] = useState(false);
+  const [savedError, setSavedError] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [followBusy, setFollowBusy] = useState(false);
@@ -388,15 +411,91 @@ export function ProfilePage({
     }
   }, [hasMorePosts, loadingMorePosts, onShareToast, posts.length, profileUserId, token]);
 
+  const loadRepostedPosts = useCallback(async () => {
+    setRepostsLoading(true);
+    setRepostsError('');
+    try {
+      const res = await fetchWithTimeout(
+        `/api/users/${encodeURIComponent(profileUserId)}/reposts`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (!isJsonResponse(res) || !res.ok) {
+        setRepostsError('Could not load reposts. Tap to retry.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      const nextReposts = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+      setRepostedPosts(nextReposts);
+      setRepostsLoaded(true);
+    } catch {
+      setRepostsError(
+        typeof navigator !== 'undefined' && navigator.onLine === false
+          ? 'No internet. Tap to retry when online.'
+          : 'Network error. Could not load reposts.',
+      );
+    } finally {
+      setRepostsLoading(false);
+    }
+  }, [profileUserId, token]);
+
+  const loadSavedPosts = useCallback(async () => {
+    if (!isOwnProfile) return;
+    setSavedLoading(true);
+    setSavedError('');
+    try {
+      const res = await fetchWithTimeout(
+        '/api/posts/saved',
+        { headers: { Authorization: `Bearer ${token}` } },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (!isJsonResponse(res) || !res.ok) {
+        setSavedError('Could not load saved posts. Tap to retry.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      const nextSaved = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+      setSavedPosts(nextSaved);
+      setSavedLoaded(true);
+    } catch {
+      setSavedError(
+        typeof navigator !== 'undefined' && navigator.onLine === false
+          ? 'No internet. Tap to retry when online.'
+          : 'Network error. Could not load saved posts.',
+      );
+    } finally {
+      setSavedLoading(false);
+    }
+  }, [isOwnProfile, token]);
+
   useEffect(() => {
     setServerStatusGroup(null);
     setServerStatusLoaded(false);
     setStatusNowTs(Date.now());
+    setActiveProfileTab('posts');
+    setRepostedPosts([]);
+    setRepostsLoaded(false);
+    setRepostsError('');
+    setSavedPosts([]);
+    setSavedLoaded(false);
+    setSavedError('');
   }, [profileUserId]);
 
   useEffect(() => {
     void loadProfile();
   }, [loadProfile, refreshKey]);
+
+  useEffect(() => {
+    if (activeProfileTab === 'reposts') {
+      void loadRepostedPosts();
+    }
+  }, [activeProfileTab, refreshKey, loadRepostedPosts]);
+
+  useEffect(() => {
+    if (isOwnProfile && activeProfileTab === 'saved') {
+      void loadSavedPosts();
+    }
+  }, [isOwnProfile, activeProfileTab, refreshKey, loadSavedPosts]);
 
   // Refresh active status directly from server when statuses are posted/deleted/reshared
   useEffect(() => {
@@ -455,14 +554,29 @@ export function ProfilePage({
     return () => window.clearTimeout(timer);
   }, [serverStatusGroup, statusNowTs]);
 
-  const activeStatusItems = (serverStatusGroup?.items ?? []).filter(
-    (item) => item.expiresAt > statusNowTs,
-  );
+  const parentViewedById = new Map<string, boolean>();
+  for (const item of parentStatusGroup?.items ?? []) {
+    if (item.viewedByMe) parentViewedById.set(item.id, true);
+  }
+  const activeStatusItems = (serverStatusGroup?.items ?? [])
+    .filter((item) => item.expiresAt > statusNowTs)
+    .map((item) =>
+      parentViewedById.get(item.id) ? { ...item, viewedByMe: true } : item,
+    );
   const effectiveStatusGroup: UserStatusGroup | null =
     serverStatusLoaded && serverStatusGroup && activeStatusItems.length > 0
-      ? { ...serverStatusGroup, items: activeStatusItems }
+      ? {
+          ...serverStatusGroup,
+          items: activeStatusItems,
+          hasUnviewed: activeStatusItems.some((item) => !item.viewedByMe),
+        }
       : null;
   const effectiveHasActiveStatus = Boolean(effectiveStatusGroup);
+  const profileStatusRing: 'none' | 'unviewed' | 'viewed' = !effectiveHasActiveStatus
+    ? 'none'
+    : activeStatusItems.some((item) => !item.viewedByMe)
+      ? 'unviewed'
+      : 'viewed';
   void _hasActiveStatusProp;
 
   async function handleToggleFollow() {
@@ -560,6 +674,12 @@ export function ProfilePage({
       }
       return next;
     });
+    setRepostedPosts((prev) =>
+      prev.map((p) => (p.id === postId ? { ...p, likedByMe: liked, likesCount } : p)),
+    );
+    setSavedPosts((prev) =>
+      prev.map((p) => (p.id === postId ? { ...p, likedByMe: liked, likesCount } : p)),
+    );
     void updateCachedPostInFeed(currentUser.id, postId, (p) => ({
       ...p,
       likedByMe: liked,
@@ -577,6 +697,16 @@ export function ProfilePage({
       }
       return next;
     });
+    setRepostedPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, commentsCount, comments: [...p.comments, comment] } : p,
+      ),
+    );
+    setSavedPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, commentsCount, comments: [...p.comments, comment] } : p,
+      ),
+    );
   }
 
   function handleCommentMutated(postId: string, comments: PostComment[], commentsCount: number) {
@@ -587,6 +717,125 @@ export function ProfilePage({
       }
       return next;
     });
+    setRepostedPosts((prev) =>
+      prev.map((p) => (p.id === postId ? { ...p, comments, commentsCount } : p)),
+    );
+    setSavedPosts((prev) =>
+      prev.map((p) => (p.id === postId ? { ...p, comments, commentsCount } : p)),
+    );
+  }
+
+  function handleShareUpdated(postId: string, sharesCount: number) {
+    setPosts((prev) => {
+      const next = prev.map((p) => (p.id === postId ? { ...p, sharesCount } : p));
+      if (profile) {
+        void saveCachedProfile(profileUserId, profile, next, hasMorePosts);
+      }
+      return next;
+    });
+    setRepostedPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, sharesCount } : p)));
+    setSavedPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, sharesCount } : p)));
+    void updateCachedPostInFeed(currentUser.id, postId, (p) => ({ ...p, sharesCount }));
+  }
+
+  function handleRepostUpdated(
+    postId: string,
+    reposted: boolean,
+    repostsCount: number,
+    repostedAt: number | null,
+  ) {
+    setPosts((prev) => {
+      const next = prev.map((p) =>
+        p.id === postId ? { ...p, repostedByMe: reposted, repostsCount } : p,
+      );
+      if (profile) {
+        void saveCachedProfile(profileUserId, profile, next, hasMorePosts);
+      }
+      return next;
+    });
+    setSavedPosts((prev) =>
+      prev.map((p) => (p.id === postId ? { ...p, repostedByMe: reposted, repostsCount } : p)),
+    );
+    setRepostedPosts((prev) => {
+      if (isOwnProfile && !reposted) {
+        return prev.filter((p) => p.id !== postId);
+      }
+      if (prev.some((p) => p.id === postId)) {
+        return prev.map((p) =>
+          p.id === postId ? { ...p, repostedByMe: reposted, repostsCount } : p,
+        );
+      }
+      if (isOwnProfile && reposted && repostsLoaded) {
+        const match =
+          posts.find((p) => p.id === postId) ?? savedPosts.find((p) => p.id === postId);
+        if (match) {
+          return [
+            {
+              ...match,
+              repostedByMe: true,
+              repostsCount,
+              feedEntryId: `repost-${currentUser.id}-${match.id}`,
+              repostedBy: {
+                id: currentUser.id,
+                fullName: currentUser.fullName,
+                nickname: currentUser.nickname,
+                profilePhoto: currentUser.profilePhoto,
+                repostedAt: repostedAt ?? Date.now(),
+              },
+            },
+            ...prev,
+          ];
+        }
+      }
+      return prev;
+    });
+    void updateCachedPostInFeed(currentUser.id, postId, (p) => ({
+      ...p,
+      repostedByMe: reposted,
+      repostsCount,
+    }));
+    onRepostUpdated?.(postId, reposted, repostsCount, repostedAt);
+  }
+
+  function handleBookmarkUpdated(postId: string, bookmarked: boolean, bookmarksCount: number) {
+    setPosts((prev) => {
+      const next = prev.map((p) =>
+        p.id === postId ? { ...p, bookmarkedByMe: bookmarked, bookmarksCount } : p,
+      );
+      if (profile) {
+        void saveCachedProfile(profileUserId, profile, next, hasMorePosts);
+      }
+      return next;
+    });
+    setRepostedPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, bookmarkedByMe: bookmarked, bookmarksCount } : p,
+      ),
+    );
+    if (isOwnProfile) {
+      setSavedPosts((prev) => {
+        if (!bookmarked) {
+          return prev.filter((p) => p.id !== postId);
+        }
+        if (prev.some((p) => p.id === postId)) {
+          return prev.map((p) =>
+            p.id === postId ? { ...p, bookmarkedByMe: true, bookmarksCount } : p,
+          );
+        }
+        const match =
+          posts.find((p) => p.id === postId) ?? repostedPosts.find((p) => p.id === postId);
+        if (match && savedLoaded) {
+          return [{ ...match, bookmarkedByMe: true, bookmarksCount }, ...prev];
+        }
+        return prev;
+      });
+    }
+    void updateCachedPostInFeed(currentUser.id, postId, (p) => ({
+      ...p,
+      bookmarkedByMe: bookmarked,
+      bookmarksCount,
+    }));
+    onBookmarkUpdated?.(postId, bookmarked, bookmarksCount);
   }
 
   function handlePostUpdated(updatedPost: Post) {
@@ -597,12 +846,22 @@ export function ProfilePage({
       }
       return next;
     });
+    setRepostedPosts((prev) =>
+      prev.map((p) =>
+        p.id === updatedPost.id
+          ? { ...updatedPost, repostedBy: p.repostedBy, feedEntryId: p.feedEntryId }
+          : p,
+      ),
+    );
+    setSavedPosts((prev) => prev.map((p) => (p.id === updatedPost.id ? updatedPost : p)));
     onShareToast('Post updated.');
   }
 
   function handlePostDeleted(postId: string) {
     const nextPosts = posts.filter((p) => p.id !== postId);
     setPosts(nextPosts);
+    setRepostedPosts((prev) => prev.filter((p) => p.id !== postId));
+    setSavedPosts((prev) => prev.filter((p) => p.id !== postId));
     setProfile((prev) => {
       if (!prev) return null;
       const nextProfile = { ...prev, postsCount: Math.max(0, prev.postsCount - 1) };
@@ -833,7 +1092,7 @@ export function ProfilePage({
               src={profile.profilePhoto}
               alt={profile.fullName}
               size="2xl"
-              statusRing={effectiveHasActiveStatus ? 'unviewed' : 'none'}
+              statusRing={profileStatusRing}
               onClick={() => setPhotoMenuOpen(true)}
             />
           </div>
@@ -1095,66 +1354,264 @@ export function ProfilePage({
         </div>
       </section>
 
-      {/* Posts by this user */}
+      {/* Profile tabs: Posts | Reposts (public) | Saved (own profile only) */}
       {!profile.isBlockedByMe && (
         <div className="space-y-4">
-          {loading && posts.length === 0 ? (
-            <div className="space-y-4">
-              {[0, 1].map((idx) => (
-                <div
-                  key={idx}
-                  className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-4 space-y-3"
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
-                    <div className="flex-1 space-y-2">
-                      <div className="h-3.5 w-32 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
-                      <div className="h-3 w-20 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
-                    </div>
-                  </div>
-                  <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
-                  <div className="h-28 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
-                </div>
-              ))}
-            </div>
-          ) : !loading && !error && posts.length === 0 ? (
-            <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card p-8 text-center">
-              <p className="text-sm font-medium text-zinc-500 dark:text-zinc-400">
-                No posts yet.
-              </p>
-            </div>
-          ) : (
-            posts.map((post) => (
-              <PostCard
-                key={post.id}
-                post={post}
-                token={token}
-                currentUserId={currentUser.id}
-                currentUserIsOwner={currentUser.isOwner}
-                onLikeUpdated={handleLikeUpdated}
-                onCommentAdded={handleCommentAdded}
-                onCommentMutated={handleCommentMutated}
-                onPostUpdated={handlePostUpdated}
-                onPostDeleted={handlePostDeleted}
-                allowPin={isOwnProfile}
-                onPostPinned={isOwnProfile ? handlePostPinned : undefined}
-                onRequestEdit={(p) => setEditingPost(p)}
-                onShareToast={onShareToast}
-                onOpenProfile={onOpenProfile}
-              />
-            ))
-          )}
-          {hasMorePosts && (
-            <div className="pt-1 text-center">
+          <div
+            role="tablist"
+            aria-label="Profile sections"
+            className="mx-3 sm:mx-0 flex items-center border-b border-zinc-200 dark:border-[#262332] bg-white dark:bg-[#14121B] sm:rounded-t-2xl overflow-hidden"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeProfileTab === 'posts'}
+              onClick={() => setActiveProfileTab('posts')}
+              className={`flex-1 min-h-[46px] inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-bold border-b-2 transition-colors cursor-pointer ${
+                activeProfileTab === 'posts'
+                  ? 'border-[#7C3AED] text-[#7C3AED] dark:text-[#A855F7]'
+                  : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+              }`}
+            >
+              <LayoutGrid size={16} />
+              <span>Posts</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeProfileTab === 'reposts'}
+              onClick={() => setActiveProfileTab('reposts')}
+              className={`flex-1 min-h-[46px] inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-bold border-b-2 transition-colors cursor-pointer ${
+                activeProfileTab === 'reposts'
+                  ? 'border-[#7C3AED] text-[#7C3AED] dark:text-[#A855F7]'
+                  : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+              }`}
+            >
+              <Repeat2 size={16} />
+              <span>Reposts</span>
+            </button>
+            {isOwnProfile && (
               <button
                 type="button"
-                disabled={loadingMorePosts}
-                onClick={() => void loadMorePosts()}
-                className="min-h-[44px] px-6 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#14121B] text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
+                role="tab"
+                aria-selected={activeProfileTab === 'saved'}
+                onClick={() => setActiveProfileTab('saved')}
+                className={`flex-1 min-h-[46px] inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-bold border-b-2 transition-colors cursor-pointer ${
+                  activeProfileTab === 'saved'
+                    ? 'border-[#7C3AED] text-[#7C3AED] dark:text-[#A855F7]'
+                    : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+                }`}
               >
-                {loadingMorePosts ? 'Loading posts...' : 'Load more posts'}
+                <Bookmark size={16} />
+                <span>Saved</span>
               </button>
-            </div>
+            )}
+          </div>
+
+          {activeProfileTab === 'reposts' ? (
+            repostsLoading && repostedPosts.length === 0 ? (
+              <div className="space-y-4">
+                {[0, 1].map((idx) => (
+                  <div
+                    key={idx}
+                    className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-4 space-y-3"
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+                      <div className="flex-1 space-y-2">
+                        <div className="h-3.5 w-32 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                        <div className="h-3 w-20 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                      </div>
+                    </div>
+                    <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    <div className="h-28 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  </div>
+                ))}
+              </div>
+            ) : repostsError && repostedPosts.length === 0 ? (
+              <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-6 text-center space-y-3">
+                <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">
+                  {repostsError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void loadRepostedPosts()}
+                  className="min-h-[40px] px-5 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw size={14} />
+                  <span>Retry</span>
+                </button>
+              </div>
+            ) : repostedPosts.length === 0 ? (
+              <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card p-8 text-center space-y-2">
+                <div className="w-11 h-11 rounded-2xl bg-[#F3EFFA] dark:bg-[#231B36] text-[#7C3AED] dark:text-[#A855F7] flex items-center justify-center mx-auto">
+                  <Repeat2 size={20} />
+                </div>
+                <p className="text-sm font-bold text-zinc-900 dark:text-white">
+                  No reposts yet
+                </p>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-xs mx-auto">
+                  {isOwnProfile
+                    ? 'Tap Share then Repost on any post to show it here.'
+                    : `${profile.fullName} hasn't reposted anything yet.`}
+                </p>
+              </div>
+            ) : (
+              repostedPosts.map((post) => (
+                <PostCard
+                  key={post.feedEntryId || `repost-${profileUserId}-${post.id}`}
+                  post={post}
+                  token={token}
+                  currentUserId={currentUser.id}
+                  currentUserIsOwner={currentUser.isOwner}
+                  onLikeUpdated={handleLikeUpdated}
+                  onCommentAdded={handleCommentAdded}
+                  onCommentMutated={handleCommentMutated}
+                  onShareUpdated={handleShareUpdated}
+                  onRepostUpdated={handleRepostUpdated}
+                  onBookmarkUpdated={handleBookmarkUpdated}
+                  onPostUpdated={handlePostUpdated}
+                  onPostDeleted={handlePostDeleted}
+                  allowPin={false}
+                  onRequestEdit={(p) => setEditingPost(p)}
+                  onShareToast={onShareToast}
+                  onOpenProfile={onOpenProfile}
+                />
+              ))
+            )
+          ) : isOwnProfile && activeProfileTab === 'saved' ? (
+            savedLoading && savedPosts.length === 0 ? (
+              <div className="space-y-4">
+                {[0, 1].map((idx) => (
+                  <div
+                    key={idx}
+                    className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-4 space-y-3"
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+                      <div className="flex-1 space-y-2">
+                        <div className="h-3.5 w-32 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                        <div className="h-3 w-20 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                      </div>
+                    </div>
+                    <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    <div className="h-28 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                  </div>
+                ))}
+              </div>
+            ) : savedError && savedPosts.length === 0 ? (
+              <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-6 text-center space-y-3">
+                <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">
+                  {savedError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void loadSavedPosts()}
+                  className="min-h-[40px] px-5 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw size={14} />
+                  <span>Retry</span>
+                </button>
+              </div>
+            ) : savedPosts.length === 0 ? (
+              <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card p-8 text-center space-y-2">
+                <div className="w-11 h-11 rounded-2xl bg-[#F3EFFA] dark:bg-[#231B36] text-[#7C3AED] dark:text-[#A855F7] flex items-center justify-center mx-auto">
+                  <Bookmark size={20} />
+                </div>
+                <p className="text-sm font-bold text-zinc-900 dark:text-white">
+                  No saved posts yet
+                </p>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-xs mx-auto">
+                  Tap the bookmark icon on any post to save it here.
+                </p>
+              </div>
+            ) : (
+              savedPosts.map((post) => (
+                <PostCard
+                  key={`saved-${post.id}`}
+                  post={post}
+                  token={token}
+                  currentUserId={currentUser.id}
+                  currentUserIsOwner={currentUser.isOwner}
+                  onLikeUpdated={handleLikeUpdated}
+                  onCommentAdded={handleCommentAdded}
+                  onCommentMutated={handleCommentMutated}
+                  onShareUpdated={handleShareUpdated}
+                  onRepostUpdated={handleRepostUpdated}
+                  onBookmarkUpdated={handleBookmarkUpdated}
+                  onPostUpdated={handlePostUpdated}
+                  onPostDeleted={handlePostDeleted}
+                  allowPin={false}
+                  onRequestEdit={(p) => setEditingPost(p)}
+                  onShareToast={onShareToast}
+                  onOpenProfile={onOpenProfile}
+                />
+              ))
+            )
+          ) : (
+            <>
+              {loading && posts.length === 0 ? (
+                <div className="space-y-4">
+                  {[0, 1].map((idx) => (
+                    <div
+                      key={idx}
+                      className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] p-4 space-y-3"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-full bg-zinc-200 dark:bg-[#241D35] animate-pulse shrink-0" />
+                        <div className="flex-1 space-y-2">
+                          <div className="h-3.5 w-32 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                          <div className="h-3 w-20 rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                        </div>
+                      </div>
+                      <div className="h-3.5 w-full rounded bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                      <div className="h-28 w-full rounded-xl bg-zinc-200 dark:bg-[#241D35] animate-pulse" />
+                    </div>
+                  ))}
+                </div>
+              ) : !loading && !error && posts.length === 0 ? (
+                <div className="bg-white dark:bg-[#14121B] border-y sm:border sm:rounded-2xl border-zinc-200/85 dark:border-[#262332] surface-card p-8 text-center">
+                  <p className="text-sm font-medium text-zinc-500 dark:text-zinc-400">
+                    No posts yet.
+                  </p>
+                </div>
+              ) : (
+                posts.map((post) => (
+                  <PostCard
+                    key={post.id}
+                    post={post}
+                    token={token}
+                    currentUserId={currentUser.id}
+                    currentUserIsOwner={currentUser.isOwner}
+                    onLikeUpdated={handleLikeUpdated}
+                    onCommentAdded={handleCommentAdded}
+                    onCommentMutated={handleCommentMutated}
+                    onShareUpdated={handleShareUpdated}
+                    onRepostUpdated={handleRepostUpdated}
+                    onBookmarkUpdated={handleBookmarkUpdated}
+                    onPostUpdated={handlePostUpdated}
+                    onPostDeleted={handlePostDeleted}
+                    allowPin={isOwnProfile}
+                    onPostPinned={isOwnProfile ? handlePostPinned : undefined}
+                    onRequestEdit={(p) => setEditingPost(p)}
+                    onShareToast={onShareToast}
+                    onOpenProfile={onOpenProfile}
+                  />
+                ))
+              )}
+              {hasMorePosts && (
+                <div className="pt-1 text-center">
+                  <button
+                    type="button"
+                    disabled={loadingMorePosts}
+                    onClick={() => void loadMorePosts()}
+                    className="min-h-[44px] px-6 rounded-xl border border-[#DDD6FE] dark:border-[#34294D] bg-white dark:bg-[#14121B] text-sm font-semibold text-[#5B21B6] dark:text-[#C4B5FD] disabled:opacity-60 cursor-pointer"
+                  >
+                    {loadingMorePosts ? 'Loading posts...' : 'Load more posts'}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

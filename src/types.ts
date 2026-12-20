@@ -100,6 +100,16 @@ export interface Post {
   likedByMe: boolean;
   commentsCount: number;
   sharesCount?: number;
+  repostsCount?: number;
+  repostedByMe?: boolean;
+  repostedBy?: {
+    id: string;
+    fullName: string;
+    nickname: string;
+    profilePhoto?: string | null;
+    repostedAt: number;
+  } | null;
+  feedEntryId?: string;
   bookmarksCount?: number;
   bookmarkedByMe?: boolean;
   isFollowingAuthor?: boolean;
@@ -774,6 +784,9 @@ export interface UserStatusItem {
   viewsCount: number;
   isReshared?: boolean;
   resharedFromName?: string | null;
+  resharedFromUserId?: string | null;
+  originalStatusId?: string | null;
+  originalPostId?: string | null;
   likedByMe?: boolean;
   likesCount?: number;
 }

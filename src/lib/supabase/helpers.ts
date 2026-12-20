@@ -735,7 +735,7 @@ export async function getMetaStoreJson<T>(keyId: string, fallbackValue: T): Prom
 }
 
 export async function setMetaStoreJson(keyId: string, nameLabel: string, value: unknown): Promise<void> {
-  await supabase.from('school_updates_channel').upsert(
+  const { error } = await supabase.from('school_updates_channel').upsert(
     {
       id: keyId,
       name: nameLabel,
@@ -745,6 +745,9 @@ export async function setMetaStoreJson(keyId: string, nameLabel: string, value: 
     },
     { onConflict: 'id' },
   );
+  if (error) {
+    throw new Error(error.message || 'Could not save metadata.');
+  }
 }
 
 export const HOME_ANNOUNCEMENT_KEY = '__meta_home_announcement';

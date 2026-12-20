@@ -158,6 +158,7 @@ export function HomePage({
   const [addStatusOpen, setAddStatusOpen] = useState(false);
   const [statusViewerState, setStatusViewerState] = useState<{
     userId: string;
+    initialStatusId?: string | null;
     nonce: number;
     overrideGroup?: UserStatusGroup | null;
   } | null>(null);
@@ -331,6 +332,23 @@ export function HomePage({
       // Keep existing/cached statuses on transient network issue / timeout
     }
   }, [token, user.id]);
+
+  // Keep status rings fresh across users on focus, visibility change, and periodic background poll
+  useEffect(() => {
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchStatuses();
+      }
+    };
+    const interval = window.setInterval(refreshIfVisible, 20000);
+    window.addEventListener('focus', refreshIfVisible);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshIfVisible);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+    };
+  }, [fetchStatuses]);
 
   const fetchAnnouncementBanner = useCallback(async () => {
     try {
@@ -606,6 +624,9 @@ export function HomePage({
     setActiveTab(tab);
     setSubViewStack([]);
     void fetchUnreadCounts();
+    if (tab === 'home' || tab === 'profile') {
+      void fetchStatuses();
+    }
   }
 
   function pushSubView(view: Exclude<SubView, null>) {
@@ -619,6 +640,7 @@ export function HomePage({
     if (currentSubView?.type === 'chat' && currentSubView.partner === null) return;
     resetLegalUrlIfNeeded();
     setSubViewStack([{ type: 'chat', partner: null }]);
+    void fetchStatuses();
   }
 
   function openDirectChat(partner: UserSummary, marketItem?: MarketplaceItem | null) {
@@ -631,6 +653,7 @@ export function HomePage({
       chatId,
       marketItem: marketItem ?? null,
     });
+    void fetchStatuses();
     void fetchWithTimeout(
       `/api/messages/room/${encodeURIComponent(partner.id)}`,
       {
@@ -727,6 +750,65 @@ export function HomePage({
     setFollowingPosts((prev) => prev.map(updater));
   }
 
+  function handleRepostUpdated(
+    postId: string,
+    reposted: boolean,
+    repostsCount: number,
+    repostedAt: number | null,
+  ) {
+    const sortFeed = (list: Post[], keepPinned: boolean) =>
+      [...list].sort((a, b) => {
+        if (keepPinned) {
+          const aPin = a.isPinned ? 1 : 0;
+          const bPin = b.isPinned ? 1 : 0;
+          if (aPin !== bPin) return bPin - aPin;
+          if (aPin === 1 && bPin === 1) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
+        }
+        const aTime = a.repostedBy ? a.repostedBy.repostedAt : a.createdAt;
+        const bTime = b.repostedBy ? b.repostedBy.repostedAt : b.createdAt;
+        return bTime - aTime;
+      });
+
+    const updater = (p: Post): Post => {
+      if (p.id !== postId) return p;
+      if (reposted) {
+        return {
+          ...p,
+          repostedByMe: true,
+          repostsCount,
+          feedEntryId: `repost-${user.id}-${p.id}`,
+          repostedBy: {
+            id: user.id,
+            fullName: user.fullName,
+            nickname: user.nickname,
+            profilePhoto: user.profilePhoto,
+            repostedAt: repostedAt ?? Date.now(),
+          },
+        };
+      }
+      const nextRepostedBy = p.repostedBy?.id === user.id ? null : p.repostedBy;
+      return {
+        ...p,
+        repostedByMe: false,
+        repostsCount,
+        feedEntryId: nextRepostedBy ? p.feedEntryId : p.id,
+        repostedBy: nextRepostedBy,
+      };
+    };
+
+    const inCurrentFeed = posts.some((p) => p.id === postId);
+    setPosts((prev) => sortFeed(prev.map(updater), true));
+    setFollowingPosts((prev) => sortFeed(prev.map(updater), false));
+    void updateCachedPostInFeed(user.id, postId, (p) => ({
+      ...p,
+      repostedByMe: reposted,
+      repostsCount,
+    }));
+    if (reposted && !inCurrentFeed) {
+      void fetchFeed(true);
+    }
+  }
+
   function handleProfileOrPhotoUpdated(updatedUser: User) {
     onUserUpdated(updatedUser);
     setProfileRefreshKey((k) => k + 1);
@@ -807,6 +889,46 @@ export function HomePage({
     });
   }, []);
 
+  const handleStatusLikeChanged = useCallback(
+    (statusId: string, likedByMe: boolean, likesCount: number) => {
+      setMyStatusGroup((prev) => {
+        if (!prev || !prev.items.some((it) => it.id === statusId)) return prev;
+        return {
+          ...prev,
+          items: prev.items.map((it) =>
+            it.id === statusId ? { ...it, likedByMe, likesCount } : it,
+          ),
+        };
+      });
+      setStatusGroups((prev) =>
+        prev.map((grp) => {
+          if (!grp.items.some((it) => it.id === statusId)) return grp;
+          return {
+            ...grp,
+            items: grp.items.map((it) =>
+              it.id === statusId ? { ...it, likedByMe, likesCount } : it,
+            ),
+          };
+        }),
+      );
+      setStatusViewerState((prev) => {
+        if (!prev?.overrideGroup || !prev.overrideGroup.items.some((it) => it.id === statusId)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          overrideGroup: {
+            ...prev.overrideGroup,
+            items: prev.overrideGroup.items.map((it) =>
+              it.id === statusId ? { ...it, likedByMe, likesCount } : it,
+            ),
+          },
+        };
+      });
+    },
+    [],
+  );
+
   const handleStatusDeleted = useCallback((statusId: string) => {
     setMyStatusGroup((prev) => {
       if (!prev) return null;
@@ -863,16 +985,129 @@ export function HomePage({
     (targetUserId: string, groupOverride?: UserStatusGroup | null) => {
       if (groupOverride) {
         upsertStatusGroupForUser(targetUserId, groupOverride);
-      } else {
-        void fetchStatuses();
+        setStatusViewerState((prev) => ({
+          userId: targetUserId,
+          initialStatusId: null,
+          nonce: (prev?.nonce ?? 0) + 1,
+          overrideGroup: groupOverride,
+        }));
+        return;
       }
-      setStatusViewerState((prev) => ({
-        userId: targetUserId,
-        nonce: (prev?.nonce ?? 0) + 1,
-        overrideGroup: groupOverride ?? null,
-      }));
+
+      const existing =
+        targetUserId === user.id
+          ? myStatusGroup
+          : statusGroups.find((g) => g.user.id === targetUserId) ?? null;
+      const now = Date.now();
+      const existingActive = existing
+        ? existing.items.filter((item) => item.expiresAt > now)
+        : [];
+      if (existing && existingActive.length > 0) {
+        const cleanGroup: UserStatusGroup = {
+          ...existing,
+          items: existingActive,
+          hasUnviewed: existingActive.some((item) => !item.viewedByMe),
+        };
+        setStatusViewerState((prev) => ({
+          userId: targetUserId,
+          initialStatusId: null,
+          nonce: (prev?.nonce ?? 0) + 1,
+          overrideGroup: cleanGroup,
+        }));
+        void fetchStatuses();
+        return;
+      }
+
+      // Fetch directly so we never open the wrong user's status
+      void (async () => {
+        try {
+          const res = await fetchWithTimeout(
+            `/api/statuses/user/${encodeURIComponent(targetUserId)}`,
+            { headers: { Authorization: `Bearer ${token}` } },
+            DEFAULT_FETCH_TIMEOUT_MS,
+          );
+          if (!res.ok) {
+            showToast('This status is no longer available');
+            return;
+          }
+          const data = (await res.json().catch(() => ({}))) as {
+            statusGroup?: UserStatusGroup | null;
+          };
+          const rawGroup = data.statusGroup ?? null;
+          const freshNow = Date.now();
+          const freshItems = rawGroup
+            ? rawGroup.items.filter((item) => item.expiresAt > freshNow)
+            : [];
+          if (!rawGroup || freshItems.length === 0) {
+            upsertStatusGroupForUser(targetUserId, null);
+            showToast('This status is no longer available');
+            return;
+          }
+          const freshGroup: UserStatusGroup = {
+            ...rawGroup,
+            items: freshItems,
+            hasUnviewed: freshItems.some((item) => !item.viewedByMe),
+          };
+          upsertStatusGroupForUser(targetUserId, freshGroup);
+          setStatusViewerState((prev) => ({
+            userId: targetUserId,
+            initialStatusId: null,
+            nonce: (prev?.nonce ?? 0) + 1,
+            overrideGroup: freshGroup,
+          }));
+        } catch {
+          showToast('Could not open status. Check your connection.');
+        }
+      })();
     },
-    [fetchStatuses, upsertStatusGroupForUser],
+    [fetchStatuses, myStatusGroup, showToast, statusGroups, token, upsertStatusGroupForUser, user.id],
+  );
+
+  const openStatusReply = useCallback(
+    async (statusAuthorId: string, statusId: string) => {
+      try {
+        const res = await fetchWithTimeout(
+          `/api/statuses/user/${encodeURIComponent(statusAuthorId)}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        if (!res.ok) {
+          showToast('This status is no longer available');
+          return;
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          statusGroup?: UserStatusGroup | null;
+        };
+        const rawGroup = data.statusGroup ?? null;
+        const now = Date.now();
+        const freshItems = rawGroup
+          ? rawGroup.items.filter((item) => item.expiresAt > now)
+          : [];
+        if (!rawGroup || !freshItems.some((item) => item.id === statusId)) {
+          upsertStatusGroupForUser(
+            statusAuthorId,
+            rawGroup && freshItems.length > 0 ? { ...rawGroup, items: freshItems } : null,
+          );
+          showToast('This status is no longer available');
+          return;
+        }
+        const freshGroup: UserStatusGroup = {
+          ...rawGroup,
+          items: freshItems,
+          hasUnviewed: freshItems.some((item) => !item.viewedByMe),
+        };
+        upsertStatusGroupForUser(statusAuthorId, freshGroup);
+        setStatusViewerState((prev) => ({
+          userId: statusAuthorId,
+          initialStatusId: statusId,
+          nonce: (prev?.nonce ?? 0) + 1,
+          overrideGroup: freshGroup,
+        }));
+      } catch {
+        showToast('Could not open status. Check your connection.');
+      }
+    },
+    [token, showToast, upsertStatusGroupForUser],
   );
 
   const hasActiveStatusForUser = useCallback(
@@ -900,6 +1135,11 @@ export function HomePage({
             refreshKey={profileRefreshKey}
             statusSyncKey={statusSyncKey}
             hasActiveStatus={hasActiveStatusForUser(currentSubView.userId)}
+            parentStatusGroup={
+              currentSubView.userId === user.id
+                ? myStatusGroup
+                : statusGroups.find((g) => g.user.id === currentSubView.userId) ?? null
+            }
             onStatusGroupLoaded={upsertStatusGroupForUser}
             onOpenStatus={openStatusFromProfile}
             onBack={popSubView}
@@ -908,6 +1148,8 @@ export function HomePage({
             onOpenProfile={openUserProfile}
             onOpenPhoto={setPhotoTarget}
             onShareToast={showToast}
+            onBookmarkUpdated={handleBookmarkUpdated}
+            onRepostUpdated={handleRepostUpdated}
           />
         );
       }
@@ -974,7 +1216,8 @@ export function HomePage({
             initialChatId={currentSubView.chatId ?? null}
             initialMarketItem={currentSubView.marketItem ?? null}
             statusGroups={viewerGroups}
-            onOpenStatus={(userId) => setStatusViewerState({ userId, nonce: Date.now() })}
+            onOpenStatus={(userId) => openStatusFromProfile(userId)}
+            onOpenStatusReply={(authorId, statusId) => void openStatusReply(authorId, statusId)}
             canGoBack
             onBack={popSubView}
             onOpenProfile={openUserProfile}
@@ -1134,13 +1377,7 @@ export function HomePage({
             onBack={popSubView}
             onOpenProfile={openUserProfile}
             onOpenPost={(postId) => pushSubView({ type: 'post', postId })}
-            onOpenStatus={(targetUserId) => {
-              void fetchStatuses();
-              setStatusViewerState((prev) => ({
-                userId: targetUserId,
-                nonce: (prev?.nonce ?? 0) + 1,
-              }));
-            }}
+            onOpenStatus={(targetUserId) => openStatusFromProfile(targetUserId)}
             onOpenEvent={(eventId) => pushSubView({ type: 'events', eventId })}
             onOpenMarketplace={(itemId) => pushSubView({ type: 'marketplace', itemId })}
             onOpenRealGist={() => pushSubView({ type: 'real-gist' })}
@@ -1162,6 +1399,7 @@ export function HomePage({
             onPostUpdated={handlePostUpdated}
             onPostDeleted={handlePostDeleted}
             onShareToast={showToast}
+            onRepostUpdated={handleRepostUpdated}
           />
         );
       }
@@ -1177,6 +1415,7 @@ export function HomePage({
           refreshKey={profileRefreshKey}
           statusSyncKey={statusSyncKey}
           hasActiveStatus={hasActiveStatusForUser(user.id)}
+          parentStatusGroup={myStatusGroup}
           onStatusGroupLoaded={upsertStatusGroupForUser}
           onOpenStatus={openStatusFromProfile}
           onBack={() => selectTab('home')}
@@ -1185,6 +1424,8 @@ export function HomePage({
           onOpenProfile={openUserProfile}
           onOpenPhoto={setPhotoTarget}
           onShareToast={showToast}
+          onBookmarkUpdated={handleBookmarkUpdated}
+          onRepostUpdated={handleRepostUpdated}
         />
       );
     }
@@ -1283,11 +1524,11 @@ export function HomePage({
           groups={statusGroups}
           onAddStatus={() => setAddStatusOpen(true)}
           onOpenGroup={(targetUserId) => {
-            setStatusViewerState((prev) => ({
-              userId: targetUserId,
-              nonce: (prev?.nonce ?? 0) + 1,
-              overrideGroup: null,
-            }));
+            const grp =
+              targetUserId === user.id
+                ? myStatusGroup
+                : statusGroups.find((g) => g.user.id === targetUserId) ?? null;
+            openStatusFromProfile(targetUserId, grp);
           }}
         />
 
@@ -1380,7 +1621,7 @@ export function HomePage({
           <div className="space-y-4">
             {activePosts.map((post) => (
               <PostCard
-                key={post.id}
+                key={post.feedEntryId || post.id}
                 post={post}
                 token={token}
                 currentUserId={user.id}
@@ -1389,6 +1630,7 @@ export function HomePage({
                 onCommentAdded={handleCommentAdded}
                 onCommentMutated={handleCommentMutated}
                 onShareUpdated={handleShareUpdated}
+                onRepostUpdated={handleRepostUpdated}
                 onBookmarkUpdated={handleBookmarkUpdated}
                 onPostUpdated={handlePostUpdated}
                 onPostDeleted={handlePostDeleted}
@@ -1804,12 +2046,14 @@ export function HomePage({
           key={`${statusViewerState.userId}-${statusViewerState.nonce}`}
           groups={viewerGroups}
           initialUserId={statusViewerState.userId}
+          initialStatusId={statusViewerState.initialStatusId ?? null}
           currentUserId={user.id}
           currentUserIsOwner={user.isOwner}
           token={token}
           onClose={() => setStatusViewerState(null)}
           onStatusViewed={handleStatusViewed}
           onStatusDeleted={handleStatusDeleted}
+          onStatusLikeChanged={handleStatusLikeChanged}
           onOpenProfile={openUserProfile}
           onReplySentOpenChat={(partner) => void openDirectChat(partner)}
           onStatusReshared={() => {

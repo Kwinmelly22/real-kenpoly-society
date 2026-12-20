@@ -11,6 +11,7 @@ import {
   Mic,
   MoreVertical,
   Pin,
+  Repeat2,
   Send,
   Share2,
   Trash2,
@@ -34,6 +35,14 @@ import {
   buildThreadedComments,
 } from './CommentControls';
 import { FullscreenMediaModal, PostVideoPlayer, SwipeablePhotoGallery } from './MediaViewer';
+import {
+  MentionSuggestions,
+  MentionText,
+  applyMentionSelection,
+  findActiveMention,
+  type ActiveMentionMatch,
+} from './MentionText';
+import { PostShareSheet } from './PostShareSheet';
 
 const MAX_COMMENT_PHOTOS = 5;
 
@@ -46,6 +55,12 @@ interface PostCardProps {
   onCommentAdded: (postId: string, comment: PostComment, commentsCount: number) => void;
   onCommentMutated?: (postId: string, comments: PostComment[], commentsCount: number) => void;
   onShareUpdated?: (postId: string, sharesCount: number) => void;
+  onRepostUpdated?: (
+    postId: string,
+    reposted: boolean,
+    repostsCount: number,
+    repostedAt: number | null,
+  ) => void;
   onBookmarkUpdated?: (postId: string, bookmarked: boolean, bookmarksCount: number) => void;
   onPostUpdated: (updatedPost: Post) => void;
   onPostDeleted: (postId: string) => void;
@@ -65,6 +80,7 @@ export function PostCard({
   onCommentAdded,
   onCommentMutated,
   onShareUpdated,
+  onRepostUpdated,
   onBookmarkUpdated,
   onPostUpdated,
   onPostDeleted,
@@ -122,6 +138,8 @@ export function PostCard({
   const [pinBusy, setPinBusy] = useState(false);
   const [reportBusy, setReportBusy] = useState(false);
   const [bookmarkBusy, setBookmarkBusy] = useState(false);
+  const [shareSheetOpen, setShareSheetOpen] = useState(false);
+  const [activeMention, setActiveMention] = useState<ActiveMentionMatch | null>(null);
   const [heartBursts, setHeartBursts] = useState<Array<{ id: number; x: number; y: number }>>([]);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -134,6 +152,7 @@ export function PostCard({
   const burstIdRef = useRef<number>(0);
   const mediaContainerRef = useRef<HTMLDivElement | null>(null);
   const commentInputRef = useRef<HTMLInputElement | null>(null);
+  const inlineCommentInputRef = useRef<HTMLInputElement | null>(null);
   const commentLastTapRef = useRef<{ id: string; time: number }>({ id: '', time: 0 });
 
   const isPostOwner = post.userId === currentUserId;
@@ -492,6 +511,7 @@ export function PostCard({
         return;
       }
       setCommentText('');
+      setActiveMention(null);
       setReplyingTo(null);
       clearCommentAttachments();
       const added = data.comment as PostComment;
@@ -517,9 +537,37 @@ export function PostCard({
       }
       return prev || mention;
     });
+    setActiveMention(null);
     window.setTimeout(() => {
       commentInputRef.current?.focus();
     }, 30);
+  }
+
+  function updateMentionFromInput(value: string, cursorPos: number | null) {
+    setCommentText(value);
+    setCommentError('');
+    setActiveMention(findActiveMention(value, cursorPos));
+  }
+
+  function handleSelectMention(nickname: string, focusInline: boolean) {
+    if (!activeMention) return;
+    const nextText = applyMentionSelection(commentText, activeMention, nickname);
+    setCommentText(nextText);
+    setActiveMention(null);
+    window.setTimeout(() => {
+      const target = focusInline ? inlineCommentInputRef.current : commentInputRef.current;
+      target?.focus();
+    }, 10);
+  }
+
+  const knownCommentUsers = new Map<string, string>();
+  if (post.author.nickname) {
+    knownCommentUsers.set(post.author.nickname.trim().toLowerCase(), post.author.id);
+  }
+  for (const c of localComments) {
+    if (c.author.nickname) {
+      knownCommentUsers.set(c.author.nickname.trim().toLowerCase(), c.author.id);
+    }
   }
 
   function syncCommentsChange(nextComments: PostComment[], nextCount: number) {
@@ -856,45 +904,8 @@ export function PostCard({
     }
   }
 
-  async function handleShare() {
-    const shareText = `${post.author.fullName} (@${post.author.nickname}) on Real Kenpoly Society${
-      post.caption ? `: "${post.caption}"` : ''
-    }`;
-    const link = `${window.location.origin}/?post=${encodeURIComponent(post.id)}`;
-    void fetchWithTimeout(
-      `/api/posts/${encodeURIComponent(post.id)}/share`,
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      },
-      DEFAULT_FETCH_TIMEOUT_MS,
-    )
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && typeof data.sharesCount === 'number') {
-          onShareUpdated?.(post.id, data.sharesCount);
-        }
-      })
-      .catch(() => {});
-
-    try {
-      if (navigator.share) {
-        await navigator.share({
-          title: 'Real Kenpoly Society',
-          text: shareText,
-          url: link,
-        });
-        return;
-      }
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(`${shareText} ${link}`);
-        onShareToast('Post link copied to share.');
-        return;
-      }
-      onShareToast('Ready to share.');
-    } catch {
-      // Ignore cancelled share sheet
-    }
+  function handleShare() {
+    setShareSheetOpen(true);
   }
 
   const photoUrls =
@@ -913,6 +924,19 @@ export function PostCard({
           <Pin size={12} />
           <span>Pinned Post</span>
         </div>
+      )}
+
+      {post.repostedBy && (
+        <button
+          type="button"
+          onClick={() => onOpenProfile(post.repostedBy!.id)}
+          className="w-full px-4 pt-2.5 pb-0 flex items-center gap-1.5 text-[11px] font-bold text-[#7C3AED] dark:text-[#C4B5FD] hover:underline text-left cursor-pointer"
+        >
+          <Repeat2 size={13} strokeWidth={2.4} className="shrink-0" />
+          <span className="truncate">
+            Reposted by {post.repostedBy.id === currentUserId ? 'you' : post.repostedBy.fullName}
+          </span>
+        </button>
       )}
 
       {/* Post Header */}
@@ -1257,11 +1281,23 @@ export function PostCard({
         </button>
       </div>
 
-      {/* Likes Count */}
-      <div className="px-4 pb-1 flex items-center gap-3 text-sm font-bold text-zinc-900 dark:text-white tabular-nums">
+      {/* Likes, Reposts & Shares Count */}
+      <div className="px-4 pb-1 flex items-center flex-wrap gap-x-2.5 gap-y-0.5 text-sm font-bold text-zinc-900 dark:text-white tabular-nums">
         <span>
           {post.likesCount.toLocaleString()} {post.likesCount === 1 ? 'like' : 'likes'}
         </span>
+        {(post.repostsCount ?? 0) > 0 && (
+          <span
+            className={`text-xs font-semibold inline-flex items-center gap-1 ${
+              post.repostedByMe
+                ? 'text-[#7C3AED] dark:text-[#A855F7]'
+                : 'text-zinc-500 dark:text-zinc-400'
+            }`}
+          >
+            · <Repeat2 size={12} /> {post.repostsCount}{' '}
+            {post.repostsCount === 1 ? 'repost' : 'reposts'}
+          </span>
+        )}
         {(post.sharesCount ?? 0) > 0 && (
           <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
             · {post.sharesCount} {post.sharesCount === 1 ? 'share' : 'shares'}
@@ -1296,32 +1332,44 @@ export function PostCard({
 
       {/* Inline always-visible Add comment box when comments drawer is closed */}
       {!commentsOpen && (
-        <form
-          onSubmit={(e) => {
-            void handleAddComment(e);
-            setCommentsOpen(true);
-          }}
-          className="px-3.5 pb-3 pt-1 flex items-center gap-2 border-t border-zinc-100 dark:border-[#221F2D]"
-        >
-          <input
-            type="text"
-            maxLength={500}
-            value={commentText}
-            onChange={(e) => {
-              setCommentText(e.target.value);
-              setCommentError('');
+        <div className="border-t border-zinc-100 dark:border-[#221F2D]">
+          {activeMention && (
+            <div className="px-3.5 pt-2">
+              <MentionSuggestions
+                query={activeMention.query}
+                token={token}
+                onSelect={(u) => handleSelectMention(u.nickname, true)}
+              />
+            </div>
+          )}
+          <form
+            onSubmit={(e) => {
+              void handleAddComment(e);
+              setCommentsOpen(true);
             }}
-            placeholder="Add a comment..."
-            className="flex-1 min-w-0 min-h-[38px] bg-transparent text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={commenting || !commentText.trim()}
-            className="text-xs font-bold text-[#7C3AED] dark:text-[#A855F7] hover:text-[#6D28D9] disabled:opacity-40 px-2 py-1 cursor-pointer shrink-0"
+            className="px-3.5 pb-3 pt-1 flex items-center gap-2"
           >
-            {commenting ? 'Posting...' : 'Post'}
-          </button>
-        </form>
+            <input
+              ref={inlineCommentInputRef}
+              type="text"
+              maxLength={500}
+              value={commentText}
+              onChange={(e) => updateMentionFromInput(e.target.value, e.target.selectionStart)}
+              onClick={(e) =>
+                setActiveMention(findActiveMention(commentText, e.currentTarget.selectionStart))
+              }
+              placeholder="Add a comment..."
+              className="flex-1 min-w-0 min-h-[38px] bg-transparent text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={commenting || !commentText.trim()}
+              className="text-xs font-bold text-[#7C3AED] dark:text-[#A855F7] hover:text-[#6D28D9] disabled:opacity-40 px-2 py-1 cursor-pointer shrink-0"
+            >
+              {commenting ? 'Posting...' : 'Post'}
+            </button>
+          </form>
+        </div>
       )}
 
       {/* Expandable Comments Section */}
@@ -1393,7 +1441,15 @@ export function PostCard({
                           >
                             {comment.author.fullName} (@{comment.author.nickname})
                           </button>
-                          {comment.content}
+                          <MentionText
+                            text={comment.content}
+                            token={token}
+                            knownUsers={knownCommentUsers}
+                            onOpenProfile={onOpenProfile}
+                            onNotFound={(username) =>
+                              onShareToast(`Could not find @${username}.`)
+                            }
+                          />
                         </p>
                       )}
 
@@ -1594,67 +1650,81 @@ export function PostCard({
               </button>
             </div>
           ) : (
-            <form onSubmit={handleAddComment} className="flex items-center gap-1.5 pt-1">
-              {!commentVideo && (
-                <button
-                  type="button"
-                  onClick={() => commentPhotoInputRef.current?.click()}
-                  disabled={commenting || commentPhotos.length >= MAX_COMMENT_PHOTOS}
-                  aria-label="Add photos to comment"
-                  title="Attach photos"
-                  className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
-                >
-                  <ImageIcon size={18} />
-                </button>
+            <div className="space-y-1.5">
+              {activeMention && (
+                <MentionSuggestions
+                  query={activeMention.query}
+                  token={token}
+                  onSelect={(u) => handleSelectMention(u.nickname, false)}
+                />
               )}
-              {commentPhotos.length === 0 && (
+              <form onSubmit={handleAddComment} className="flex items-center gap-1.5 pt-1">
+                {!commentVideo && (
+                  <button
+                    type="button"
+                    onClick={() => commentPhotoInputRef.current?.click()}
+                    disabled={commenting || commentPhotos.length >= MAX_COMMENT_PHOTOS}
+                    aria-label="Add photos to comment"
+                    title="Attach photos"
+                    className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <ImageIcon size={18} />
+                  </button>
+                )}
+                {commentPhotos.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => commentVideoInputRef.current?.click()}
+                    disabled={commenting || Boolean(commentVideo)}
+                    aria-label="Add video to comment"
+                    title="Attach video (1s-30s)"
+                    className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <Video size={18} />
+                  </button>
+                )}
+                {commentPhotos.length === 0 && !commentVideo && (
+                  <button
+                    type="button"
+                    onClick={startVoiceRecording}
+                    disabled={commenting}
+                    aria-label="Record voice comment"
+                    title="Record voice note"
+                    className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <Mic size={18} />
+                  </button>
+                )}
+                <input
+                  ref={commentInputRef}
+                  type="text"
+                  maxLength={500}
+                  placeholder={replyingTo ? `Reply to @${replyingTo.author.nickname}...` : 'Write a comment...'}
+                  value={commentText}
+                  onChange={(e) => updateMentionFromInput(e.target.value, e.target.selectionStart)}
+                  onClick={(e) =>
+                    setActiveMention(findActiveMention(commentText, e.currentTarget.selectionStart))
+                  }
+                  onKeyUp={(e) => {
+                    if (e.key === 'Escape') {
+                      setActiveMention(null);
+                    }
+                  }}
+                  className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#181522] px-3 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#7C3AED]"
+                />
                 <button
-                  type="button"
-                  onClick={() => commentVideoInputRef.current?.click()}
-                  disabled={commenting || Boolean(commentVideo)}
-                  aria-label="Add video to comment"
-                  title="Attach video (1s-30s)"
-                  className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
+                  type="submit"
+                  disabled={
+                    commenting ||
+                    (!commentText.trim() && commentPhotos.length === 0 && !commentVideo)
+                  }
+                  aria-label="Send comment"
+                  className="min-w-[44px] min-h-[44px] px-3.5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-45 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
                 >
-                  <Video size={18} />
+                  <Send size={17} />
                 </button>
-              )}
-              {commentPhotos.length === 0 && !commentVideo && (
-                <button
-                  type="button"
-                  onClick={startVoiceRecording}
-                  disabled={commenting}
-                  aria-label="Record voice comment"
-                  title="Record voice note"
-                  className="min-w-[38px] min-h-[44px] rounded-xl text-[#4C1D95] dark:text-[#C4B5FD] hover:bg-white dark:hover:bg-[#1E1633] disabled:opacity-45 flex items-center justify-center shrink-0 cursor-pointer"
-                >
-                  <Mic size={18} />
-                </button>
-              )}
-              <input
-                ref={commentInputRef}
-                type="text"
-                maxLength={500}
-                placeholder={replyingTo ? `Reply to @${replyingTo.author.nickname}...` : 'Write a comment...'}
-                value={commentText}
-                onChange={(e) => {
-                  setCommentText(e.target.value);
-                  setCommentError('');
-                }}
-                className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-zinc-200 dark:border-[#2E2A3B] bg-white dark:bg-[#181522] px-3 py-2 text-base text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#7C3AED]"
-              />
-              <button
-                type="submit"
-                disabled={
-                  commenting ||
-                  (!commentText.trim() && commentPhotos.length === 0 && !commentVideo)
-                }
-                aria-label="Send comment"
-                className="min-w-[44px] min-h-[44px] px-3.5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-45 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
-              >
-                <Send size={17} />
-              </button>
-            </form>
+              </form>
+            </div>
           )}
         </div>
       )}
@@ -1698,6 +1768,18 @@ export function PostCard({
         images={viewerImages}
         initialIndex={viewerIndex}
         onClose={() => setViewerImages(null)}
+      />
+
+      <PostShareSheet
+        post={shareSheetOpen ? post : null}
+        currentUserId={currentUserId}
+        token={token}
+        onClose={() => setShareSheetOpen(false)}
+        onShareCountUpdated={(pid, count) => onShareUpdated?.(pid, count)}
+        onRepostUpdated={(pid, reposted, repostsCount, repostedAt) =>
+          onRepostUpdated?.(pid, reposted, repostsCount, repostedAt)
+        }
+        onToast={onShareToast}
       />
     </article>
   );

@@ -126,6 +126,109 @@ export async function handleSocialRoutes(
     return jsonResponse({ users });
   }
 
+  // @Mention autocomplete suggestions prioritized by followers, following, and DM partners
+  if (path === '/api/users/mentions' && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const currentUserId = auth.user.id;
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase().replace(/^@/, '');
+    const blockedSet = await getBlockedUserIdsFor(currentUserId);
+
+    const [
+      { data: followingRows },
+      { data: followerRows },
+      { data: sentMsgRows },
+      { data: recvMsgRows },
+      { data: allProfiles },
+      badgeMap,
+    ] = await Promise.all([
+      supabase.from('follows').select('following_id').eq('follower_id', currentUserId),
+      supabase.from('follows').select('follower_id').eq('following_id', currentUserId),
+      supabase
+        .from('messages')
+        .select('receiver_id')
+        .eq('sender_id', currentUserId)
+        .limit(300),
+      supabase
+        .from('messages')
+        .select('sender_id')
+        .eq('receiver_id', currentUserId)
+        .limit(300),
+      supabase
+        .from('profiles')
+        .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+        .limit(400),
+      getArtistBadgesMap(),
+    ]);
+
+    const priorityIds = new Set<string>();
+    const addId = (id: unknown) => {
+      const s = typeof id === 'string' ? id : '';
+      if (s && s !== currentUserId && !blockedSet.has(s)) priorityIds.add(s);
+    };
+    for (const r of (followingRows as Array<{ following_id: string }> | null) ?? []) addId(r.following_id);
+    for (const r of (followerRows as Array<{ follower_id: string }> | null) ?? []) addId(r.follower_id);
+    for (const r of (sentMsgRows as Array<{ receiver_id: string }> | null) ?? []) addId(r.receiver_id);
+    for (const r of (recvMsgRows as Array<{ sender_id: string }> | null) ?? []) addId(r.sender_id);
+
+    const profiles = (Array.isArray(allProfiles) ? (allProfiles as RawProfileRow[]) : []).filter(
+      (p) => p.id !== currentUserId && !blockedSet.has(p.id),
+    );
+
+    const matchesQuery = (p: RawProfileRow) => {
+      if (!q) return true;
+      const fn = (p.full_name || '').toLowerCase();
+      const nn = (p.nickname || '').toLowerCase();
+      return nn.includes(q) || fn.includes(q);
+    };
+
+    const prioritized = profiles.filter((p) => priorityIds.has(p.id) && matchesQuery(p));
+    const others = q
+      ? profiles.filter((p) => !priorityIds.has(p.id) && matchesQuery(p))
+      : [];
+
+    const sortByName = (a: RawProfileRow, b: RawProfileRow) => {
+      if (q) {
+        const aStarts = (a.nickname || '').toLowerCase().startsWith(q) ? 0 : 1;
+        const bStarts = (b.nickname || '').toLowerCase().startsWith(q) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+      }
+      return (a.nickname || a.full_name || '').localeCompare(b.nickname || b.full_name || '');
+    };
+
+    prioritized.sort(sortByName);
+    others.sort(sortByName);
+
+    const combined = [...prioritized, ...others]
+      .slice(0, 12)
+      .map((r) => applyArtistBadgeToUserSummary(formatUserSummary(r), badgeMap));
+
+    return jsonResponse({ users: combined });
+  }
+
+  // Resolve @username mention tap to user profile
+  const byNickMatch = path.match(/^\/api\/users\/by-nickname\/([^/]+)$/);
+  if (byNickMatch && method === 'GET') {
+    const auth = await getAuthUserFromRequest(init?.headers);
+    if (!auth) return errorResponse('Authentication required.', 401);
+    const targetNick = decodeURIComponent(byNickMatch[1]).trim().replace(/^@/, '').toLowerCase();
+    if (!targetNick) return errorResponse('Username required.', 400);
+
+    const blockedSet = await getBlockedUserIdsFor(auth.user.id);
+    const { data } = await supabase
+      .from('profiles')
+      .select('id, full_name, nickname, department, level, profile_picture_url, is_owner')
+      .limit(500);
+    const found = (Array.isArray(data) ? (data as RawProfileRow[]) : []).find(
+      (r) => (r.nickname || '').trim().toLowerCase() === targetNick,
+    );
+    if (!found || blockedSet.has(found.id)) {
+      return errorResponse('User not found.', 404);
+    }
+    const badgeMap = await getArtistBadgesMap();
+    return jsonResponse({ user: applyArtistBadgeToUserSummary(formatUserSummary(found), badgeMap) });
+  }
+
   if (path === '/api/search' && method === 'GET') {
     const auth = await getAuthUserFromRequest(init?.headers);
     if (!auth) return errorResponse('Authentication required.', 401);

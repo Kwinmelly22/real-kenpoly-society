@@ -32,12 +32,14 @@ import { setFeedVideosSuspended } from './MediaViewer';
 interface StatusViewerModalProps {
   groups: UserStatusGroup[];
   initialUserId: string;
+  initialStatusId?: string | null;
   currentUserId: string;
   currentUserIsOwner: boolean;
   token: string;
   onClose: () => void;
   onStatusViewed: (statusId: string) => void;
   onStatusDeleted: (statusId: string) => void;
+  onStatusLikeChanged?: (statusId: string, likedByMe: boolean, likesCount: number) => void;
   onOpenProfile: (userId: string) => void;
   onReplySentOpenChat?: (partner: UserSummary) => void;
   onStatusReshared?: () => void;
@@ -58,15 +60,33 @@ const CAMPUS_STICKERS: Array<{ id: string; emoji: string; label: string }> = [
   { id: 'stk-crown', emoji: '👑', label: 'Legend' },
 ];
 
-function computeInitialIndices(groups: UserStatusGroup[], initialUserId: string) {
+function computeInitialIndices(
+  groups: UserStatusGroup[],
+  initialUserId: string,
+  initialStatusId?: string | null,
+) {
   const foundIdx = groups.findIndex((g) => g.user.id === initialUserId);
-  const startGroupIdx = foundIdx >= 0 ? foundIdx : 0;
-  const targetGroup = groups[startGroupIdx];
+  if (foundIdx < 0) {
+    return {
+      groupIndex: -1,
+      itemIndex: 0,
+    };
+  }
+  const targetGroup = groups[foundIdx];
+  if (initialStatusId && targetGroup) {
+    const exactIdx = targetGroup.items.findIndex((item) => item.id === initialStatusId);
+    if (exactIdx >= 0) {
+      return {
+        groupIndex: foundIdx,
+        itemIndex: exactIdx,
+      };
+    }
+  }
   const firstUnviewedIdx = targetGroup
     ? targetGroup.items.findIndex((item) => !item.viewedByMe)
     : -1;
   return {
-    groupIndex: startGroupIdx,
+    groupIndex: foundIdx,
     itemIndex: firstUnviewedIdx >= 0 ? firstUnviewedIdx : 0,
   };
 }
@@ -80,18 +100,20 @@ function isPureEmojiMessage(value: string): boolean {
 export function StatusViewerModal({
   groups,
   initialUserId,
+  initialStatusId = null,
   currentUserId,
   token,
   onClose,
   onStatusViewed,
   onStatusDeleted,
+  onStatusLikeChanged,
   onOpenProfile,
   onReplySentOpenChat,
   onStatusReshared,
   onToast,
 }: StatusViewerModalProps) {
-  const initialPos = computeInitialIndices(groups, initialUserId);
-  const [groupIndex, setGroupIndex] = useState(initialPos.groupIndex);
+  const initialPos = computeInitialIndices(groups, initialUserId, initialStatusId);
+  const [activeGroupUserId, setActiveGroupUserId] = useState<string>(initialUserId);
   const [itemIndex, setItemIndex] = useState(initialPos.itemIndex);
   const [progress, setProgress] = useState(0);
   const [paused, setPaused] = useState(false);
@@ -128,6 +150,8 @@ export function StatusViewerModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const viewedSetRef = useRef<Set<string>>(new Set());
+  const toggledLikesRef = useRef<Set<string>>(new Set());
+  const serverViewsMapRef = useRef<Record<string, number>>({});
   const holdTimerRef = useRef<number | null>(null);
   const longPressSheetTimerRef = useRef<number | null>(null);
   const wasHeldRef = useRef(false);
@@ -173,7 +197,8 @@ export function StatusViewerModal({
     };
   }, [stopAndResetVideo]);
 
-  const currentGroup = groups.length > 0 ? groups[Math.min(groupIndex, groups.length - 1)] : null;
+  const groupIndex = groups.findIndex((g) => g.user.id === activeGroupUserId);
+  const currentGroup = groupIndex >= 0 ? groups[groupIndex] : null;
   const currentItem =
     currentGroup && currentGroup.items.length > 0
       ? currentGroup.items[Math.min(itemIndex, currentGroup.items.length - 1)]
@@ -194,12 +219,68 @@ export function StatusViewerModal({
     setDeleteError('');
     setReplyText('');
     if (currentItem) {
-      setViewersTotal(currentItem.viewsCount);
+      const freshViews = serverViewsMapRef.current[currentItem.id];
+      setViewersTotal(typeof freshViews === 'number' ? freshViews : currentItem.viewsCount);
     }
   }, [currentItem?.id]);
 
+  // Always hydrate fresh per-viewer likes & owner view/like counts from the server
+  useEffect(() => {
+    const groupUserId = currentGroup?.user?.id;
+    if (!groupUserId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetchWithTimeout(
+          `/api/statuses/user/${encodeURIComponent(groupUserId)}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        if (!res.ok || cancelled) return;
+        const data = (await res.json().catch(() => ({}))) as {
+          statusGroup?: UserStatusGroup | null;
+        };
+        if (cancelled) return;
+        const items = data.statusGroup?.items;
+        if (!Array.isArray(items) || items.length === 0) return;
+
+        setLikedMap((prev) => {
+          const next = { ...prev };
+          for (const item of items) {
+            if (!toggledLikesRef.current.has(item.id)) {
+              next[item.id] = {
+                liked: Boolean(item.likedByMe),
+                count: typeof item.likesCount === 'number' ? item.likesCount : 0,
+              };
+            }
+          }
+          return next;
+        });
+
+        for (const item of items) {
+          if (typeof item.viewsCount === 'number') {
+            serverViewsMapRef.current[item.id] = item.viewsCount;
+          }
+        }
+
+        if (groupUserId === currentUserId && currentItem) {
+          const freshCurrent = items.find((i) => i.id === currentItem.id);
+          if (freshCurrent && typeof freshCurrent.viewsCount === 'number') {
+            setViewersTotal(freshCurrent.viewsCount);
+          }
+        }
+      } catch {
+        // Keep existing state on transient error
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentGroup?.user?.id, currentUserId, token]);
+
   const goNext = useCallback(() => {
     stopAndResetVideo();
+    setPaused(false);
     if (!currentGroup) {
       handleClose();
       return;
@@ -210,18 +291,20 @@ export function StatusViewerModal({
       setVideoDurationMs(FALLBACK_VIDEO_DURATION_MS);
       return;
     }
-    if (groupIndex + 1 < groups.length) {
-      setGroupIndex((g) => g + 1);
+    if (groupIndex >= 0 && groupIndex + 1 < groups.length) {
+      const nextGroup = groups[groupIndex + 1];
+      setActiveGroupUserId(nextGroup.user.id);
       setItemIndex(0);
       setProgress(0);
       setVideoDurationMs(FALLBACK_VIDEO_DURATION_MS);
       return;
     }
     handleClose();
-  }, [currentGroup, itemIndex, groupIndex, groups.length, handleClose, stopAndResetVideo]);
+  }, [currentGroup, itemIndex, groupIndex, groups, handleClose, stopAndResetVideo]);
 
   const goPrev = useCallback(() => {
     stopAndResetVideo();
+    setPaused(false);
     if (itemIndex > 0) {
       setItemIndex((i) => i - 1);
       setProgress(0);
@@ -230,7 +313,7 @@ export function StatusViewerModal({
     }
     if (groupIndex > 0) {
       const prevGroup = groups[groupIndex - 1];
-      setGroupIndex((g) => g - 1);
+      setActiveGroupUserId(prevGroup.user.id);
       setItemIndex(Math.max(0, (prevGroup?.items.length ?? 1) - 1));
       setProgress(0);
       setVideoDurationMs(FALLBACK_VIDEO_DURATION_MS);
@@ -362,6 +445,7 @@ export function StatusViewerModal({
         const data = (await res.json().catch(() => ({}))) as {
           viewers?: StatusViewer[];
           totalViews?: number;
+          totalLikes?: number;
           hasMore?: boolean;
           error?: string;
         };
@@ -375,7 +459,19 @@ export function StatusViewerModal({
           const seen = new Set(prev.map((v) => v.id));
           return [...prev, ...incoming.filter((v) => !seen.has(v.id))];
         });
-        if (typeof data.totalViews === 'number') setViewersTotal(data.totalViews);
+        if (typeof data.totalViews === 'number') {
+          serverViewsMapRef.current[statusId] = data.totalViews;
+          setViewersTotal(data.totalViews);
+        }
+        if (typeof data.totalLikes === 'number') {
+          setLikedMap((prev) => ({
+            ...prev,
+            [statusId]: {
+              liked: prev[statusId]?.liked ?? false,
+              count: data.totalLikes!,
+            },
+          }));
+        }
         setViewersHasMore(Boolean(data.hasMore));
       } catch {
         setViewersError(
@@ -403,8 +499,9 @@ export function StatusViewerModal({
   ): StatusReplyPreview {
     return {
       statusId: currentItem!.id,
-      statusAuthorId: currentGroup!.user.id,
-      statusAuthorName: currentGroup!.user.fullName,
+      statusAuthorId: currentItem!.userId,
+      statusAuthorName:
+        currentGroup!.user.id === currentItem!.userId ? currentGroup!.user.fullName : 'Status',
       mediaType: currentItem!.mediaType,
       mediaUrl: currentItem!.mediaUrl,
       caption: currentItem!.caption,
@@ -536,12 +633,16 @@ export function StatusViewerModal({
   async function handleToggleLike(e: ReactMouseEvent) {
     e.stopPropagation();
     if (!currentItem) return;
-    const nextLiked = !isLiked;
-    const nextCount = Math.max(0, likesCount + (nextLiked ? 1 : -1));
+    const prevLiked = isLiked;
+    const prevCount = likesCount;
+    const nextLiked = !prevLiked;
+    const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
+    toggledLikesRef.current.add(currentItem.id);
     setLikedMap((prev) => ({
       ...prev,
       [currentItem.id]: { liked: nextLiked, count: nextCount },
     }));
+    onStatusLikeChanged?.(currentItem.id, nextLiked, nextCount);
     try {
       const res = await fetchWithTimeout(
         `/api/statuses/${encodeURIComponent(currentItem.id)}/like`,
@@ -551,15 +652,33 @@ export function StatusViewerModal({
         },
         DEFAULT_FETCH_TIMEOUT_MS,
       );
-      const data = (await res.json().catch(() => ({}))) as { likedByMe?: boolean; likesCount?: number };
+      const data = (await res.json().catch(() => ({}))) as {
+        likedByMe?: boolean;
+        likesCount?: number;
+        error?: string;
+      };
       if (res.ok && typeof data.likedByMe === 'boolean') {
+        const finalCount = typeof data.likesCount === 'number' ? data.likesCount : nextCount;
         setLikedMap((prev) => ({
           ...prev,
-          [currentItem.id]: { liked: data.likedByMe!, count: data.likesCount ?? nextCount },
+          [currentItem.id]: { liked: data.likedByMe!, count: finalCount },
         }));
+        onStatusLikeChanged?.(currentItem.id, data.likedByMe, finalCount);
+      } else {
+        setLikedMap((prev) => ({
+          ...prev,
+          [currentItem.id]: { liked: prevLiked, count: prevCount },
+        }));
+        onStatusLikeChanged?.(currentItem.id, prevLiked, prevCount);
+        onToast?.(data.error || 'Could not update like.');
       }
     } catch {
-      // keep optimistic
+      setLikedMap((prev) => ({
+        ...prev,
+        [currentItem.id]: { liked: prevLiked, count: prevCount },
+      }));
+      onStatusLikeChanged?.(currentItem.id, prevLiked, prevCount);
+      onToast?.('Could not update like. Check connection.');
     }
   }
 
@@ -688,10 +807,13 @@ export function StatusViewerModal({
   }
 
   function handlePointerDown() {
-    if (effectivelyPaused) return;
+    if (showViewers || replyFocused || showPicker || reshareSheetOpen || forwardOpen || sendingReply) {
+      return;
+    }
     wasHeldRef.current = false;
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
     if (longPressSheetTimerRef.current) window.clearTimeout(longPressSheetTimerRef.current);
+    if (paused) return;
     holdTimerRef.current = window.setTimeout(() => {
       wasHeldRef.current = true;
       setPaused(true);
@@ -714,16 +836,23 @@ export function StatusViewerModal({
       window.clearTimeout(longPressSheetTimerRef.current);
       longPressSheetTimerRef.current = null;
     }
-    if (reshareSheetOpen || forwardOpen || showViewers || replyFocused || showPicker) return;
+    if (reshareSheetOpen || forwardOpen || showViewers || replyFocused || showPicker || sendingReply) {
+      return;
+    }
     if (wasHeldRef.current) {
       wasHeldRef.current = false;
       setPaused(false);
       return;
     }
+    if (paused) {
+      setPaused(false);
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
-    if (clickX < rect.width * 0.34) goPrev();
-    else goNext();
+    if (clickX < rect.width * 0.2) goPrev();
+    else if (clickX > rect.width * 0.8) goNext();
+    else setPaused(true);
   }
 
   function handlePointerCancel() {
@@ -1244,9 +1373,9 @@ export function StatusViewerModal({
                     Viewed by {viewersTotal}
                   </h2>
                 </div>
-                <span className="inline-flex items-center gap-1 text-xs font-bold text-[#C4B5FD] bg-[#2A2A30] px-2 py-1 rounded-lg tabular-nums">
+                <span className="inline-flex items-center gap-1 text-xs font-bold text-[#C4B5FD] bg-[#2A2A30] px-2.5 py-1 rounded-lg tabular-nums">
                   <Heart size={13} className="fill-[#A855F7] text-[#A855F7]" />
-                  <span>{likesCount}</span>
+                  <span>Liked by {likesCount}</span>
                 </span>
               </div>
               <button

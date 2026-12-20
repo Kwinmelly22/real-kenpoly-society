@@ -95,6 +95,7 @@ interface ChatPageProps {
   initialMarketItem?: MarketplaceItem | null;
   statusGroups?: UserStatusGroup[];
   onOpenStatus?: (userId: string) => void;
+  onOpenStatusReply?: (statusAuthorId: string, statusId: string) => void;
   canGoBack?: boolean;
   onBack: () => void;
   onOpenProfile: (userId: string) => void;
@@ -399,6 +400,7 @@ export function ChatPage({
   initialMarketItem = null,
   statusGroups = [],
   onOpenStatus,
+  onOpenStatusReply,
   canGoBack = true,
   onBack,
   onOpenProfile,
@@ -1968,8 +1970,11 @@ export function ChatPage({
                     presenceEntry?.lastSeenAt ?? thread.user.lastSeenAt,
                   );
                   const userStatusGroup = statusGroupMap.get(thread.user.id);
-                  const threadStatusRing: 'none' | 'unviewed' | 'viewed' =
-                    userStatusGroup && userStatusGroup.hasUnviewed ? 'unviewed' : 'none';
+                  const threadStatusRing: 'none' | 'unviewed' | 'viewed' = !userStatusGroup
+                    ? 'none'
+                    : userStatusGroup.hasUnviewed
+                      ? 'unviewed'
+                      : 'viewed';
                   return (
                     <SwipeableThreadRow
                       key={thread.user.id}
@@ -2064,8 +2069,11 @@ export function ChatPage({
   const presenceLabel = formatPresenceStatusLabel(partnerIsOnline, partnerLastSeenAt);
   const partnerIsTyping = Boolean(activePartnerId && typingByUserId[activePartnerId]);
   const activePartnerStatus = activePartnerId ? statusGroupMap.get(activePartnerId) : undefined;
-  const activePartnerStatusRing: 'none' | 'unviewed' | 'viewed' =
-    activePartnerStatus && activePartnerStatus.hasUnviewed ? 'unviewed' : 'none';
+  const activePartnerStatusRing: 'none' | 'unviewed' | 'viewed' = !activePartnerStatus
+    ? 'none'
+    : activePartnerStatus.hasUnviewed
+      ? 'unviewed'
+      : 'viewed';
 
   return (
     <section className="bg-white dark:bg-[#0B0B0F] border-b sm:border sm:rounded-2xl border-[#EDE9FE] dark:border-[#24242B] flex flex-col h-[calc(100vh-132px)] lg:h-[calc(100vh-110px)] min-h-[440px] overflow-hidden">
@@ -2454,7 +2462,23 @@ export function ChatPage({
                     <>
                       {/* WhatsApp-style Status Reply Preview Card */}
                       {m.statusReply && (
-                        <div className="flex items-center gap-2 bg-[#2A2A30] rounded-[8px] p-[6px] mb-[6px]">
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onPointerUp={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (onOpenStatusReply) {
+                              onOpenStatusReply(
+                                m.statusReply!.statusAuthorId,
+                                m.statusReply!.statusId,
+                              );
+                            } else {
+                              onOpenStatus?.(m.statusReply!.statusAuthorId);
+                            }
+                          }}
+                          className="flex items-center gap-2 bg-[#2A2A30] hover:bg-[#34343C] active:scale-[0.99] transition-colors rounded-[8px] p-[6px] mb-[6px] w-full text-left cursor-pointer"
+                        >
                           {m.statusReply.mediaUrl ? (
                             m.statusReply.mediaType === 'video' ? (
                               <video
@@ -2486,7 +2510,7 @@ export function ChatPage({
                               {formatClockTime(m.statusReply.statusCreatedAt)}
                             </p>
                           </div>
-                        </div>
+                        </button>
                       )}
 
                       {m.replyTo && (
