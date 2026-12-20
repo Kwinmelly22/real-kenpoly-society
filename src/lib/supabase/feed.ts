@@ -324,10 +324,9 @@ export async function fetchActiveStatusGroupForUser(
       ? statusSocialMeta.textStatusIds
       : {};
 
-  const isMine = targetUserId === currentUserId;
   const items = rows.map((r) => {
     const stId = String(r.id);
-    const viewedByMe = isMine ? true : viewedByMeSet.has(stId);
+    const viewedByMe = viewedByMeSet.has(stId);
     const likers = Array.isArray(likesMap[stId]) ? likesMap[stId] : [];
     const resharedInfo = resharedMap[stId] || null;
     return {
@@ -1383,8 +1382,7 @@ export async function handleFeedRoutes(
       const prof = profilesMap.get(uId);
       if (!prof) continue;
       const stId = String(r.id);
-      const isMine = uId === currentUserId;
-      const viewedByMe = isMine ? true : viewedByMeSet.has(stId);
+      const viewedByMe = viewedByMeSet.has(stId);
       const likers = Array.isArray(likesMap[stId]) ? likesMap[stId] : [];
       const resharedInfo = resharedMap[stId] || null;
       const item = {
@@ -1569,7 +1567,7 @@ export async function handleFeedRoutes(
           isTextStatus,
           createdAt,
           expiresAt,
-          viewedByMe: true,
+          viewedByMe: false,
           viewsCount: 0,
           isReshared: Boolean(resharedFromName),
           resharedFromName,
@@ -1640,14 +1638,12 @@ export async function handleFeedRoutes(
       return errorResponse('Status not found or expired.', 404);
     }
 
-    if (row.user_id !== auth.user.id) {
-      await supabase
-        .from('status_views')
-        .upsert(
-          { status_id: statusId, viewer_id: auth.user.id, viewed_at: now },
-          { onConflict: 'status_id,viewer_id' },
-        );
-    }
+    await supabase
+      .from('status_views')
+      .upsert(
+        { status_id: statusId, viewer_id: auth.user.id, viewed_at: now },
+        { onConflict: 'status_id,viewer_id' },
+      );
     return jsonResponse({ ok: true });
   }
 

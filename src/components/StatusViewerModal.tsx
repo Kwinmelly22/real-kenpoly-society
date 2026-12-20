@@ -242,7 +242,7 @@ export function StatusViewerModal({
 
   useEffect(() => {
     if (!currentItem) return;
-    if (currentItem.userId !== currentUserId && !viewedSetRef.current.has(currentItem.id)) {
+    if (!viewedSetRef.current.has(currentItem.id)) {
       viewedSetRef.current.add(currentItem.id);
       onStatusViewed(currentItem.id);
       fetchWithTimeout(
@@ -254,7 +254,7 @@ export function StatusViewerModal({
         DEFAULT_FETCH_TIMEOUT_MS,
       ).catch(() => {});
     }
-  }, [currentItem, currentUserId, token, onStatusViewed]);
+  }, [currentItem, token, onStatusViewed]);
 
   useEffect(() => {
     if (!currentItem || effectivelyPaused) return;

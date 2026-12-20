@@ -765,6 +765,17 @@ export function HomePage({
   }
 
   const handleStatusViewed = useCallback((statusId: string) => {
+    setMyStatusGroup((prev) => {
+      if (!prev || !prev.items.some((it) => it.id === statusId)) return prev;
+      const nextItems = prev.items.map((it) =>
+        it.id === statusId ? { ...it, viewedByMe: true } : it,
+      );
+      return {
+        ...prev,
+        items: nextItems,
+        hasUnviewed: nextItems.some((it) => !it.viewedByMe),
+      };
+    });
     setStatusGroups((prev) =>
       prev.map((grp) => {
         if (!grp.items.some((it) => it.id === statusId)) return grp;
@@ -778,6 +789,22 @@ export function HomePage({
         };
       }),
     );
+    setStatusViewerState((prev) => {
+      if (!prev?.overrideGroup || !prev.overrideGroup.items.some((it) => it.id === statusId)) {
+        return prev;
+      }
+      const nextItems = prev.overrideGroup.items.map((it) =>
+        it.id === statusId ? { ...it, viewedByMe: true } : it,
+      );
+      return {
+        ...prev,
+        overrideGroup: {
+          ...prev.overrideGroup,
+          items: nextItems,
+          hasUnviewed: nextItems.some((it) => !it.viewedByMe),
+        },
+      };
+    });
   }, []);
 
   const handleStatusDeleted = useCallback((statusId: string) => {
@@ -1255,12 +1282,13 @@ export function HomePage({
           myGroup={myStatusGroup}
           groups={statusGroups}
           onAddStatus={() => setAddStatusOpen(true)}
-          onOpenGroup={(targetUserId) =>
+          onOpenGroup={(targetUserId) => {
             setStatusViewerState((prev) => ({
               userId: targetUserId,
               nonce: (prev?.nonce ?? 0) + 1,
-            }))
-          }
+              overrideGroup: null,
+            }));
+          }}
         />
 
         {/* Feed Tabs: For You / Following */}
@@ -1364,7 +1392,6 @@ export function HomePage({
                 onBookmarkUpdated={handleBookmarkUpdated}
                 onPostUpdated={handlePostUpdated}
                 onPostDeleted={handlePostDeleted}
-                onPostPinned={handlePostPinned}
                 onRequestEdit={(p) => setEditingPost(p)}
                 onShareToast={showToast}
                 onOpenProfile={openUserProfile}

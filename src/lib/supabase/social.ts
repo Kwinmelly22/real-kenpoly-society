@@ -594,7 +594,13 @@ export async function handleSocialRoutes(
     const pagePosts = hasMorePosts ? rawPosts.slice(0, limit) : rawPosts;
     const posts = isBlockedByMe
       ? []
-      : await hydratePostsList(pagePosts, currentUserId, blockedSet);
+      : (await hydratePostsList(pagePosts, currentUserId, blockedSet)).sort((a, b) => {
+          const aPin = a.isPinned ? 1 : 0;
+          const bPin = b.isPinned ? 1 : 0;
+          if (aPin !== bPin) return bPin - aPin;
+          if (aPin && bPin) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
+          return b.createdAt - a.createdAt;
+        });
 
     const [summaryBase, badgeMap, coversMap] = await Promise.all([
       Promise.resolve(formatUserSummary(target)),

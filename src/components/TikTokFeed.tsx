@@ -848,17 +848,6 @@ function TikTokSlide({
                   </button>
                 </>
               )}
-              {isSelf && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => void handleTogglePin()}
-                  className="w-full min-h-[42px] px-3.5 flex items-center gap-2.5 text-left text-xs font-semibold text-white hover:bg-white/10 cursor-pointer"
-                >
-                  <Pin size={14} className="text-[#A855F7]" />
-                  <span>{post.isPinned ? 'Unpin Post' : 'Pin Post'}</span>
-                </button>
-              )}
               {!isSelf && (
                 <button
                   type="button"

@@ -616,6 +616,26 @@ export function ProfilePage({
     });
   }
 
+  function handlePostPinned(postId: string, isPinned: boolean) {
+    setPosts((prev) => {
+      const now = Date.now();
+      const updated = prev.map((p) =>
+        p.id === postId ? { ...p, isPinned, pinnedAt: isPinned ? now : null } : p,
+      );
+      const sorted = [...updated].sort((a, b) => {
+        const aPin = a.isPinned ? 1 : 0;
+        const bPin = b.isPinned ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        if (aPin && bPin) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
+        return b.createdAt - a.createdAt;
+      });
+      if (profile) {
+        void saveCachedProfile(profileUserId, profile, sorted, hasMorePosts);
+      }
+      return sorted;
+    });
+  }
+
   if (loading && !profile) {
     return (
       <div className="space-y-4">
@@ -1116,6 +1136,8 @@ export function ProfilePage({
                 onCommentMutated={handleCommentMutated}
                 onPostUpdated={handlePostUpdated}
                 onPostDeleted={handlePostDeleted}
+                allowPin={isOwnProfile}
+                onPostPinned={isOwnProfile ? handlePostPinned : undefined}
                 onRequestEdit={(p) => setEditingPost(p)}
                 onShareToast={onShareToast}
                 onOpenProfile={onOpenProfile}

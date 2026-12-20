@@ -50,6 +50,7 @@ interface PostCardProps {
   onPostUpdated: (updatedPost: Post) => void;
   onPostDeleted: (postId: string) => void;
   onPostPinned?: (postId: string, isPinned: boolean) => void;
+  allowPin?: boolean;
   onRequestEdit?: (post: Post) => void;
   onShareToast: (message: string) => void;
   onOpenProfile: (userId: string) => void;
@@ -68,6 +69,7 @@ export function PostCard({
   onPostUpdated,
   onPostDeleted,
   onPostPinned,
+  allowPin = false,
   onRequestEdit,
   onShareToast,
   onOpenProfile,
@@ -1033,7 +1035,7 @@ export function PostCard({
                 </>
               )}
 
-              {isPostOwner && (
+              {isPostOwner && allowPin && (
                 <button
                   type="button"
                   role="menuitem"
