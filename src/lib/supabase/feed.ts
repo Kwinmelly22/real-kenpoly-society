@@ -19,6 +19,7 @@ import {
 } from '../supabase';
 import {
   COMMENT_EXTRAS_KEY,
+  MSG_META_KEY,
   POST_FLAGS_KEY,
   applyArtistBadgeToUserSummary,
   createNotification,
@@ -411,6 +412,7 @@ export async function handleFeedRoutes(
     const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : null;
     const tabParam = (url.searchParams.get('tab') || '').toLowerCase();
     const isFollowingTab = tabParam === 'following';
+    const isMutualsTab = tabParam === 'mutuals';
 
     let followingIds: string[] | null = null;
     if (isFollowingTab) {
@@ -423,11 +425,36 @@ export async function handleFeedRoutes(
             .map((r) => String(r.following_id))
             .filter(Boolean)
         : [];
+    } else if (isMutualsTab) {
+      const [{ data: iFollowRows }, { data: followsMeRows }] = await Promise.all([
+        supabase.from('follows').select('following_id').eq('follower_id', auth.user.id),
+        supabase.from('follows').select('follower_id').eq('following_id', auth.user.id),
+      ]);
+      const iFollowSet = new Set(
+        Array.isArray(iFollowRows)
+          ? (iFollowRows as Array<{ following_id: string }>)
+              .map((r) => String(r.following_id))
+              .filter(Boolean)
+          : [],
+      );
+      const followsMeSet = new Set(
+        Array.isArray(followsMeRows)
+          ? (followsMeRows as Array<{ follower_id: string }>)
+              .map((r) => String(r.follower_id))
+              .filter(Boolean)
+          : [],
+      );
+      followingIds = Array.from(iFollowSet).filter(
+        (id) => followsMeSet.has(id) && !blockedSet.has(id),
+      );
+      if (followingIds.length === 0) {
+        return jsonResponse({ posts: [], hasMore: false, nextCursor: null });
+      }
     }
 
     const socialMeta = await getPostSocialMetaStore();
     const repostEntriesForFirstPage: Array<{ postId: string; userId: string; repostedAt: number }> = [];
-    if (before === null && socialMeta.repostsByPostId) {
+    if (before === null && !isMutualsTab && socialMeta.repostsByPostId) {
       const followingSet = followingIds ? new Set(followingIds) : null;
       const latestRepostByPostId = new Map<string, { postId: string; userId: string; repostedAt: number }>();
       for (const [pId, list] of Object.entries(socialMeta.repostsByPostId)) {
@@ -468,7 +495,7 @@ export async function handleFeedRoutes(
     let nextCursor: number | null = null;
     const flagsStore = await getPostFlagsStore();
 
-    if (!isFollowingTab || (followingIds && followingIds.length > 0)) {
+    if (!isFollowingTab && !isMutualsTab || (followingIds && followingIds.length > 0)) {
       let query = supabase
         .from('posts')
         .select('id, user_id, type, text, caption, image_url, video_url, media_urls, created_at')
@@ -493,7 +520,7 @@ export async function handleFeedRoutes(
       nextCursor = lastRow ? Number(lastRow.created_at) || null : null;
     }
 
-    const pinnedIds = isFollowingTab ? [] : Object.keys(flagsStore.pinnedPosts);
+    const pinnedIds = isFollowingTab || isMutualsTab ? [] : Object.keys(flagsStore.pinnedPosts);
     let combinedRows = [...pageRows];
     const presentIds = new Set(combinedRows.map((r) => String(r.id)));
 
@@ -1598,7 +1625,7 @@ export async function handleFeedRoutes(
     const now = Date.now();
     const blockedSet = await getBlockedUserIdsFor(currentUserId);
 
-    // Opportunistic cleanup of expired statuses
+    // Opportunistic cleanup of expired statuses (keep storage files still referenced by DM reply snapshots)
     const { data: expired } = await supabase
       .from('statuses')
       .select('id, media_url')
@@ -1606,12 +1633,51 @@ export async function handleFeedRoutes(
       .limit(50);
     if (Array.isArray(expired) && expired.length > 0) {
       const expIds = expired.map((e: { id: string }) => e.id);
-      const expUrls = expired.map((e: { media_url: string }) => e.media_url);
-      void Promise.allSettled([
-        supabase.from('status_views').delete().in('status_id', expIds),
-        supabase.from('statuses').delete().in('id', expIds),
-        removeSupabaseStorageUrls(expUrls),
-      ]);
+      const expUrls = expired.map((e: { media_url: string }) => e.media_url).filter(Boolean);
+      void (async () => {
+        try {
+          const [msgMetaRaw, otherActiveRes] = await Promise.all([
+            getMetaStoreJson<{
+              dm?: Record<
+                string,
+                {
+                  isDeleted?: boolean;
+                  statusReply?: { statusId?: string; mediaUrl?: string } | null;
+                }
+              >;
+            }>(MSG_META_KEY, {}),
+            expUrls.length > 0
+              ? supabase
+                  .from('statuses')
+                  .select('media_url')
+                  .gt('expires_at', now)
+                  .in('media_url', expUrls)
+              : Promise.resolve({ data: [] as Array<{ media_url: string }> }),
+          ]);
+          const protectedUrls = new Set<string>();
+          if (msgMetaRaw.dm && typeof msgMetaRaw.dm === 'object') {
+            for (const meta of Object.values(msgMetaRaw.dm)) {
+              if (!meta || meta.isDeleted || !meta.statusReply) continue;
+              if (typeof meta.statusReply.mediaUrl === 'string' && meta.statusReply.mediaUrl) {
+                protectedUrls.add(meta.statusReply.mediaUrl);
+              }
+            }
+          }
+          if (Array.isArray(otherActiveRes.data)) {
+            for (const row of otherActiveRes.data as Array<{ media_url: string }>) {
+              if (row.media_url) protectedUrls.add(String(row.media_url));
+            }
+          }
+          const deletableUrls = expUrls.filter((u) => !protectedUrls.has(u));
+          await Promise.allSettled([
+            supabase.from('status_views').delete().in('status_id', expIds),
+            supabase.from('statuses').delete().in('id', expIds),
+            deletableUrls.length > 0 ? removeSupabaseStorageUrls(deletableUrls) : Promise.resolve(),
+          ]);
+        } catch {
+          // Ignore non-critical cleanup errors
+        }
+      })();
     }
 
     const { data: statusRows } = await supabase
@@ -1935,11 +2001,34 @@ export async function handleFeedRoutes(
           }
         >;
         textStatusIds?: Record<string, boolean>;
+        resharedBy?: Record<string, string[]>;
+        replies?: Record<
+          string,
+          Record<
+            string,
+            {
+              text: string;
+              replyKind?: 'text' | 'emoji' | 'sticker' | 'photo';
+              repliedAt: number;
+            }
+          >
+        >;
       }>('__meta_status_social_v1', {});
-      const reshared = socialMeta.reshared && typeof socialMeta.reshared === 'object' ? { ...socialMeta.reshared } : {};
+      const reshared =
+        socialMeta.reshared && typeof socialMeta.reshared === 'object'
+          ? { ...socialMeta.reshared }
+          : {};
       const textStatusIds =
         socialMeta.textStatusIds && typeof socialMeta.textStatusIds === 'object'
           ? { ...socialMeta.textStatusIds }
+          : {};
+      const resharedBy =
+        socialMeta.resharedBy && typeof socialMeta.resharedBy === 'object'
+          ? { ...socialMeta.resharedBy }
+          : {};
+      const replies =
+        socialMeta.replies && typeof socialMeta.replies === 'object'
+          ? { ...socialMeta.replies }
           : {};
       if (resharedFromName) {
         reshared[statusId] = {
@@ -1949,11 +2038,23 @@ export async function handleFeedRoutes(
           ...(originalPostId ? { originalPostId } : {}),
         };
       }
+      // Track who reshared a status so ONLY the status creator's Viewers List shows "Reshared" (NO DM sent)
+      if (reshareStatusId && resharedFromUserId !== auth.user.id) {
+        const existingResharers = Array.isArray(resharedBy[reshareStatusId])
+          ? resharedBy[reshareStatusId].map((id) => String(id)).filter(Boolean)
+          : [];
+        if (!existingResharers.includes(auth.user.id)) {
+          existingResharers.push(auth.user.id);
+        }
+        resharedBy[reshareStatusId] = existingResharers;
+      }
       if (isTextStatus) textStatusIds[statusId] = true;
       await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
         likes: socialMeta.likes && typeof socialMeta.likes === 'object' ? socialMeta.likes : {},
         reshared,
         textStatusIds,
+        resharedBy,
+        replies,
       });
     }
 
@@ -1997,8 +2098,28 @@ export async function handleFeedRoutes(
 
     const socialMeta = await getMetaStoreJson<{
       likes?: Record<string, string[]>;
-      reshared?: Record<string, { fromName: string }>;
+      reshared?: Record<
+        string,
+        {
+          fromName: string;
+          fromUserId?: string;
+          originalStatusId?: string;
+          originalPostId?: string;
+        }
+      >;
       textStatusIds?: Record<string, boolean>;
+      resharedBy?: Record<string, string[]>;
+      replies?: Record<
+        string,
+        Record<
+          string,
+          {
+            text: string;
+            replyKind?: 'text' | 'emoji' | 'sticker' | 'photo';
+            repliedAt: number;
+          }
+        >
+      >;
     }>('__meta_status_social_v1', {});
     const likes =
       socialMeta.likes && typeof socialMeta.likes === 'object' ? { ...socialMeta.likes } : {};
@@ -2027,12 +2148,18 @@ export async function handleFeedRoutes(
           socialMeta.textStatusIds && typeof socialMeta.textStatusIds === 'object'
             ? socialMeta.textStatusIds
             : {},
+        resharedBy:
+          socialMeta.resharedBy && typeof socialMeta.resharedBy === 'object'
+            ? socialMeta.resharedBy
+            : {},
+        replies:
+          socialMeta.replies && typeof socialMeta.replies === 'object' ? socialMeta.replies : {},
       });
     } catch (err) {
       return errorResponse(err instanceof Error ? err.message : 'Could not save like.', 500);
     }
 
-    // Strictly do NOT create a notification for status likes — creator sees likes inside the Status area.
+    // Strictly do NOT send a DM or create a notification for status likes.
     return jsonResponse({ likedByMe, likesCount: nextList.length });
   }
 
@@ -2083,15 +2210,55 @@ export async function handleFeedRoutes(
     const rawOffset = Number(url.searchParams.get('offset'));
     const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
 
-    const [{ data: viewRows }, socialMeta] = await Promise.all([
+    const [{ data: viewRows }, socialMeta, msgMetaRaw] = await Promise.all([
       supabase
         .from('status_views')
         .select('viewer_id, viewed_at')
         .eq('status_id', statusId)
         .neq('viewer_id', row.user_id)
         .order('viewed_at', { ascending: false }),
-      getMetaStoreJson<{ likes?: Record<string, string[]> }>('__meta_status_social_v1', {}),
+      getMetaStoreJson<{
+        likes?: Record<string, string[]>;
+        reshared?: Record<
+          string,
+          {
+            fromName: string;
+            fromUserId?: string;
+            originalStatusId?: string;
+            originalPostId?: string;
+          }
+        >;
+        resharedBy?: Record<string, string[]>;
+        replies?: Record<
+          string,
+          Record<
+            string,
+            {
+              text: string;
+              replyKind?: 'text' | 'emoji' | 'sticker' | 'photo';
+              repliedAt: number;
+            }
+          >
+        >;
+      }>('__meta_status_social_v1', {}),
+      getMetaStoreJson<{
+        dm?: Record<
+          string,
+          {
+            isDeleted?: boolean;
+            statusReply?: {
+              statusId?: string;
+              statusAuthorId?: string;
+              replyKind?: 'text' | 'emoji' | 'sticker' | 'photo';
+              stickerEmoji?: string | null;
+              stickerLabel?: string | null;
+            } | null;
+          }
+        >;
+      }>(MSG_META_KEY, {}),
     ]);
+
+    const ownerId = String(row.user_id);
 
     const likerSet = new Set<string>(
       (socialMeta.likes && Array.isArray(socialMeta.likes[statusId])
@@ -2099,21 +2266,157 @@ export async function handleFeedRoutes(
         : []
       )
         .map((id) => String(id))
-        .filter((id) => id && id !== row.user_id),
+        .filter((id) => id && id !== ownerId),
     );
+
+    const resharerSet = new Set<string>(
+      (socialMeta.resharedBy && Array.isArray(socialMeta.resharedBy[statusId])
+        ? socialMeta.resharedBy[statusId]
+        : []
+      )
+        .map((id) => String(id))
+        .filter((id) => id && id !== ownerId),
+    );
+
+    // Backfill resharers from existing reshared status records targeting this statusId
+    const derivedReshareStatusIds: string[] = [];
+    if (socialMeta.reshared && typeof socialMeta.reshared === 'object') {
+      for (const [newStId, info] of Object.entries(socialMeta.reshared)) {
+        if (info && info.originalStatusId === statusId) {
+          derivedReshareStatusIds.push(newStId);
+        }
+      }
+    }
+    if (derivedReshareStatusIds.length > 0) {
+      const { data: reshareRows } = await supabase
+        .from('statuses')
+        .select('id, user_id')
+        .in('id', derivedReshareStatusIds);
+      if (Array.isArray(reshareRows)) {
+        for (const r of reshareRows as Array<{ id: string; user_id: string }>) {
+          const rUid = String(r.user_id);
+          if (rUid && rUid !== ownerId) resharerSet.add(rUid);
+        }
+      }
+    }
+
+    type ViewerReplyRecord = {
+      text: string;
+      replyKind: 'text' | 'emoji' | 'sticker' | 'photo';
+      repliedAt: number;
+    };
+    const replyByViewer = new Map<string, ViewerReplyRecord>();
+
+    // Backfill replies from DM metadata for replies sent directly to this status's owner
+    const dmReplyMsgIds: Array<{
+      msgId: string;
+      replyKind: 'text' | 'emoji' | 'sticker' | 'photo';
+      stickerEmoji?: string | null;
+      stickerLabel?: string | null;
+    }> = [];
+    if (msgMetaRaw.dm && typeof msgMetaRaw.dm === 'object') {
+      for (const [mId, meta] of Object.entries(msgMetaRaw.dm)) {
+        if (!meta || meta.isDeleted || !meta.statusReply) continue;
+        if (
+          meta.statusReply.statusId === statusId &&
+          (!meta.statusReply.statusAuthorId || meta.statusReply.statusAuthorId === ownerId)
+        ) {
+          dmReplyMsgIds.push({
+            msgId: mId,
+            replyKind:
+              meta.statusReply.replyKind === 'emoji' ||
+              meta.statusReply.replyKind === 'sticker' ||
+              meta.statusReply.replyKind === 'photo'
+                ? meta.statusReply.replyKind
+                : 'text',
+            stickerEmoji: meta.statusReply.stickerEmoji,
+            stickerLabel: meta.statusReply.stickerLabel,
+          });
+        }
+      }
+    }
+    if (dmReplyMsgIds.length > 0) {
+      const metaById = new Map(dmReplyMsgIds.map((x) => [x.msgId, x]));
+      const { data: replyMsgRows } = await supabase
+        .from('messages')
+        .select('id, sender_id, receiver_id, type, content, created_at')
+        .in(
+          'id',
+          dmReplyMsgIds.map((x) => x.msgId),
+        )
+        .eq('receiver_id', ownerId);
+      if (Array.isArray(replyMsgRows)) {
+        for (const m of replyMsgRows as Array<{
+          id: string;
+          sender_id: string;
+          receiver_id: string;
+          type: string;
+          content: string;
+          created_at: number;
+        }>) {
+          const senderId = String(m.sender_id);
+          if (!senderId || senderId === ownerId) continue;
+          const mMeta = metaById.get(String(m.id));
+          const mCreatedAt = Number(m.created_at) || 0;
+          const prev = replyByViewer.get(senderId);
+          if (prev && prev.repliedAt >= mCreatedAt) continue;
+          const rawContent = String(m.content || '').trim();
+          const kind: ViewerReplyRecord['replyKind'] =
+            m.type === 'photo' ? 'photo' : mMeta?.replyKind ?? 'text';
+          const text =
+            rawContent ||
+            (kind === 'photo'
+              ? 'Photo'
+              : mMeta?.stickerLabel
+                ? `${mMeta.stickerEmoji || ''} ${mMeta.stickerLabel}`.trim()
+                : mMeta?.stickerEmoji || '');
+          if (text) {
+            replyByViewer.set(senderId, { text, replyKind: kind, repliedAt: mCreatedAt });
+          }
+        }
+      }
+    }
+
+    // Apply latest direct replies saved in __meta_status_social_v1.replies
+    const directReplies = socialMeta.replies?.[statusId];
+    if (directReplies && typeof directReplies === 'object') {
+      for (const [viewerId, rec] of Object.entries(directReplies)) {
+        if (!viewerId || viewerId === ownerId || !rec || typeof rec.text !== 'string') continue;
+        const rAt = Number(rec.repliedAt) || 0;
+        const prev = replyByViewer.get(viewerId);
+        if (!prev || rAt >= prev.repliedAt) {
+          replyByViewer.set(viewerId, {
+            text: rec.text,
+            replyKind:
+              rec.replyKind === 'emoji' ||
+              rec.replyKind === 'sticker' ||
+              rec.replyKind === 'photo'
+                ? rec.replyKind
+                : 'text',
+            repliedAt: rAt,
+          });
+        }
+      }
+    }
 
     const viewRowsList = Array.isArray(viewRows)
       ? (viewRows as Array<{ viewer_id: string; viewed_at: number }>).filter(
-          (v) => v.viewer_id !== row.user_id,
+          (v) => v.viewer_id !== ownerId,
         )
       : [];
     const seenViewerIds = new Set(viewRowsList.map((v) => String(v.viewer_id)));
     const allViews = [...viewRowsList];
-    // Guarantee every user who liked the status appears in the viewers/likers list
-    for (const likerId of likerSet) {
-      if (!seenViewerIds.has(likerId)) {
-        seenViewerIds.add(likerId);
-        allViews.unshift({ viewer_id: likerId, viewed_at: Date.now() });
+    // Guarantee every user who liked, reshared, or replied appears in the viewers list
+    const guaranteedIds = new Set<string>([
+      ...likerSet,
+      ...resharerSet,
+      ...replyByViewer.keys(),
+    ]);
+    for (const uid of guaranteedIds) {
+      if (!seenViewerIds.has(uid)) {
+        seenViewerIds.add(uid);
+        const replyAt = replyByViewer.get(uid)?.repliedAt;
+        allViews.unshift({ viewer_id: uid, viewed_at: replyAt || Date.now() });
       }
     }
 
@@ -2135,6 +2438,7 @@ export async function handleFeedRoutes(
             profilePhoto: null,
             isOwner: false,
           };
+      const reply = replyByViewer.get(summary.id) ?? null;
       return {
         id: summary.id,
         fullName: summary.fullName,
@@ -2144,10 +2448,20 @@ export async function handleFeedRoutes(
         profilePhoto: summary.profilePhoto,
         viewedAt: Number(v.viewed_at) || Date.now(),
         liked: likerSet.has(summary.id),
+        reshared: resharerSet.has(summary.id),
+        replyText: reply ? reply.text : null,
+        replyKind: reply ? reply.replyKind : null,
+        repliedAt: reply ? reply.repliedAt : null,
       };
     });
 
-    return jsonResponse({ viewers, totalViews, hasMore, totalLikes: likerSet.size });
+    return jsonResponse({
+      viewers,
+      totalViews,
+      hasMore,
+      totalLikes: likerSet.size,
+      totalReshares: resharerSet.size,
+    });
   }
 
   const statusDeleteMatch = path.match(/^\/api\/statuses\/([^/]+)$/);
@@ -2170,7 +2484,49 @@ export async function handleFeedRoutes(
       supabase.from('status_views').delete().eq('status_id', statusId),
       supabase.from('statuses').delete().eq('id', statusId),
     ]);
-    void removeSupabaseStorageUrls([row.media_url]);
+    // Keep storage media if any DM status reply snapshot or other active status still references it
+    if (row.media_url) {
+      void (async () => {
+        try {
+          const [msgMetaRaw, otherStatusRes] = await Promise.all([
+            getMetaStoreJson<{
+              dm?: Record<
+                string,
+                {
+                  isDeleted?: boolean;
+                  statusReply?: { statusId?: string; mediaUrl?: string } | null;
+                }
+              >;
+            }>(MSG_META_KEY, {}),
+            supabase
+              .from('statuses')
+              .select('id')
+              .eq('media_url', row.media_url)
+              .limit(1),
+          ]);
+          const usedInOtherStatus =
+            Array.isArray(otherStatusRes.data) && otherStatusRes.data.length > 0;
+          let usedInDmReply = false;
+          if (msgMetaRaw.dm && typeof msgMetaRaw.dm === 'object') {
+            for (const meta of Object.values(msgMetaRaw.dm)) {
+              if (!meta || meta.isDeleted || !meta.statusReply) continue;
+              if (
+                meta.statusReply.statusId === statusId ||
+                meta.statusReply.mediaUrl === row.media_url
+              ) {
+                usedInDmReply = true;
+                break;
+              }
+            }
+          }
+          if (!usedInOtherStatus && !usedInDmReply) {
+            await removeSupabaseStorageUrls([row.media_url]);
+          }
+        } catch {
+          // Safe: leave file intact rather than breaking DM snapshots
+        }
+      })();
+    }
     return jsonResponse({ ok: true });
   }
 

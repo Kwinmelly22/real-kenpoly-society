@@ -148,6 +148,7 @@ export function StatusViewerModal({
   const [viewersError, setViewersError] = useState('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const photoImgRef = useRef<HTMLImageElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const viewedSetRef = useRef<Set<string>>(new Set());
   const toggledLikesRef = useRef<Set<string>>(new Set());
@@ -492,10 +493,80 @@ export function StatusViewerModal({
   const isLiked = localLike ? localLike.liked : Boolean(currentItem.likedByMe);
   const likesCount = localLike ? localLike.count : currentItem.likesCount || 0;
 
+  function drawMediaToThumbnailDataUrl(
+    el: HTMLImageElement | HTMLVideoElement | null,
+    naturalW: number,
+    naturalH: number,
+  ): string | null {
+    if (!el || naturalW <= 0 || naturalH <= 0) return null;
+    try {
+      const maxDim = 120;
+      const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
+      const w = Math.max(1, Math.round(naturalW * scale));
+      const h = Math.max(1, Math.round(naturalH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(el, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.62);
+      return dataUrl && dataUrl.startsWith('data:image/') && dataUrl.length <= 120_000
+        ? dataUrl
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function captureCurrentStatusThumbnailDataUrl(): string | null {
+    if (!currentItem) return null;
+    if (currentItem.mediaType === 'video') {
+      const vid = videoRef.current;
+      if (!vid || vid.readyState < 2) return null;
+      return drawMediaToThumbnailDataUrl(vid, vid.videoWidth, vid.videoHeight);
+    }
+    const img = photoImgRef.current;
+    if (!img || !img.complete) return null;
+    return drawMediaToThumbnailDataUrl(img, img.naturalWidth, img.naturalHeight);
+  }
+
+  async function resolveStatusThumbnailDataUrl(): Promise<string | null> {
+    const syncSnap = captureCurrentStatusThumbnailDataUrl();
+    if (syncSnap) return syncSnap;
+    if (!currentItem || currentItem.mediaType !== 'photo' || !currentItem.mediaUrl) return null;
+    return new Promise<string | null>((resolve) => {
+      let settled = false;
+      const finish = (val: string | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      const timer = window.setTimeout(() => finish(null), 1500);
+      try {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          window.clearTimeout(timer);
+          finish(drawMediaToThumbnailDataUrl(img, img.naturalWidth, img.naturalHeight));
+        };
+        img.onerror = () => {
+          window.clearTimeout(timer);
+          finish(null);
+        };
+        img.src = currentItem.mediaUrl;
+      } catch {
+        window.clearTimeout(timer);
+        finish(null);
+      }
+    });
+  }
+
   function buildStatusReplyMeta(
     replyKind: StatusReplyPreview['replyKind'],
     stickerEmoji?: string | null,
     stickerLabel?: string | null,
+    thumbnailDataUrl?: string | null,
   ): StatusReplyPreview {
     return {
       statusId: currentItem!.id,
@@ -504,8 +575,11 @@ export function StatusViewerModal({
         currentGroup!.user.id === currentItem!.userId ? currentGroup!.user.fullName : 'Status',
       mediaType: currentItem!.mediaType,
       mediaUrl: currentItem!.mediaUrl,
+      thumbnailDataUrl: thumbnailDataUrl ?? null,
       caption: currentItem!.caption,
       statusCreatedAt: currentItem!.createdAt,
+      statusExpiresAt: currentItem!.expiresAt,
+      isExpired: false,
       replyKind,
       stickerEmoji: stickerEmoji ?? null,
       stickerLabel: stickerLabel ?? null,
@@ -527,10 +601,12 @@ export function StatusViewerModal({
     if (sendingReply || !currentItem || !currentGroup) return;
     setSendingReply(true);
     try {
+      const thumbnailDataUrl = await resolveStatusThumbnailDataUrl();
       const statusReply = buildStatusReplyMeta(
         payload.replyKind,
         payload.stickerEmoji,
         payload.stickerLabel,
+        thumbnailDataUrl,
       );
       let res: Response;
       const endpoint = `/api/messages/${encodeURIComponent(targetPartner.id)}`;
@@ -539,6 +615,7 @@ export function StatusViewerModal({
         fd.append('type', 'photo');
         fd.append('content', payload.text?.trim() || '');
         fd.append('statusReply', JSON.stringify(statusReply));
+        if (payload.isForward) fd.append('isForward', '1');
         fd.append('media', payload.photoFile);
         res = await fetchWithTimeout(
           endpoint,
@@ -566,6 +643,7 @@ export function StatusViewerModal({
                   ? `${payload.stickerEmoji || ''} ${payload.stickerLabel}`.trim()
                   : payload.stickerEmoji || ''),
               statusReply,
+              isForward: Boolean(payload.isForward),
             }),
           },
           DEFAULT_FETCH_TIMEOUT_MS,
@@ -1001,6 +1079,7 @@ export function StatusViewerModal({
           {currentItem.mediaType === 'photo' ? (
             <img
               key={currentItem.id}
+              ref={photoImgRef}
               src={currentItem.mediaUrl}
               alt={currentItem.caption || `${currentGroup.user.fullName}'s status`}
               draggable={false}
@@ -1418,26 +1497,54 @@ export function StatusViewerModal({
                       }}
                       className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#2A2A30] cursor-pointer"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex items-center gap-3 min-w-0 shrink-0 max-w-[52%]">
                         <Avatar src={entry.profilePhoto} alt={entry.fullName} size="sm" />
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-white truncate">
                             {entry.fullName}
                           </p>
-                          <p className="text-xs text-[#A855F7] truncate">@{entry.nickname}</p>
+                          <p className="text-xs text-zinc-400 truncate">
+                            {formatRelativeTime(entry.viewedAt)}
+                          </p>
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {entry.liked && (
-                          <Heart
-                            size={15}
-                            aria-label="Liked your status"
-                            className="fill-[#A855F7] text-[#A855F7]"
-                          />
+                      <div className="flex flex-col items-end gap-1 min-w-0 max-w-[48%]">
+                        {(entry.liked || entry.reshared) && (
+                          <div className="flex items-center gap-2 shrink-0">
+                            {entry.liked && (
+                              <span
+                                aria-label="Liked your status"
+                                className="inline-flex items-center justify-center"
+                              >
+                                <Heart
+                                  size={16}
+                                  className="fill-[#A855F7] text-[#A855F7]"
+                                />
+                              </span>
+                            )}
+                            {entry.reshared && (
+                              <span
+                                aria-label="Reshared your status"
+                                className="inline-flex items-center gap-1 rounded-md bg-[#7C3AED]/25 px-1.5 py-0.5 text-[11px] font-bold text-[#C4B5FD]"
+                              >
+                                <Repeat2 size={13} className="text-[#A855F7]" />
+                                <span>Reshared</span>
+                              </span>
+                            )}
+                          </div>
                         )}
-                        <span className="text-xs text-zinc-400 shrink-0">
-                          {formatRelativeTime(entry.viewedAt)}
-                        </span>
+                        {entry.replyText && (
+                          <p
+                            title={entry.replyText}
+                            className="text-xs font-medium text-zinc-200 bg-[#2A2A30] rounded-lg px-2 py-1 max-w-full truncate"
+                          >
+                            {entry.replyKind === 'photo'
+                              ? entry.replyText === 'Photo'
+                                ? '📷 Photo'
+                                : `📷 ${entry.replyText}`
+                              : entry.replyText}
+                          </p>
+                        )}
                       </div>
                     </button>
                   ))}

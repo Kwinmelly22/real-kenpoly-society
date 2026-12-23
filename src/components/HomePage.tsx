@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   Compass,
@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActiveAdvert,
   HomeAnnouncement,
   MarketplaceItem,
   Post,
@@ -38,6 +39,8 @@ import {
 import { callEngine } from '../utils/callEngine';
 import { startGlobalOnlinePresence } from '../utils/presence';
 import { AddStatusModal } from './AddStatusModal';
+import { AdvertisePage } from './AdvertisePage';
+import { AdvertRequestsPage } from './AdvertRequestsPage';
 import { ArtistMeetPage } from './ArtistMeetPage';
 import { Avatar } from './Avatar';
 import { BlockedUsersPage } from './BlockedUsersPage';
@@ -71,10 +74,11 @@ import {
   getPathForLegalPage,
   type LegalPageType,
 } from './SiteFooter';
+import { SponsoredAdvertCard } from './SponsoredAdvertCard';
 import { StatusBar } from './StatusBar';
 import { StatusViewerModal } from './StatusViewerModal';
 
-type FeedTab = 'foryou' | 'following';
+type FeedTab = 'foryou' | 'following' | 'mutuals';
 type NavTab = 'home' | 'explore' | 'map' | 'profile';
 
 type SubView =
@@ -89,6 +93,8 @@ type SubView =
   | { type: 'events'; eventId?: string | null }
   | { type: 'marketplace'; itemId?: string | null }
   | { type: 'owner-dashboard' }
+  | { type: 'advertise' }
+  | { type: 'advert-requests' }
   | { type: 'real-gist' }
   | { type: 'crush-anonymous' }
   | { type: 'artist-meet'; artistId?: string | null }
@@ -147,9 +153,21 @@ export function HomePage({
   const [followingLoadedOnce, setFollowingLoadedOnce] = useState(false);
   const [followingError, setFollowingError] = useState('');
 
+  // Mutuals tab state
+  const [mutualsPosts, setMutualsPosts] = useState<Post[]>([]);
+  const [mutualsHasMore, setMutualsHasMore] = useState(false);
+  const [mutualsNextCursor, setMutualsNextCursor] = useState<number | null>(null);
+  const [mutualsLoading, setMutualsLoading] = useState(false);
+  const [mutualsLoadedOnce, setMutualsLoadedOnce] = useState(false);
+  const [mutualsError, setMutualsError] = useState('');
+
   // Home announcement banner
   const [homeAnnouncement, setHomeAnnouncement] = useState<HomeAnnouncement | null>(null);
   const [bannerDismissedId, setBannerDismissedId] = useState<string | null>(null);
+
+  // Active in-app sponsored banner adverts
+  const [activeAdverts, setActiveAdverts] = useState<ActiveAdvert[]>([]);
+  const [advertRotationSeed, setAdvertRotationSeed] = useState(() => Math.floor(Math.random() * 1000));
 
   // 24h Status state
   const [myStatusGroup, setMyStatusGroup] = useState<UserStatusGroup | null>(null);
@@ -365,9 +383,43 @@ export function HomePage({
     }
   }, [token]);
 
+  const fetchActiveAdverts = useCallback(async () => {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/adverts/active',
+        { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+        DEFAULT_FETCH_TIMEOUT_MS,
+      );
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({ adverts: [] }));
+      const now = Date.now();
+      const fresh = Array.isArray(data.adverts)
+        ? (data.adverts as ActiveAdvert[]).filter(
+            (ad) => typeof ad.expiresAt === 'number' && ad.expiresAt > now,
+          )
+        : [];
+      setActiveAdverts(fresh);
+    } catch {
+      // Ignore transient advert fetch error
+    }
+  }, [token]);
+
   useEffect(() => {
     void fetchAnnouncementBanner();
-  }, [fetchAnnouncementBanner]);
+    void fetchActiveAdverts();
+  }, [fetchAnnouncementBanner, fetchActiveAdverts]);
+
+  // Auto-remove expired adverts while the user stays on the Home page
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setActiveAdverts((prev) => {
+        const next = prev.filter((ad) => ad.expiresAt > now);
+        return next.length === prev.length ? prev : next;
+      });
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const fetchFeed = useCallback(
     async (isRefresh = false) => {
@@ -397,6 +449,10 @@ export function HomePage({
 
       void fetchStatuses();
       void fetchUnreadCounts();
+      void fetchActiveAdverts();
+      if (isRefresh) {
+        setAdvertRotationSeed((prev) => prev + 1);
+      }
 
       try {
         const res = await fetchWithTimeout(
@@ -478,6 +534,40 @@ export function HomePage({
     [token, followingLoadedOnce],
   );
 
+  const fetchMutualsFeed = useCallback(
+    async (isRefresh = false) => {
+      if (isRefresh) {
+        setRefreshing(true);
+      } else if (!mutualsLoadedOnce) {
+        setMutualsLoading(true);
+      }
+      setMutualsError('');
+      try {
+        const res = await fetchWithTimeout(
+          '/api/posts?limit=10&tab=mutuals',
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        if (!res.ok) {
+          setMutualsError('Could not load Mutuals feed. Tap to retry.');
+          return;
+        }
+        const data = await res.json().catch(() => ({ posts: [] }));
+        const fresh = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+        setMutualsPosts(fresh);
+        setMutualsHasMore(Boolean(data.hasMore));
+        setMutualsNextCursor(typeof data.nextCursor === 'number' ? data.nextCursor : null);
+        setMutualsLoadedOnce(true);
+      } catch {
+        setMutualsError('Network error. Tap to retry.');
+      } finally {
+        setMutualsLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [token, mutualsLoadedOnce],
+  );
+
   const loadMoreFeedPosts = useCallback(async () => {
     if (fypTab === 'following') {
       if (loadingMorePosts || !followingHasMore || !followingNextCursor) return;
@@ -497,6 +587,32 @@ export function HomePage({
         });
         setFollowingHasMore(Boolean(data.hasMore));
         setFollowingNextCursor(typeof data.nextCursor === 'number' ? data.nextCursor : null);
+      } catch {
+        // Ignore transient pagination error
+      } finally {
+        setLoadingMorePosts(false);
+      }
+      return;
+    }
+
+    if (fypTab === 'mutuals') {
+      if (loadingMorePosts || !mutualsHasMore || !mutualsNextCursor) return;
+      setLoadingMorePosts(true);
+      try {
+        const res = await fetchWithTimeout(
+          `/api/posts?limit=10&tab=mutuals&before=${encodeURIComponent(String(mutualsNextCursor))}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          DEFAULT_FETCH_TIMEOUT_MS,
+        );
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        const older = Array.isArray(data.posts) ? (data.posts as Post[]) : [];
+        setMutualsPosts((prev) => {
+          const ids = new Set(prev.map((p) => p.id));
+          return [...prev, ...older.filter((p) => !ids.has(p.id))];
+        });
+        setMutualsHasMore(Boolean(data.hasMore));
+        setMutualsNextCursor(typeof data.nextCursor === 'number' ? data.nextCursor : null);
       } catch {
         // Ignore transient pagination error
       } finally {
@@ -540,6 +656,8 @@ export function HomePage({
     loadingMorePosts,
     followingHasMore,
     followingNextCursor,
+    mutualsHasMore,
+    mutualsNextCursor,
     hasMorePosts,
     nextCursor,
     token,
@@ -553,8 +671,10 @@ export function HomePage({
   useEffect(() => {
     if (fypTab === 'following' && !followingLoadedOnce) {
       void fetchFollowingFeed(false);
+    } else if (fypTab === 'mutuals' && !mutualsLoadedOnce) {
+      void fetchMutualsFeed(false);
     }
-  }, [fypTab, followingLoadedOnce, fetchFollowingFeed]);
+  }, [fypTab, followingLoadedOnce, fetchFollowingFeed, mutualsLoadedOnce, fetchMutualsFeed]);
 
   // Automatically recover when internet reconnects
   useEffect(() => {
@@ -562,11 +682,13 @@ export function HomePage({
       void fetchFeed(true);
       if (fypTab === 'following') {
         void fetchFollowingFeed(true);
+      } else if (fypTab === 'mutuals') {
+        void fetchMutualsFeed(true);
       }
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [fetchFeed, fetchFollowingFeed, fypTab]);
+  }, [fetchFeed, fetchFollowingFeed, fetchMutualsFeed, fypTab]);
 
   // Pause feed videos immediately when modals open
   useEffect(() => {
@@ -711,6 +833,7 @@ export function HomePage({
     const updater = (p: Post) => (p.id === postId ? { ...p, likedByMe: liked, likesCount } : p);
     setPosts((prev) => prev.map(updater));
     setFollowingPosts((prev) => prev.map(updater));
+    setMutualsPosts((prev) => prev.map(updater));
     void updateCachedPostInFeed(user.id, postId, (p) => ({
       ...p,
       likedByMe: liked,
@@ -723,6 +846,7 @@ export function HomePage({
       p.id === postId ? { ...p, commentsCount, comments: [...p.comments, comment] } : p;
     setPosts((prev) => prev.map(updater));
     setFollowingPosts((prev) => prev.map(updater));
+    setMutualsPosts((prev) => prev.map(updater));
     void updateCachedPostInFeed(user.id, postId, (p) => ({
       ...p,
       commentsCount,
@@ -734,6 +858,7 @@ export function HomePage({
     const updater = (p: Post) => (p.id === postId ? { ...p, comments, commentsCount } : p);
     setPosts((prev) => prev.map(updater));
     setFollowingPosts((prev) => prev.map(updater));
+    setMutualsPosts((prev) => prev.map(updater));
     void updateCachedPostInFeed(user.id, postId, (p) => ({ ...p, comments, commentsCount }));
   }
 
@@ -741,6 +866,7 @@ export function HomePage({
     const updater = (p: Post) => (p.id === postId ? { ...p, sharesCount } : p);
     setPosts((prev) => prev.map(updater));
     setFollowingPosts((prev) => prev.map(updater));
+    setMutualsPosts((prev) => prev.map(updater));
   }
 
   function handleBookmarkUpdated(postId: string, bookmarked: boolean, bookmarksCount: number) {
@@ -748,6 +874,7 @@ export function HomePage({
       p.id === postId ? { ...p, bookmarkedByMe: bookmarked, bookmarksCount } : p;
     setPosts((prev) => prev.map(updater));
     setFollowingPosts((prev) => prev.map(updater));
+    setMutualsPosts((prev) => prev.map(updater));
   }
 
   function handleRepostUpdated(
@@ -799,6 +926,9 @@ export function HomePage({
     const inCurrentFeed = posts.some((p) => p.id === postId);
     setPosts((prev) => sortFeed(prev.map(updater), true));
     setFollowingPosts((prev) => sortFeed(prev.map(updater), false));
+    setMutualsPosts((prev) =>
+      prev.map((p) => (p.id === postId ? { ...p, repostedByMe: reposted, repostsCount } : p)),
+    );
     void updateCachedPostInFeed(user.id, postId, (p) => ({
       ...p,
       repostedByMe: reposted,
@@ -819,6 +949,7 @@ export function HomePage({
     const updater = (p: Post) => (p.id === updatedPost.id ? updatedPost : p);
     setPosts((prev) => prev.map(updater));
     setFollowingPosts((prev) => prev.map(updater));
+    setMutualsPosts((prev) => prev.map(updater));
     void updateCachedPostInFeed(user.id, updatedPost.id, () => updatedPost);
     setProfileRefreshKey((k) => k + 1);
     showToast('Post updated.');
@@ -843,6 +974,7 @@ export function HomePage({
   function handlePostDeleted(postId: string) {
     setPosts((prev) => prev.filter((p) => p.id !== postId));
     setFollowingPosts((prev) => prev.filter((p) => p.id !== postId));
+    setMutualsPosts((prev) => prev.filter((p) => p.id !== postId));
     setProfileRefreshKey((k) => k + 1);
   }
 
@@ -1223,6 +1355,7 @@ export function HomePage({
             onOpenProfile={openUserProfile}
             onOpenMarketItem={(itemId) => pushSubView({ type: 'marketplace', itemId })}
             onUnreadMessagesChanged={fetchUnreadCounts}
+            onToast={showToast}
           />
         );
       }
@@ -1305,7 +1438,32 @@ export function HomePage({
             onOpenProfile={openUserProfile}
             onOpenChat={(partner) => void openDirectChat(partner)}
             onOpenMarketItem={(itemId) => pushSubView({ type: 'marketplace', itemId })}
+            onOpenAdvertRequests={() => pushSubView({ type: 'advert-requests' })}
             onShareToast={showToast}
+          />
+        );
+      }
+
+      if (currentSubView.type === 'advertise') {
+        return (
+          <AdvertisePage
+            token={token}
+            onBack={popSubView}
+            onToast={showToast}
+          />
+        );
+      }
+
+      if (currentSubView.type === 'advert-requests' && user.isOwner) {
+        return (
+          <AdvertRequestsPage
+            token={token}
+            onBack={() => {
+              void fetchActiveAdverts();
+              popSubView();
+            }}
+            onOpenProfile={openUserProfile}
+            onToast={showToast}
           />
         );
       }
@@ -1364,6 +1522,10 @@ export function HomePage({
             onOpenCrushAnonymous={() => pushSubView({ type: 'crush-anonymous' })}
             onOpenArtistMeet={(artistId) =>
               pushSubView({ type: 'artist-meet', artistId: artistId ?? null })
+            }
+            onOpenAdvertise={() => pushSubView({ type: 'advertise' })}
+            onOpenAdvertRequests={
+              user.isOwner ? () => pushSubView({ type: 'advert-requests' }) : undefined
             }
           />
         );
@@ -1460,26 +1622,33 @@ export function HomePage({
     }
 
     // Home Tab — Instagram-Style White & Purple Campus Feed
-    const activePosts = fypTab === 'following' ? followingPosts : posts;
-    const activeLoading = fypTab === 'following' ? followingLoading : loading;
-    const activeError = fypTab === 'following' ? followingError : feedError;
-    const activeHasMore = fypTab === 'following' ? followingHasMore : hasMorePosts;
+    const activePosts =
+      fypTab === 'mutuals' ? mutualsPosts : fypTab === 'following' ? followingPosts : posts;
+    const activeLoading =
+      fypTab === 'mutuals' ? mutualsLoading : fypTab === 'following' ? followingLoading : loading;
+    const activeError =
+      fypTab === 'mutuals' ? mutualsError : fypTab === 'following' ? followingError : feedError;
+    const activeHasMore =
+      fypTab === 'mutuals'
+        ? mutualsHasMore
+        : fypTab === 'following'
+          ? followingHasMore
+          : hasMorePosts;
 
     const showBanner = Boolean(homeAnnouncement && homeAnnouncement.id !== bannerDismissedId);
 
     return (
       <div className="space-y-3 sm:space-y-4 pb-6">
-        {/* Top Advert Button -> Direct WhatsApp DM to Admin + Search Icon */}
+        {/* Top In-App Advert Button + Search Icon */}
         <div className="px-3 sm:px-0 pt-2.5 flex items-center justify-between gap-2">
-          <a
-            href="https://wa.me/2349135374809?text=Hello%20I%20want%20to%20advertise%20on%20Real%20Kenpoly%20Society"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="min-h-[40px] px-4 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors"
+          <button
+            type="button"
+            onClick={() => pushSubView({ type: 'advertise' })}
+            className="min-h-[40px] px-4 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
           >
             <Tag size={14} strokeWidth={2.4} />
             <span>Advert</span>
-          </a>
+          </button>
 
           <button
             type="button"
@@ -1532,7 +1701,7 @@ export function HomePage({
           }}
         />
 
-        {/* Feed Tabs: For You / Following */}
+        {/* Feed Tabs: For You / Following / Mutuals */}
         <div className="mx-3 sm:mx-0 flex items-center gap-2 border-b border-zinc-200 dark:border-[#262332]">
           <button
             type="button"
@@ -1556,6 +1725,17 @@ export function HomePage({
           >
             Following
           </button>
+          <button
+            type="button"
+            onClick={() => setFypTab('mutuals')}
+            className={`flex-1 py-2.5 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
+              fypTab === 'mutuals'
+                ? 'border-[#7C3AED] text-[#7C3AED] dark:text-[#A855F7]'
+                : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            Mutuals
+          </button>
         </div>
 
         {/* Feed Posts — Vertical Scrolling Instagram Cards */}
@@ -1565,7 +1745,8 @@ export function HomePage({
             <button
               type="button"
               onClick={() => {
-                if (fypTab === 'following') void fetchFollowingFeed(true);
+                if (fypTab === 'mutuals') void fetchMutualsFeed(true);
+                else if (fypTab === 'following') void fetchFollowingFeed(true);
                 else void fetchFeed(true);
               }}
               className="min-h-[34px] px-3 rounded-xl bg-[#7C3AED] text-white text-xs font-semibold shrink-0 cursor-pointer"
@@ -1600,45 +1781,92 @@ export function HomePage({
         ) : activePosts.length === 0 ? (
           <div className="mx-3 sm:mx-0 rounded-2xl border border-dashed border-[#DDD6FE] dark:border-[#34294D] bg-[#FAF8FF] dark:bg-[#14121B] p-8 text-center space-y-3">
             <h2 className="font-display text-sm font-bold text-zinc-900 dark:text-white">
-              {fypTab === 'following'
-                ? 'No posts from people you follow yet'
-                : 'No campus posts yet'}
+              {fypTab === 'mutuals'
+                ? 'No mutuals yet'
+                : fypTab === 'following'
+                  ? 'No posts from people you follow yet'
+                  : 'No campus posts yet'}
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              {fypTab === 'following'
-                ? 'Follow fellow Kenpoly students to see their latest posts here.'
-                : 'Share a photo, short video, or update with Real Kenpoly Society.'}
+              {fypTab === 'mutuals'
+                ? 'No mutuals yet - follow people who follow you back to see their posts here.'
+                : fypTab === 'following'
+                  ? 'Follow fellow Kenpoly students to see their latest posts here.'
+                  : 'Share a photo, short video, or update with Real Kenpoly Society.'}
             </p>
             <button
               type="button"
-              onClick={() => (fypTab === 'following' ? setFypTab('foryou') : setComposerOpen(true))}
+              onClick={() => (fypTab === 'foryou' ? setComposerOpen(true) : setFypTab('foryou'))}
               className="min-h-[40px] px-4 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-xs font-semibold cursor-pointer"
             >
-              {fypTab === 'following' ? 'Browse For You' : 'Create First Post'}
+              {fypTab === 'foryou' ? 'Create First Post' : 'Browse For You'}
             </button>
           </div>
         ) : (
           <div className="space-y-4">
-            {activePosts.map((post) => (
-              <PostCard
-                key={post.feedEntryId || post.id}
-                post={post}
-                token={token}
-                currentUserId={user.id}
-                currentUserIsOwner={user.isOwner}
-                onLikeUpdated={handleLikeUpdated}
-                onCommentAdded={handleCommentAdded}
-                onCommentMutated={handleCommentMutated}
-                onShareUpdated={handleShareUpdated}
-                onRepostUpdated={handleRepostUpdated}
-                onBookmarkUpdated={handleBookmarkUpdated}
-                onPostUpdated={handlePostUpdated}
-                onPostDeleted={handlePostDeleted}
-                onRequestEdit={(p) => setEditingPost(p)}
-                onShareToast={showToast}
-                onOpenProfile={openUserProfile}
-              />
-            ))}
+            {(() => {
+              const now = Date.now();
+              const liveAds =
+                fypTab === 'foryou' ? activeAdverts.filter((ad) => ad.expiresAt > now) : [];
+              const rotatedAds =
+                liveAds.length > 0
+                  ? liveAds.map(
+                      (_, idx) => liveAds[(idx + advertRotationSeed) % liveAds.length],
+                    )
+                  : [];
+              let adSlot = 0;
+
+              return activePosts.map((post, idx) => {
+                // Insert rotating sponsored banners between posts in For You feed:
+                // After the 2nd post (or 1st if only 1 post), then every 3 posts
+                const shouldShowAd =
+                  rotatedAds.length > 0 &&
+                  (activePosts.length === 1
+                    ? idx === 0
+                    : idx === 1 || (idx > 1 && (idx - 1) % 3 === 0));
+                const advertToShow = shouldShowAd
+                  ? rotatedAds[adSlot++ % rotatedAds.length]
+                  : null;
+
+                return (
+                  <Fragment key={post.feedEntryId || post.id}>
+                    <PostCard
+                      post={post}
+                      token={token}
+                      currentUserId={user.id}
+                      currentUserIsOwner={user.isOwner}
+                      onLikeUpdated={handleLikeUpdated}
+                      onCommentAdded={handleCommentAdded}
+                      onCommentMutated={handleCommentMutated}
+                      onShareUpdated={handleShareUpdated}
+                      onRepostUpdated={handleRepostUpdated}
+                      onBookmarkUpdated={handleBookmarkUpdated}
+                      onPostUpdated={handlePostUpdated}
+                      onPostDeleted={handlePostDeleted}
+                      onRequestEdit={(p) => setEditingPost(p)}
+                      onShareToast={showToast}
+                      onOpenProfile={openUserProfile}
+                    />
+                    {advertToShow && (
+                      <SponsoredAdvertCard
+                        key={`ad-${advertToShow.id}-${idx}`}
+                        advert={advertToShow}
+                        token={token}
+                        currentUserId={user.id}
+                        currentUserIsOwner={user.isOwner}
+                        onOpenProfile={openUserProfile}
+                        onShareToast={showToast}
+                        onAdvertUpdated={(updated) =>
+                          setActiveAdverts((prev) =>
+                            prev.map((a) => (a.id === updated.id ? updated : a)),
+                          )
+                        }
+                      />
+                    )}
+                  </Fragment>
+                );
+              });
+            })()}
 
             {activeHasMore && (
               <div className="px-3 sm:px-0 pt-1">
@@ -1885,7 +2113,8 @@ export function HomePage({
             <button
               type="button"
               onClick={() => {
-                if (fypTab === 'following') void fetchFollowingFeed(true);
+                if (fypTab === 'mutuals') void fetchMutualsFeed(true);
+                else if (fypTab === 'following') void fetchFollowingFeed(true);
                 else void fetchFeed(true);
               }}
               disabled={refreshing}

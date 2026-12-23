@@ -50,6 +50,7 @@ interface OwnerDashboardPageProps {
   onOpenProfile: (userId: string) => void;
   onOpenChat: (partner: UserSummary) => void;
   onOpenMarketItem: (itemId: string) => void;
+  onOpenAdvertRequests?: () => void;
   onShareToast: (msg: string) => void;
 }
 
@@ -119,6 +120,7 @@ export function OwnerDashboardPage({
   onOpenProfile,
   onOpenChat,
   onOpenMarketItem,
+  onOpenAdvertRequests,
   onShareToast,
 }: OwnerDashboardPageProps) {
   const [stats, setStats] = useState<OwnerDashboardStats | null>(null);
@@ -859,6 +861,32 @@ export function OwnerDashboardPage({
             </div>
           </div>
 
+          {/* In-App Advert Requests & Settings */}
+          {onOpenAdvertRequests && (
+            <div className="rounded-2xl border border-[#DDD6FE] dark:border-[#34294D] bg-[#7C3AED] text-white p-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-10 h-10 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                  <Megaphone size={19} />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="font-display text-sm sm:text-base font-bold truncate">
+                    Advert Requests
+                  </h2>
+                  <p className="text-[11px] text-white/90">
+                    Review banner adverts, payment proofs, prices &amp; bank details.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenAdvertRequests}
+                className="min-h-[40px] px-4 rounded-xl bg-white text-[#6D28D9] hover:bg-[#F5F3FF] text-xs font-extrabold shrink-0 cursor-pointer"
+              >
+                Open
+              </button>
+            </div>
+          )}
+
           {/* Sponsored Adverts Approval Manager */}
           <div className="rounded-2xl border border-[#EDE9FE] dark:border-[#2C2342] bg-[#FAF8FF] dark:bg-[#1B1529] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -866,10 +894,10 @@ export function OwnerDashboardPage({
                 <Tag size={18} className="text-[#7C3AED] dark:text-[#C4B5FD] shrink-0" />
                 <div className="min-w-0">
                   <h2 className="font-display text-base font-bold text-[#111111] dark:text-white truncate">
-                    Sponsored Adverts
+                    Sponsored Posts
                   </h2>
                   <p className="text-[11px] text-[#4B4458] dark:text-[#B8AECB]">
-                    Approve paid WhatsApp adverts to show a purple Sponsored label on the feed.
+                    Toggle a purple Sponsored label on regular student posts.
                   </p>
                 </div>
               </div>

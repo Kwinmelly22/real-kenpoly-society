@@ -36,6 +36,8 @@ interface NotificationsPageProps {
   onOpenRealGist?: () => void;
   onOpenCrushAnonymous?: () => void;
   onOpenArtistMeet?: (artistId?: string | null) => void;
+  onOpenAdvertise?: () => void;
+  onOpenAdvertRequests?: () => void;
 }
 
 function getNotificationIcon(type: NotificationType) {
@@ -79,6 +81,9 @@ function getNotificationIcon(type: NotificationType) {
       return <Music size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
     case 'missed_call':
       return <PhoneMissed size={15} className="text-red-600 dark:text-red-400" />;
+    case 'advert_request':
+    case 'advert_update':
+      return <Megaphone size={15} className="text-[#6D28D9] dark:text-[#C4B5FD]" />;
   }
 }
 
@@ -96,6 +101,8 @@ export function NotificationsPage({
   onOpenRealGist,
   onOpenCrushAnonymous,
   onOpenArtistMeet,
+  onOpenAdvertise,
+  onOpenAdvertRequests,
 }: NotificationsPageProps) {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -214,6 +221,16 @@ export function NotificationsPage({
       onOpenArtistMeet(
         item.type === 'collab_request' ? 'collab-requests' : (item.entityId ?? null),
       );
+      return;
+    }
+
+    if (item.type === 'advert_request' && onOpenAdvertRequests) {
+      onOpenAdvertRequests();
+      return;
+    }
+
+    if (item.type === 'advert_update' && onOpenAdvertise) {
+      onOpenAdvertise();
       return;
     }
 

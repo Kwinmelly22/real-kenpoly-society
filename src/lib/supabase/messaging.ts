@@ -875,6 +875,29 @@ export async function handleMessagingRoutes(
         ? await getHydratedMarketplaceItemById(activeMarketItemId, currentUserId)
         : null;
 
+    // Check which quoted status replies are still active vs expired/deleted
+    const quotedStatusIds = new Set<string>();
+    for (const m of rows) {
+      const mId = String(m.id);
+      const meta = msgMeta.dm[mId];
+      if (!meta || meta.isDeleted || !meta.statusReply?.statusId) continue;
+      quotedStatusIds.add(meta.statusReply.statusId);
+    }
+    const activeStatusIdSet = new Set<string>();
+    if (quotedStatusIds.size > 0) {
+      const now = Date.now();
+      const { data: activeRows } = await supabase
+        .from('statuses')
+        .select('id, expires_at')
+        .in('id', Array.from(quotedStatusIds))
+        .gt('expires_at', now);
+      if (Array.isArray(activeRows)) {
+        for (const s of activeRows as Array<{ id: string; expires_at: number }>) {
+          if (Number(s.expires_at) > now) activeStatusIdSet.add(String(s.id));
+        }
+      }
+    }
+
     return jsonResponse({
       otherUser: applyArtistBadgeToUserSummary(formatUserSummary(partnerRow as RawProfileRow), badgeMap),
       activeMarketItem,
@@ -888,6 +911,13 @@ export async function handleMessagingRoutes(
         const mediaUrls = isDeleted
           ? []
           : parseMediaUrls(typeof m.media_url === 'string' ? m.media_url : null, m.media_urls);
+        const rawStatusReply = isDeleted ? null : meta.statusReply ?? null;
+        const statusReply = rawStatusReply
+          ? {
+              ...rawStatusReply,
+              isExpired: !activeStatusIdSet.has(rawStatusReply.statusId),
+            }
+          : null;
         return {
           id: mId,
           senderId: String(m.sender_id),
@@ -914,7 +944,7 @@ export async function handleMessagingRoutes(
           isDeleted,
           replyTo: isDeleted ? null : meta.replyTo ?? null,
           callMeta: isDeleted ? null : meta.callMeta ?? null,
-          statusReply: isDeleted ? null : meta.statusReply ?? null,
+          statusReply,
           createdAt: Number(m.created_at),
         };
       }),
@@ -944,6 +974,8 @@ export async function handleMessagingRoutes(
       typeof json.replyToMessageId === 'string' && json.replyToMessageId.trim()
         ? json.replyToMessageId.trim()
         : null;
+    const isStatusForward =
+      json.isForward === true || json.isForward === 'true' || json.isForward === '1';
     let parsedRawStatusReply: unknown = json.statusReply;
     if (typeof parsedRawStatusReply === 'string' && parsedRawStatusReply.trim()) {
       try {
@@ -960,6 +992,11 @@ export async function handleMessagingRoutes(
           sr.replyKind === 'emoji' || sr.replyKind === 'sticker' || sr.replyKind === 'photo'
             ? sr.replyKind
             : 'text';
+        const rawThumb =
+          typeof sr.thumbnailDataUrl === 'string' ? sr.thumbnailDataUrl.trim() : '';
+        const safeThumb =
+          rawThumb.startsWith('data:image/') && rawThumb.length <= 120_000 ? rawThumb : null;
+        const rawExpiresAt = Number(sr.statusExpiresAt);
         statusReply = {
           statusId: sr.statusId.trim(),
           statusAuthorId: typeof sr.statusAuthorId === 'string' ? sr.statusAuthorId : partnerId,
@@ -974,6 +1011,9 @@ export async function handleMessagingRoutes(
           replyKind,
           stickerEmoji: typeof sr.stickerEmoji === 'string' ? sr.stickerEmoji : null,
           stickerLabel: typeof sr.stickerLabel === 'string' ? sr.stickerLabel : null,
+          thumbnailDataUrl: safeThumb,
+          statusExpiresAt: Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 ? rawExpiresAt : null,
+          isExpired: false,
         };
       }
     }
@@ -1134,6 +1174,75 @@ export async function handleMessagingRoutes(
         ...(statusReply ? { statusReply } : {}),
       };
       await setMetaStoreJson(MSG_META_KEY, 'Messages Metadata', msgMeta);
+    }
+
+    // Mirror direct status reply summary into __meta_status_social_v1 so it also shows in Viewers List
+    if (
+      statusReply &&
+      !isStatusForward &&
+      statusReply.statusAuthorId === partnerId &&
+      currentUserId !== statusReply.statusAuthorId
+    ) {
+      try {
+        const socialMeta = await getMetaStoreJson<{
+          likes?: Record<string, string[]>;
+          reshared?: Record<string, unknown>;
+          textStatusIds?: Record<string, boolean>;
+          resharedBy?: Record<string, string[]>;
+          replies?: Record<
+            string,
+            Record<
+              string,
+              {
+                text: string;
+                replyKind?: 'text' | 'emoji' | 'sticker' | 'photo';
+                repliedAt: number;
+              }
+            >
+          >;
+        }>('__meta_status_social_v1', {});
+        const replies =
+          socialMeta.replies && typeof socialMeta.replies === 'object'
+            ? { ...socialMeta.replies }
+            : {};
+        const forStatus =
+          replies[statusReply.statusId] && typeof replies[statusReply.statusId] === 'object'
+            ? { ...replies[statusReply.statusId] }
+            : {};
+        const replyKind: 'text' | 'emoji' | 'sticker' | 'photo' =
+          type === 'photo' ? 'photo' : statusReply.replyKind || 'text';
+        const summaryText =
+          finalContent.trim() ||
+          (replyKind === 'photo'
+            ? 'Photo'
+            : statusReply.stickerLabel
+              ? `${statusReply.stickerEmoji || ''} ${statusReply.stickerLabel}`.trim()
+              : statusReply.stickerEmoji || 'Reply');
+        forStatus[currentUserId] = {
+          text: summaryText.slice(0, 160),
+          replyKind,
+          repliedAt: createdAt,
+        };
+        replies[statusReply.statusId] = forStatus;
+        await setMetaStoreJson('__meta_status_social_v1', 'Status Social Metadata', {
+          likes: socialMeta.likes && typeof socialMeta.likes === 'object' ? socialMeta.likes : {},
+          reshared:
+            socialMeta.reshared && typeof socialMeta.reshared === 'object'
+              ? socialMeta.reshared
+              : {},
+          textStatusIds:
+            socialMeta.textStatusIds && typeof socialMeta.textStatusIds === 'object'
+              ? socialMeta.textStatusIds
+              : {},
+          resharedBy:
+            socialMeta.resharedBy && typeof socialMeta.resharedBy === 'object'
+              ? socialMeta.resharedBy
+              : {},
+          replies,
+        });
+      } catch (err) {
+        console.error('Failed to mirror status reply into viewers meta:', err);
+      }
     }
 
     return jsonResponse(

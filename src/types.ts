@@ -160,6 +160,9 @@ export interface StatusReplyPreview {
   replyKind?: 'text' | 'emoji' | 'sticker' | 'photo';
   stickerEmoji?: string | null;
   stickerLabel?: string | null;
+  thumbnailDataUrl?: string | null;
+  statusExpiresAt?: number | null;
+  isExpired?: boolean;
 }
 
 export interface ChatMessage {
@@ -732,7 +735,9 @@ export type NotificationType =
   | 'artist_follow'
   | 'artist_booking'
   | 'collab_request'
-  | 'missed_call';
+  | 'missed_call'
+  | 'advert_request'
+  | 'advert_update';
 
 export interface ArtistProfile {
   id: string;
@@ -807,6 +812,10 @@ export interface StatusViewer {
   profilePhoto: string | null;
   viewedAt: number;
   liked?: boolean;
+  reshared?: boolean;
+  replyText?: string | null;
+  replyKind?: 'text' | 'emoji' | 'sticker' | 'photo' | null;
+  repliedAt?: number | null;
 }
 
 export interface SearchStatusResult {
@@ -873,3 +882,73 @@ export interface NotificationItem {
   actor: UserSummary | null;
 }
 
+export type AdvertType = 'banner' | 'post' | 'video';
+export type AdvertDurationDays = 1 | 3 | 7;
+export type AdvertStatus = 'pending' | 'approved' | 'rejected';
+
+export interface AdvertConfig {
+  prices: {
+    '1': number;
+    '3': number;
+    '7': number;
+  };
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  updatedAt?: number;
+}
+
+export interface AdvertRequest {
+  id: string;
+  userId: string;
+  brandName: string;
+  description: string;
+  advertType: AdvertType;
+  durationDays: AdvertDurationDays;
+  priceNgn: number;
+  contactLink: string;
+  bannerUrl: string;
+  bannerMediaType: 'image' | 'video';
+  paymentScreenshotUrl: string;
+  status: AdvertStatus;
+  rejectionReason: string | null;
+  createdAt: number;
+  reviewedAt: number | null;
+  approvedAt: number | null;
+  expiresAt: number | null;
+  user?: UserSummary;
+}
+
+export interface AdvertComment {
+  id: string;
+  advertId: string;
+  userId: string;
+  content: string;
+  createdAt: number;
+  author: UserSummary;
+}
+
+export interface ActiveAdvert {
+  id: string;
+  userId: string;
+  brandName: string;
+  description: string;
+  advertType: AdvertType;
+  durationDays: AdvertDurationDays;
+  contactLink: string;
+  bannerUrl: string;
+  bannerMediaType: 'image' | 'video';
+  approvedAt: number;
+  expiresAt: number;
+  author: UserSummary;
+  likesCount: number;
+  likedByMe: boolean;
+  commentsCount: number;
+  comments: AdvertComment[];
+  sharesCount: number;
+  repostsCount: number;
+  repostedByMe: boolean;
+  bookmarksCount: number;
+  bookmarkedByMe: boolean;
+  viewsCount: number;
+}

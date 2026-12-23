@@ -31,6 +31,7 @@ import type {
   ChatMessage,
   ChatThread,
   MarketplaceItem,
+  StatusReplyPreview,
   User,
   UserStatusGroup,
   UserSummary,
@@ -101,6 +102,7 @@ interface ChatPageProps {
   onOpenProfile: (userId: string) => void;
   onOpenMarketItem?: (itemId: string) => void;
   onUnreadMessagesChanged?: (optimisticUnreadMessages?: number, skipFetch?: boolean) => void;
+  onToast?: (msg: string) => void;
 }
 
 function sanitizeThreadsForUser(list: ChatThread[], myUserId: string): ChatThread[] {
@@ -392,6 +394,105 @@ function extractPartnerFromChatId(chatId: string | null | undefined, currentUser
   return null;
 }
 
+function StatusReplyPreviewCard({
+  statusReply,
+  mine,
+  isActiveInGroups,
+  onOpenStatusReply,
+  onOpenStatus,
+  onExpiredTap,
+}: {
+  statusReply: StatusReplyPreview;
+  mine: boolean;
+  isActiveInGroups: boolean;
+  onOpenStatusReply?: (statusAuthorId: string, statusId: string) => void;
+  onOpenStatus?: (userId: string) => void;
+  onExpiredTap: () => void;
+}) {
+  const thumbSrc = statusReply.thumbnailDataUrl || statusReply.mediaUrl || '';
+  const usingInlineSnapshot = Boolean(statusReply.thumbnailDataUrl);
+  const [thumbFailed, setThumbFailed] = useState(false);
+
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [thumbSrc]);
+
+  const now = Date.now();
+  const isExpired =
+    statusReply.isExpired === true
+      ? true
+      : typeof statusReply.statusExpiresAt === 'number' && statusReply.statusExpiresAt <= now
+        ? true
+        : now - statusReply.statusCreatedAt > 24 * 60 * 60 * 1000 && !isActiveInGroups;
+
+  const canShowMedia = Boolean(thumbSrc) && !thumbFailed;
+
+  return (
+    <button
+      type="button"
+      aria-disabled={isExpired}
+      onPointerDown={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (isExpired) {
+          onExpiredTap();
+          return;
+        }
+        if (onOpenStatusReply) {
+          onOpenStatusReply(statusReply.statusAuthorId, statusReply.statusId);
+        } else {
+          onOpenStatus?.(statusReply.statusAuthorId);
+        }
+      }}
+      className={`flex items-center gap-2 rounded-[8px] p-[6px] mb-[6px] w-full text-left transition-colors ${
+        isExpired
+          ? 'bg-[#2A2A30]/70 opacity-60 grayscale cursor-default'
+          : 'bg-[#2A2A30] hover:bg-[#34343C] active:scale-[0.99] cursor-pointer'
+      }`}
+    >
+      {canShowMedia ? (
+        usingInlineSnapshot || statusReply.mediaType !== 'video' ? (
+          <img
+            src={thumbSrc}
+            alt="Status preview"
+            onError={() => setThumbFailed(true)}
+            className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0 bg-zinc-700"
+          />
+        ) : (
+          <video
+            src={thumbSrc}
+            muted
+            playsInline
+            preload="metadata"
+            onError={() => setThumbFailed(true)}
+            className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0 bg-zinc-700"
+          />
+        )
+      ) : (
+        <div className="w-[40px] h-[40px] rounded-[8px] bg-zinc-600/80 text-white text-[9px] font-bold flex items-center justify-center shrink-0">
+          Status
+        </div>
+      )}
+      <div className="min-w-0 flex-1">
+        <p
+          className={`text-[11px] font-bold truncate ${
+            isExpired ? 'text-zinc-300' : 'text-[#A855F7]'
+          }`}
+        >
+          {mine
+            ? `Replied to ${statusReply.statusAuthorName}'s status`
+            : 'Replied to your status'}
+        </p>
+        <p className="text-[11px] text-zinc-300 truncate tabular-nums">
+          {statusReply.caption || 'Status'} ·{' '}
+          {isExpired ? 'Expired' : formatClockTime(statusReply.statusCreatedAt)}
+        </p>
+      </div>
+    </button>
+  );
+}
+
 export function ChatPage({
   currentUser,
   token,
@@ -406,6 +507,7 @@ export function ChatPage({
   onOpenProfile,
   onOpenMarketItem,
   onUnreadMessagesChanged,
+  onToast,
 }: ChatPageProps) {
   const statusGroupMap = useMemo(() => {
     const map = new Map<string, UserStatusGroup>();
@@ -2462,55 +2564,19 @@ export function ChatPage({
                     <>
                       {/* WhatsApp-style Status Reply Preview Card */}
                       {m.statusReply && (
-                        <button
-                          type="button"
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onPointerUp={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (onOpenStatusReply) {
-                              onOpenStatusReply(
-                                m.statusReply!.statusAuthorId,
-                                m.statusReply!.statusId,
-                              );
-                            } else {
-                              onOpenStatus?.(m.statusReply!.statusAuthorId);
-                            }
-                          }}
-                          className="flex items-center gap-2 bg-[#2A2A30] hover:bg-[#34343C] active:scale-[0.99] transition-colors rounded-[8px] p-[6px] mb-[6px] w-full text-left cursor-pointer"
-                        >
-                          {m.statusReply.mediaUrl ? (
-                            m.statusReply.mediaType === 'video' ? (
-                              <video
-                                src={m.statusReply.mediaUrl}
-                                muted
-                                playsInline
-                                className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0 bg-black"
-                              />
-                            ) : (
-                              <img
-                                src={m.statusReply.mediaUrl}
-                                alt="Status preview"
-                                className="w-[40px] h-[40px] rounded-[8px] object-cover shrink-0"
-                              />
-                            )
-                          ) : (
-                            <div className="w-[40px] h-[40px] rounded-[8px] bg-[#7C3AED] text-white text-xs font-bold flex items-center justify-center shrink-0">
-                              Aa
-                            </div>
+                        <StatusReplyPreviewCard
+                          statusReply={m.statusReply}
+                          mine={mine}
+                          isActiveInGroups={statusGroups.some((g) =>
+                            g.items.some(
+                              (it) =>
+                                it.id === m.statusReply!.statusId && it.expiresAt > Date.now(),
+                            ),
                           )}
-                          <div className="min-w-0 flex-1">
-                            <p className="text-[11px] font-bold text-[#A855F7] truncate">
-                              {mine
-                                ? `Replied to ${m.statusReply.statusAuthorName}'s status`
-                                : 'Replied to your status'}
-                            </p>
-                            <p className="text-[11px] text-zinc-300 truncate tabular-nums">
-                              {m.statusReply.caption || 'Status'} ·{' '}
-                              {formatClockTime(m.statusReply.statusCreatedAt)}
-                            </p>
-                          </div>
-                        </button>
+                          onOpenStatusReply={onOpenStatusReply}
+                          onOpenStatus={onOpenStatus}
+                          onExpiredTap={() => onToast?.('This status is no longer available')}
+                        />
                       )}
 
                       {m.replyTo && (

@@ -1,3 +1,4 @@
+import { handleAdvertRoutes } from './supabase/adverts';
 import { handleAuthRoutes } from './supabase/auth';
 import { handleExploreRoutes } from './supabase/explore';
 import { handleFeedRoutes } from './supabase/feed';
@@ -29,6 +30,7 @@ export async function handleSupabaseApiRequest(
 
   try {
     const handlers = [
+      handleAdvertRoutes,
       handleAuthRoutes,
       handleGroupsRoutes,
       handleSocialRoutes,
